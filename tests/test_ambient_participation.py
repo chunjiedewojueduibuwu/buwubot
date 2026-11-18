@@ -138,6 +138,39 @@ async def test_only_immediate_quote_of_bot_bypasses_observation(tmp_path,immedia
     finally:
         store.close()
 
+@pytest.mark.parametrize('text, called, expected', [
+    ('这是你', False, False),
+    ('这是你吗？', False, False),
+    ('这是你', True, True),
+    ('小无，这是你吗', False, True),
+    ('有人知道这张图出自哪吗？', False, True),
+])
+async def test_third_party_quote_does_not_turn_you_into_the_bot(tmp_path, text, called, expected):
+    now = datetime(2026, 11, 8, 13, tzinfo=ZoneInfo('Asia/Shanghai'))
+    store, engine, _, _ = build(tmp_path, lambda: now)
+    try:
+        segments = [{'type': 'reply', 'data': {'id': '-90'}}]
+        if called:
+            segments.append({'type': 'at', 'data': {'qq': '11'}})
+        base = {'group_id': '123', 'self_id': '11', 'display_name': '群友', 'nickname': '群友'}
+        engine.memory.archive.accept(Message(id='image', message_id='89', user_id='44',
+            time=now.timestamp()-2, text='', segments=[{'type':'image','data':{}}], **base), engine.settings)
+        engine.memory.archive.accept(Message(id='other', message_id='-90', user_id='33',
+            time=now.timestamp()-1, text='是我的',
+            segments=[{'type':'reply','data':{'id':'89'}}], **base), engine.settings)
+        source = engine.memory.archive.accept(Message(id='source', message_id='91', user_id='22',
+            time=now.timestamp(), text=text, segments=segments, called=called,
+            name_mentioned=text.startswith('小无'), **base), engine.settings)
+        jid = engine.queue.enqueue('scan', {'group_id':'123','messages':[vars(source)],
+            'topics':[{'source_message_ids':[source.id], 'reply_source_id':source.id,
+                       'reason':'这是在对小无说话'}]}, dedupe_key='misaddressed-scan',
+            priority=1, source_time=source.time)
+        await engine.process(engine.queue.get(jid))
+        assert bool(store.rows("SELECT id FROM jobs WHERE kind='reply'")) is expected
+    finally:
+        store.close()
+
+
 @pytest.mark.parametrize('boundary', ['single','batch','delivery'])
 async def test_ambient_context_is_checked_again_at_final_send_boundary(tmp_path,boundary):
     now=datetime(2026,10,26,10,tzinfo=ZoneInfo('Asia/Shanghai'))

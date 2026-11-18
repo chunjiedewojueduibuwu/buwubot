@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import re
 import time
 from collections import deque
 from copy import copy
@@ -28,7 +29,7 @@ from .embedding import EmbeddingIndex, LocalEncoder
 from .forward_images import BATCH_SIZE, MAX_NOTE_CHARS, REQUEST_NOTE_CHARS, summarize_batch
 from .initiative import initiative_valid, owner_group_activity, owner_input, owner_target
 from .learning import LearningService, PluginLearningSource
-from .memory import MemoryProposal, ReviewRequired
+from .memory import InvalidMemoryOutput, MemoryProposal, ReviewRequired
 from .models import (
     INPUT_POLICY_VERSION,
     HealthModelClient,
@@ -179,7 +180,9 @@ class BotEngine:
         memory = copy(self.memory)
         memory.settings = settings
         return hashlib.sha256(json.dumps([settings.persona_fingerprint, memory.core_model_context(), INPUT_POLICY_VERSION,
-            'quoted-media-context-v2-forward-batches', PLAN_PROMPT, REPLY_PROMPT, TOOL_REPLY_PROMPT,
+            'quoted-media-context-v2-forward-batches',
+            [settings.chat_gateway_url, settings.chat_gateway_model, settings.casual_gateway_model],
+            PLAN_PROMPT, REPLY_PROMPT, TOOL_REPLY_PROMPT,
             REPLY_STYLE_TASKS, SCENE_PROMPT, EXPRESSION_PROMPT],
             ensure_ascii=False).encode()).hexdigest()
 
@@ -755,24 +758,24 @@ class BotEngine:
                 raise ValueError('memory consolidation requires DS primary adoption')
             try:
                 payload['result'] = service.validate_plan(snapshot, result.data).model_dump()
+            except Conflict:
+                self.queue.finish(job['id'], 'skipped_expired')
+                return
             except ValueError as exc:
                 if self._return_consolidation(job, 'structure', str(exc), result.data):
                     return
                 raise ReviewRequired('整理候选修正后仍不符合结构要求，保留材料待检查') from exc
-            except Conflict:
-                self.queue.finish(job['id'], 'skipped_expired')
-                return
             payload['origin_model'] = result.model
             self.queue.payload(job['id'], payload)
         try:
             service.validate_plan(snapshot, payload['result'])
+        except Conflict:
+            self.queue.finish(job['id'], 'skipped_expired')
+            return
         except ValueError as exc:
             if self._return_consolidation(job, 'structure', str(exc), payload['result']):
                 return
             raise ReviewRequired('整理候选修正后仍不符合结构要求，保留材料待检查') from exc
-        except Conflict:
-            self.queue.finish(job['id'], 'skipped_expired')
-            return
         review_policy = hashlib.sha256(review_prompt.encode()).hexdigest()
         if payload.get('review_policy') != review_policy:
             payload.pop('reviewed', None)
@@ -795,7 +798,8 @@ class BotEngine:
                     if self._return_consolidation(job, 'semantic', str(review.data.get('reason', '审核未通过')),
                                                   payload['result']):
                         return
-                    raise ReviewRequired('记忆关联缺少足够依据，保留候选待检查')
+                    self.queue.finish(job['id'], 'skipped_ineligible')
+                    return
                 payload.setdefault('reviewed_batches', []).append(batch_id)
                 self.queue.payload(job['id'], payload)
             payload['reviewed'] = True
@@ -983,6 +987,14 @@ class BotEngine:
                     and not any(self.store.rows("SELECT 1 FROM outgoing WHERE group_id=? AND qq_message_id=? "
                         "AND status='sent'",(key,str(part.get('data',{}).get('id'))))
                         for m in selected for part in m.segments if part.get('type')=='reply'))
+                if (ambient
+                        and re.fullmatch(r'[这那](?:不就|就)?是(?:在说)?你(?:本人)?[吗吧啊呀呢]?[。！？!?~～\s]*',
+                                         source.text.strip())
+                        and any(q.user_id != self.settings.self_id for q in
+                                memory.archive.quoted([source], limit=1, settings=memory.settings))):
+                    self.store.event("decision", "这句指向直接引用的群友，保持安静",
+                                     {"source_message_ids": [source.id]})
+                    continue
                 reply_id = self.queue.enqueue("reply", {"group_id": key,
                     "batch_id":jid, "persona_id":self.settings.persona_id,
                     "reply_style":topic.get('reply_style','auto'),
@@ -1037,6 +1049,15 @@ class BotEngine:
             'persona_hash':self.draft_fingerprint()},dedupe_key='scene:'+job['id']+':'+stamp,
             priority=job['priority'],source_time=job['source_time'])
         scene = self.queue.get(scene_id)
+        if scene['state'] == 'skipped_expired':
+            self.queue.finish(scene_id, 'pending', ready_at=0)
+            scene = self.queue.get(scene_id)
+        with self.store.transaction() as db:
+            db.execute("UPDATE jobs SET state='skipped_expired',last_error=NULL,updated_at=? "
+                "WHERE kind='scene' AND json_extract(payload,'$.parent_id')=? "
+                "AND json_extract(payload,'$.stage')=? AND id<>? "
+                "AND state IN ('pending','retry_wait','needs_attention')",
+                (self.clock().timestamp(), job['id'], stage, scene_id))
         if scene['state']=='succeeded':
             return scene['payload']['result']
         if scene['state']=='needs_attention':
@@ -1071,6 +1092,12 @@ class BotEngine:
         stage=payload.get('stage','scene')
         if stage not in {'scene','expression'}:
             raise ValueError('unknown auxiliary scene stage')
+        if (payload['persona_hash'] != self.draft_fingerprint()
+                or (payload.get('ambient_participation', False)
+                    and payload['incoming_order'] != self.memory.archive.incoming_order(
+                        payload['group_id'], self.settings.self_id))):
+            self._finish_scene(job, 'skipped_expired')
+            return
         result=await (review_reply if stage=='expression' else analyze_scene)(self.models,payload['packet'])
         parent=self.queue.get(payload['parent_id'])
         if (not self.allowed() or not self.channel_allowed(payload['group_id'])
@@ -1291,7 +1318,7 @@ class BotEngine:
                     "context_memory":memory.context_memory(now=self.clock().timestamp()),
                     "image_analyses":image_analyses,"image_coverage":image_coverage,"stickers": stickers,
                     "tools": self.tools.definitions()}, ensure_ascii=False)}]},
-            ], json_mode=True, max_tokens=1500 if style=='casual' else 3000)
+            ], json_mode=True, max_tokens=1500 if style=='casual' else 3000, reply_style=style)
             if not isinstance(result.data, dict):
                 raise ValueError("reply response must be an object")
             if (payload.get('ambient_participation') and not already_sent
@@ -1708,8 +1735,22 @@ class BotEngine:
                                  for message in sources) or any(segment.get('type') == 'reply' and segment.get('data', {}).get('id') is not None
                                  for message in sources for segment in message.segments)
         if "proposals" not in payload:
-            candidates = await memory.propose(sources, context_ids=payload.get("context_ids"),
-                                              review_feedback=payload.get('review_feedback'))
+            feedback = payload.get('review_feedback')
+            if 'output_feedback' in payload:
+                feedback = (feedback or {}) | {'schema_error': payload['output_feedback']}
+            try:
+                candidates = await memory.propose(sources, context_ids=payload.get("context_ids"),
+                                                  review_feedback=feedback)
+            except InvalidMemoryOutput as exc:
+                corrected = payload.get('output_corrected')
+                payload['output_corrected'] = True
+                payload['output_feedback'] = str(exc)[:500]
+                self.queue.payload(job['id'], payload)
+                if corrected:
+                    raise ReviewRequired('记忆模型输出修正后仍无效：' + str(exc)) from exc
+                self.queue.defer(job['id'], '将按格式错误说明重新整理记忆', now=self.clock().timestamp())
+                return
+            payload.pop('output_feedback', None)
             if 'replan_guard_epoch' in payload:
                 candidates = [p.model_copy(update={'snapshot_epoch':min(
                     p.snapshot_epoch,payload['replan_guard_epoch'])}) for p in candidates]
@@ -1729,6 +1770,7 @@ class BotEngine:
                     self.queue.payload(job['id'],payload)
                     self.queue.finish(job['id'],'pending',ready_at=self.clock().timestamp()+.5)
                 return
+        ineligible = False
         for i, raw in enumerate(payload["proposals"]):
             if i in payload["applied"]:
                 continue
@@ -1738,6 +1780,10 @@ class BotEngine:
                 self.queue.payload(job['id'],payload)
                 continue
             if memory.has_recalled_source(proposal.source_message_ids):
+                continue
+            if proposal.confidence < 0.75:
+                # Keep the proposed text in the job, without turning it into an asserted fact.
+                ineligible = True
                 continue
             if proposal.snapshot_epoch > source_epoch:
                 proposal = proposal.model_copy(update={'snapshot_epoch':source_epoch})
@@ -1750,7 +1796,8 @@ class BotEngine:
             if memory.has_maintenance_guard(proposal):
                 if payload['applied'] or payload.get('maintenance_replanned') or any(
                         memory.has_manual_guard(MemoryProposal.model_validate(item)) for item in payload['proposals']):
-                    raise Conflict('旧候选涉及已维护来源，保留材料等待检查')
+                    ineligible = True
+                    continue
                 payload['maintenance_replanned']=True
                 payload['replan_guard_epoch']=min(payload.get('replan_guard_epoch',proposal.snapshot_epoch),
                     *(item.get('snapshot_epoch',0) for item in payload['proposals']))
@@ -1797,7 +1844,8 @@ class BotEngine:
                             self.queue.payload(job['id'], payload)
                             self.queue.finish(job['id'], 'pending', ready_at=self.clock().timestamp()+.5)
                         return
-                    raise ReviewRequired("记忆审核未通过：" + reason)
+                    ineligible = True
+                    continue
             committed = await self.coordinator.commit(lambda p=proposal, r=reviewed:
                 None if memory.has_recalled_source(p.source_message_ids) else memory.commit(
                     p, reviewed=r, source_snapshots=payload["messages"]), background=True)
@@ -1819,7 +1867,8 @@ class BotEngine:
                     mutation_since=self.store.get_state('memory_consolidation_mutation_since',0)),background=True)
             except ValueError:
                 self.store.event('memory','教导材料暂不符合整理范围，原近期记忆保留',{'job_id':job['id']})
-        self.queue.finish(job["id"])
+        self.queue.finish(job["id"], "skipped_ineligible" if ineligible and not payload["applied"]
+                          else "succeeded")
 
     async def _image_job(self, job, memory=None, stickers=None):
         memory = memory or self.memory
@@ -2027,8 +2076,11 @@ class BotEngine:
                 if current["state"] not in {"held", "abandoned"}:
                     self.queue.finish(job["id"], "pending",ready_at=self.clock().timestamp() + .3)
             except ModelUnavailable as exc:
+                delay = exc.retry_after
+                if not exc.needs_attention:
+                    delay = max(delay, min(3600, 30 * 2 ** min(max(job["attempts"]-1, 0), 7)))
                 self.queue.defer(job["id"], str(exc), now=self.clock().timestamp(),
-                                 retry_after=exc.retry_after, needs_attention=exc.needs_attention)
+                                 retry_after=delay, needs_attention=exc.needs_attention)
             except (Conflict, ReviewRequired) as exc:
                 self.queue.defer(job["id"], str(exc), now=self.clock().timestamp(), needs_attention=True)
             except (ValueError, KeyError, TypeError) as exc:
@@ -2041,18 +2093,26 @@ class BotEngine:
                 status = exc.response.status_code
                 stale_image = (job['kind'] in {'image', 'forward-images'}
                                and 400 <= status < 500 and status not in {408, 429})
-                delay = max(21600 if stale_image else 0,
+                transient = status in {408, 429} or status >= 500
+                backoff = min(3600, 30 * 2 ** min(max(job["attempts"]-1, 0), 7)) if transient else 0
+                delay = max(21600 if stale_image else backoff,
                             min(86400, retry_after_seconds(exc.response.headers.get('retry-after'))))
                 reason = f'依赖 HTTP {status}'
                 if stale_image:
                     reason += '，图片来源暂不可用，保留任务并低频重试'
                 self.queue.defer(job['id'], reason, now=self.clock().timestamp(), retry_after=delay)
             except (ChannelError, httpx.HTTPError, OSError) as exc:
+                delay = 0
+                if isinstance(exc, httpx.PoolTimeout):
+                    delay = min(3600, 300 * 2 ** min(max(job["attempts"]-1, 0), 4))
                 self.queue.defer(job["id"], f"依赖暂不可用 ({type(exc).__name__})",
-                                 now=self.clock().timestamp())
+                                 now=self.clock().timestamp(), retry_after=delay)
             except Exception as exc:  # noqa: BLE001 -- retain unknown failures for human repair
                 self.queue.defer(job["id"], f"任务需要人工检查 ({type(exc).__name__})",
                                  now=self.clock().timestamp(), needs_attention=True)
+            finally:
+                # Expired/cached jobs may complete without awaiting any I/O.
+                await asyncio.sleep(0)
 
     async def _index_loop(self):
         while not self._stopping:

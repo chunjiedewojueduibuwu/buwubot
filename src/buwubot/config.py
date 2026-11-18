@@ -130,6 +130,10 @@ class Settings(BaseModel):
     workbuddy_url: str = "http://127.0.0.1:3065/v1"
     workbuddy_key: SecretStr = SecretStr("")
     primary_model: str = "cn:deepseek-v4.1-flash"
+    chat_gateway_url: str = ""
+    chat_gateway_key: SecretStr = SecretStr("")
+    chat_gateway_model: str = ""
+    casual_gateway_model: str = ""
     scene_analysis_enabled: bool = False
     auxiliary_model: str = "cn:glm-5.3-flash"
     reviewer_model: str = "cn:glm-5.3-flash"
@@ -257,6 +261,8 @@ class Settings(BaseModel):
 
     @model_validator(mode="after")
     def ordered_routine(self):
+        if (self.chat_gateway_model or self.casual_gateway_model) and not self.chat_gateway_url.startswith(("http://", "https://")):
+            raise ValueError("聊天首选模型需要 HTTP 或 HTTPS API 地址")
         if not self.reboot_wakeup <= self.continuous_wakeup < self.bedtime:
             raise ValueError("routine requires reboot wake <= continuous wake < bedtime")
         return self
@@ -273,13 +279,13 @@ class Settings(BaseModel):
 
     def storage(self) -> dict:
         result = self.model_dump(mode="json")
-        for name in ("workbuddy_key", "qq_token", "qq_ws_token", "embedding_key", "snowluma_password"):
+        for name in ("workbuddy_key", "chat_gateway_key", "qq_token", "qq_ws_token", "embedding_key", "snowluma_password"):
             result[name] = getattr(self, name).get_secret_value()
         return result
 
     def public(self) -> dict:
         result = self.model_dump(mode="json")
-        for name in ("workbuddy_key", "qq_token", "qq_ws_token", "embedding_key", "snowluma_password"):
+        for name in ("workbuddy_key", "chat_gateway_key", "qq_token", "qq_ws_token", "embedding_key", "snowluma_password"):
             result.pop(name)
             result[f"{name}_set"] = bool(getattr(self, name).get_secret_value())
         return result

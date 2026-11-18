@@ -5,7 +5,6 @@ import pytest
 from test_consolidation import engine_pair, result
 
 from buwubot.consolidation import MemoryConsolidation
-from buwubot.memory import ReviewRequired
 from buwubot.models import Completion
 
 
@@ -57,7 +56,7 @@ async def test_bad_plan_is_corrected_before_any_formal_write(tmp_path, failure, 
         store.close()
 
 
-async def test_two_corrections_then_retain_material_until_explicit_retry(tmp_path):
+async def test_two_corrections_then_close_unsupported_plan(tmp_path):
     store, engine, _, models, ids = await engine_pair(tmp_path)
     async def call(role, *args, **kwargs):
         return Completion('', engine.settings.primary_model if role == 'memory' else 'checker',
@@ -70,26 +69,13 @@ async def test_two_corrections_then_retain_material_until_explicit_retry(tmp_pat
         assert engine.queue.get(jid)['payload']['correction_attempts'] == 1
         await engine.process(engine.queue.get(jid))
         assert engine.queue.get(jid)['payload']['correction_attempts'] == 2
-        with pytest.raises(ReviewRequired):
-            await engine.process(engine.queue.get(jid))
-        payload = engine.queue.get(jid)['payload']
+        await engine.process(engine.queue.get(jid))
+        saved = engine.queue.get(jid)
+        assert saved['state'] == 'skipped_ineligible' and saved['last_error'] is None
+        payload = saved['payload']
         assert 'result' in payload and 'review_feedback' in payload
         assert not store.rows('SELECT * FROM memory_consolidation_seen')
-        engine.queue.defer(jid, 'still rejected', now=engine.clock().timestamp(), needs_attention=True)
-        assert engine.queue.retry(jid)
-        calls = []
-        async def corrected(role, messages, **kwargs):
-            calls.append(role)
-            if role in {'auxiliary','memory'}:
-                packet = json.loads(messages[-1]['content'])
-                assert packet['review_feedback']['reason'] == '仍无依据'
-                return Completion('', engine.settings.primary_model if role == 'memory' else 'helper', result(ids))
-            return Completion('', 'checker', {'approved':True})
-        models.call = corrected
-        await engine.process(engine.queue.get(jid))
-        assert engine.queue.get(jid)['state'] == 'succeeded'
-        assert calls == ['auxiliary','memory','review']
-        assert store.rows('SELECT * FROM memory_consolidation_seen')
+        assert not engine.queue.retry(jid)
     finally:
         store.close()
 

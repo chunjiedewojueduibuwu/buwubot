@@ -11,7 +11,7 @@ from datetime import datetime
 from itertools import zip_longest
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_serializer
 
 from .affect import EmotionScores
 from .config import Settings
@@ -35,6 +35,7 @@ from .memory_prompts import (
     schema_prompt,
 )
 from .memory_recollection import RECOLLECTION_PROMPT, bind_recollection
+from .models import ModelUnavailable
 from .schedule import SHANGHAI
 from .store import Conflict, Store
 
@@ -47,6 +48,10 @@ def core_scope(persona_id: str) -> str:
 
 
 class ReviewRequired(ValueError):
+    pass
+
+
+class InvalidMemoryOutput(ValueError):
     pass
 
 
@@ -1131,15 +1136,27 @@ class MemoryService:
             {"role": "system", "content": schema_prompt(MEMORY_PREPARATION_PROMPT,self.schema_version())},
             {"role": "user", "content": json.dumps(data, ensure_ascii=False)},
         ], json_mode=True)
-        data['prepared_candidates'] = [p.model_dump() for p in self._parse_proposals(
-            prepared, messages, epoch=epoch, context_ids=context_ids)]
+        data['prepared_candidates'] = [p.model_dump() for p in self._parse_model_proposals(
+            '辅助提取', prepared, messages, epoch=epoch, context_ids=context_ids)]
         result = await self.models.call("memory", [
             {"role": "system", "content": schema_prompt(MEMORY_ADOPTION_PROMPT,self.schema_version())},
             {"role": "user", "content": json.dumps(data, ensure_ascii=False)},
         ], json_mode=True)
         if result.model != self.settings.primary_model:
             raise ValueError('memory proposals require the primary model')
-        return self._parse_proposals(result, messages, epoch=epoch, context_ids=context_ids)
+        return self._parse_model_proposals('主模型采纳', result, messages, epoch=epoch, context_ids=context_ids)
+
+    def _parse_model_proposals(self, stage, result, messages, *, epoch, context_ids):
+        try:
+            return self._parse_proposals(result, messages, epoch=epoch, context_ids=context_ids)
+        except ValidationError as exc:
+            issue = exc.errors(include_input=False, include_context=False)[0]
+            field = '.'.join(map(str, issue['loc']))
+            raise InvalidMemoryOutput(f"{stage}：{field} ({issue['type']})") from exc
+        except (TypeError, KeyError) as exc:
+            raise InvalidMemoryOutput(f'{stage}：核对字段类型和原消息 ID') from exc
+        except ValueError as exc:
+            raise InvalidMemoryOutput(f'{stage}：{exc}') from exc
 
     def has_recalled_source(self, ids):
         return any((source := self.archive.get(mid)) and source.recalled for mid in ids)
@@ -1235,7 +1252,7 @@ class MemoryService:
 
     async def review(self, proposal: MemoryProposal, sources: list[dict]) -> tuple[bool, str]:
         if not self.models:
-            return False, "审核模型未配置"
+            raise ModelUnavailable("审核模型未配置", needs_attention=True)
         current = self.get(proposal.memory_id) if proposal.memory_id else None
         result = await self.models.call("review", [
             {"role": "system", "content": '核对候选与原始群聊、现有记忆是否一致，重点检查人物、'
@@ -1262,9 +1279,9 @@ class MemoryService:
                  if proposal.persona_id == self.settings.persona_id else [],
              "members":self.archive.members(proposal.group_id)}, ensure_ascii=False)},
         ], json_mode=True, exclude_model=proposal.origin_model)
-        if not isinstance(result.data, dict):
-            return False, "审核结果格式无效"
-        return result.data.get("approved") is True, str(result.data.get("reason", ""))[:500]
+        if not isinstance(result.data, dict) or type(result.data.get("approved")) is not bool:
+            raise ValueError("审核结果缺少布尔值 approved")
+        return result.data["approved"], str(result.data.get("reason", ""))[:500]
 
     def cleanup(self, *, now: float | None = None):
         cutoff = (now if now is not None else time.time()) - self.settings.retention_days * 86400

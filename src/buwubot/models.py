@@ -124,6 +124,7 @@ class ModelClient:
         self._primary_lock = asyncio.Lock()
         self._memory_lock = asyncio.Lock()
         self._requests = set()
+        self._chat_probe_at = {}
 
     def prioritize(self, role):
         if model_lane(role) == 'primary' and role != 'primary' and self.before_primary:
@@ -138,7 +139,8 @@ class ModelClient:
             await self.http.aclose()
 
     async def call(self, role: str, payload: list[dict], *, json_mode: bool = False,
-                   exclude_model: str | None = None, streaming: bool = False, max_tokens: int = 3000) -> Completion:
+                   exclude_model: str | None = None, streaming: bool = False, max_tokens: int = 3000,
+                   reply_style: str = 'auto') -> Completion:
         lane = model_lane(role)
         self.prioritize(role)
         payload = [dict(message) for message in payload]
@@ -187,7 +189,8 @@ class ModelClient:
                 # Cancelling a local learning wait must release the decision slot even
                 # if the upstream transport ignores cancellation. Its late result is discarded.
                 task = asyncio.create_task(self._request(role, payload, json_mode=json_mode,
-                                                        exclude_model=exclude_model, streaming=streaming, max_tokens=max_tokens))
+                                                        exclude_model=exclude_model, streaming=streaming,
+                                                        max_tokens=max_tokens, reply_style=reply_style))
                 self._requests.add(task)
                 def done(request):
                     self._requests.discard(request)
@@ -202,9 +205,35 @@ class ModelClient:
                     raise
         return await self._request(role, payload, json_mode=json_mode, exclude_model=exclude_model, streaming=streaming, max_tokens=max_tokens)
 
-    async def _request(self, role, payload, *, json_mode, exclude_model, streaming=False, max_tokens=3000):
+    async def _request(self, role, payload, *, reply_style='auto', **kwargs):
+        if role == 'chat':
+            model = self.settings.chat_gateway_model
+            if reply_style == 'casual' and self.settings.casual_gateway_model:
+                model = self.settings.casual_gateway_model
+            failures, probe_at = self._chat_probe_at.get(model, (0, 0))
+            if model and model != kwargs.get('exclude_model') and time.monotonic() >= probe_at:
+                try:
+                    result = await self._complete(role, payload, preferred_model=model, **kwargs)
+                except ModelUnavailable as exc:
+                    if not exc.shared:
+                        raise
+                    delay = min(300, 30 * 2 ** min(failures, 4))
+                    self._chat_probe_at[model] = (failures + 1, time.monotonic() + max(delay, exc.retry_after))
+                    logger.info("event=chat_gateway_fallback model=%s reason=%s", model, exc)
+                else:
+                    self._chat_probe_at.pop(model, None)
+                    return result
+        return await self._complete(role, payload, **kwargs)
+
+    async def _complete(self, role, payload, *, json_mode, exclude_model, streaming=False,
+                        max_tokens=3000, preferred_model=''):
         cfg = self.settings
-        if model_lane(role) == "primary":
+        preferred = bool(preferred_model)
+        url = cfg.chat_gateway_url if preferred else cfg.workbuddy_url
+        key = cfg.chat_gateway_key if preferred else cfg.workbuddy_key
+        if preferred:
+            choices = [preferred_model]
+        elif model_lane(role) == "primary":
             choices = [cfg.primary_model]
         elif role == "review":
             choices = [cfg.reviewer_model, cfg.auxiliary_model]
@@ -236,10 +265,10 @@ class ModelClient:
                 body["response_format"] = {"type": "json_object"}
             started = time.monotonic()
             try:
-                async with asyncio.timeout(cfg.model_timeout_seconds):
+                async with asyncio.timeout(min(30, cfg.model_timeout_seconds) if preferred else cfg.model_timeout_seconds):
                     response = await self.http.post(
-                        cfg.workbuddy_url.rstrip("/") + "/chat/completions", json=body,
-                        headers={"Authorization": "Bearer " + cfg.workbuddy_key.get_secret_value()},
+                        url.rstrip("/") + "/chat/completions", json=body,
+                        headers={"Authorization": "Bearer " + key.get_secret_value()},
                     )
                 if asyncio.current_task().cancelling():
                     raise asyncio.CancelledError
@@ -252,16 +281,25 @@ class ModelClient:
                             role, model, (time.monotonic() - started) * 1000)
                 errors.append((False, "gateway response deadline exceeded"))
                 shared_errors.append(True)
+                if preferred:
+                    break
                 continue
             except httpx.HTTPError:
                 errors.append((False, "gateway transport unavailable"))
                 shared_errors.append(True)
+                if preferred:
+                    break
                 continue
             if response.status_code != 200:
                 fatal = response.status_code in {400, 401, 403, 404, 422}
                 errors.append((fatal, f"gateway HTTP {response.status_code}"))
-                shared_errors.append(response.status_code in {401,403,404,429} or response.status_code>=500)
+                region_blocked = (preferred and response.status_code == 400
+                                  and 'location is not supported' in response.text.casefold())
+                shared_errors.append(region_blocked or response.status_code in {401,403,404,408,429}
+                                     or response.status_code>=500)
                 retry_after = max(retry_after, retry_after_seconds(response.headers.get("retry-after")))
+                if preferred and shared_errors[-1]:
+                    break
                 continue
             try:
                 choice = (sse_choice(response.text) if 'text/event-stream' in response.headers.get('content-type', '')
@@ -300,10 +338,11 @@ class HealthModelClient:
     def __init__(self, client: ModelClient):
         self.client = client
         self.states = {lane: {"status": "unchecked", "retry_at": 0.0}
-                       for lane in ("primary", "auxiliary")}
+                       for lane in ("primary", "auxiliary", "chat", "casual_chat")}
         self._probes = {lane: asyncio.Lock() for lane in self.states}
 
     def reset(self):
+        self.client._chat_probe_at.clear()
         for state in self.states.values():
             state.update(status="unchecked", retry_at=0.0)
 
@@ -313,15 +352,21 @@ class HealthModelClient:
 
     async def call(self, role, payload, **kwargs):
         lane = model_lane(role)
+        if role == 'chat':
+            cfg = self.client.settings
+            if kwargs.get('reply_style') == 'casual' and cfg.casual_gateway_model:
+                lane = 'casual_chat'
+            elif cfg.chat_gateway_model:
+                lane = 'chat'
         self.client.prioritize(role)
         state = self.states[lane]
         if state["status"] in {"unavailable", "needs_attention"}:
             async with self._probes[lane]:
-                if state["status"] == "needs_attention":
+                if state["status"] == "needs_attention" and lane in {'primary','auxiliary'}:
                     raise ModelUnavailable("模型认证或配置需要修复", needs_attention=True)
                 if time.time() < state["retry_at"]:
                     raise ModelUnavailable("模型服务等待恢复探测",
-                                           retry_after=state["retry_at"] - time.time())
+                                           retry_after=max(300, state["retry_at"] - time.time()))
                 return await self._call(lane, role, payload, **kwargs)
         return await self._call(lane, role, payload, **kwargs)
 

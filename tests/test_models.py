@@ -8,6 +8,67 @@ from buwubot.config import Settings
 from buwubot.models import HealthModelClient, ModelClient, ModelUnavailable
 
 
+async def test_chat_prefers_gemini_and_recovers_after_gateway_failure(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr('buwubot.models.time.monotonic', lambda: now[0])
+    calls = []
+    cfg = Settings(workbuddy_url='http://old.test/v1', workbuddy_key='old',
+        chat_gateway_url='http://new.test/v1', chat_gateway_key='new',
+        chat_gateway_model='pg/gemini-3.8-flash')
+
+    def handler(request):
+        host = request.url.host
+        calls.append(host)
+        if host == 'new.test' and now[0] < 1100:
+            return httpx.Response(503)
+        assert request.headers['authorization'] == ('Bearer new' if host == 'new.test' else 'Bearer old')
+        return httpx.Response(200, json={'choices':[{'message':{'content':'ok'}}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = HealthModelClient(ModelClient(cfg, http=http))
+        assert (await client.call('chat', [])).model == cfg.primary_model
+        await client.call('chat', [])
+        await client.call('memory', [])
+        now[0] += 400
+        assert (await client.call('chat', [])).model == cfg.chat_gateway_model
+    assert calls == ['new.test', 'old.test', 'old.test', 'old.test', 'new.test']
+    assert 'chat_gateway_key' not in cfg.public()
+
+
+async def test_casual_routing_falls_back_directly_to_ds_and_recovers(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr('buwubot.models.time.monotonic', lambda: now[0])
+    lite, flash = 'ag/gemini-3.5-flash-lite', 'pg/gemini-3.8-flash'
+    seen = []
+    cfg = Settings(chat_gateway_url='http://chat.test/v1', chat_gateway_model=flash,
+                   casual_gateway_model=lite)
+
+    def handler(request):
+        model = json.loads(request.content)['model']
+        seen.append(model)
+        if model == lite and 1000 < now[0] < 1090:
+            return httpx.Response(503)
+        return httpx.Response(200, json={'choices':[{'message':{'content':'ok'}}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = HealthModelClient(ModelClient(cfg, http=http))
+        assert (await client.call('chat', [], reply_style='casual')).model == lite
+        assert (await client.call('chat', [], reply_style='help')).model == flash
+        now[0] = 1001
+        assert (await client.call('chat', [], reply_style='casual')).model == cfg.primary_model
+        now[0] = 1020
+        assert (await client.call('chat', [], reply_style='casual')).model == cfg.primary_model
+        now[0] = 1031
+        assert (await client.call('chat', [], reply_style='casual')).model == cfg.primary_model
+        now[0] = 1061
+        assert (await client.call('chat', [], reply_style='casual')).model == cfg.primary_model
+        now[0] = 1091
+        assert (await client.call('chat', [], reply_style='casual')).model == lite
+        assert (await client.call('planning', [])).model == cfg.primary_model
+    ds = cfg.primary_model
+    assert seen == [lite, flash, lite, ds, ds, lite, ds, ds, lite, ds]
+
+
 async def test_auxiliary_expression_can_contribute_text_but_effects_stay_coordinated():
     seen=[]
     async def handler(request):

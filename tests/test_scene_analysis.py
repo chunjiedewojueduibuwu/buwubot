@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 
 from buwubot.models import Completion
@@ -8,6 +10,31 @@ def valid():
     return {'target_ids':['g:1'],'addressee':'bot','speech_act':'请求私聊',
         'known_facts':['明确叫到助手'],'unknowns':[],
         'excluded_topics':['查文献'],'execution_gap':'当前工具无跨会话发送'}
+
+
+async def test_worker_yields_between_immediately_completed_jobs(tmp_path):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from test_engine import build
+
+    store, engine, _, _ = build(tmp_path, lambda: datetime(2026, 11, 12, 18,
+        tzinfo=ZoneInfo('Asia/Shanghai')))
+    processed = []
+    observed = []
+    engine.queue.claim = lambda *args, **kwargs: {'id':'test', 'payload':{}}
+    async def process(job):
+        processed.append(job['id'])
+        if len(processed) == 10:
+            engine._stopping = True
+    async def observe():
+        observed.append(len(processed))
+    engine.process = process
+    try:
+        await asyncio.gather(engine._worker(['scene']), observe())
+        assert observed[0] < 10
+    finally:
+        store.close()
 
 
 def test_scene_rejects_wrong_ids_unknown_fields_and_nontext():
@@ -105,6 +132,58 @@ async def test_changed_or_invalid_auxiliary_result_never_enters_reply_or_memory(
             assert len(store.rows("SELECT id FROM jobs WHERE kind='scene'"))==2
         assert 'result' not in engine.queue.get(scene['id'])['payload']
         assert not qq.sent and not store.rows('SELECT id FROM memories')
+    finally:
+        store.close()
+
+
+async def test_new_scene_retires_waiting_predecessor_before_model_call(tmp_path):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from test_engine import build
+
+    now = datetime(2026, 11, 12, 18, tzinfo=ZoneInfo('Asia/Shanghai'))
+    store, engine, _, models = build(tmp_path, lambda: now)
+    engine.settings = engine.settings.model_copy(update={'scene_analysis_enabled': True})
+    jid = engine.queue.enqueue('reply', {'group_id':'123','ambient_participation':True},
+        dedupe_key='scene-parent', priority=1, source_time=now.timestamp())
+    packet = {'targets':[{'id':'g:1','user_id':'22'}],'recent_chat':[]}
+    try:
+        engine.scene_material(engine.queue.get(jid), packet)
+        old = engine.queue.get(store.rows("SELECT id FROM jobs WHERE kind='scene'")[0]['id'])
+        engine.queue.defer(old['id'], '模型暂不可用', now=now.timestamp())
+        engine.scene_material(engine.queue.get(jid), packet | {'recent_chat':[{'id':'g:2'}]})
+        assert engine.queue.get(old['id'])['state'] == 'skipped_expired'
+        await engine.process(old)
+        assert models.calls == []
+        assert len(store.rows("SELECT id FROM jobs WHERE kind='scene' AND state='pending'")) == 1
+        engine.scene_material(engine.queue.get(jid), packet)
+        assert engine.queue.get(old['id'])['state'] == 'pending'
+        assert len(store.rows("SELECT id FROM jobs WHERE kind='scene' AND state='pending'")) == 1
+    finally:
+        store.close()
+
+
+async def test_stale_scene_is_discarded_before_calling_auxiliary_model(tmp_path):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from test_engine import build
+
+    now = datetime(2026, 11, 12, 18, tzinfo=ZoneInfo('Asia/Shanghai'))
+    store, engine, _, models = build(tmp_path, lambda: now)
+    engine.settings = engine.settings.model_copy(update={'scene_analysis_enabled': True})
+    jid = engine.queue.enqueue('reply', {'group_id':'123','ambient_participation':True},
+        dedupe_key='scene-parent', priority=1, source_time=now.timestamp())
+    try:
+        engine.scene_material(engine.queue.get(jid), {'targets':[{'id':'g:1','user_id':'22'}]})
+        scene = engine.queue.get(store.rows("SELECT id FROM jobs WHERE kind='scene'")[0]['id'])
+        engine.memory.archive.accept({'post_type':'message','message_type':'group','self_id':11,
+            'group_id':123,'user_id':22,'message_id':2,'time':now.timestamp(),
+            'message':[{'type':'text','data':{'text':'后续消息'}}]}, engine.settings)
+        await engine.process(scene)
+        assert engine.queue.get(scene['id'])['state'] == 'skipped_expired'
+        assert models.calls == []
     finally:
         store.close()
 

@@ -146,6 +146,8 @@ def test_saving_memory_curves_does_not_reactivate_unrelated_failed_jobs(tmp_path
         jid=queue.enqueue('scan',{'group_id':'123'},dedupe_key='failed-chat',priority=0,source_time=100)
         queue.defer(jid,'keep diagnostic',now=100,needs_attention=True)
         before=queue.get(jid)
+        auth_id=queue.enqueue('memory',{},dedupe_key='auth-failure',priority=2,source_time=100)
+        queue.defer(auth_id,'gateway HTTP 401',now=100,needs_attention=True)
         cfg=client.get('/api/config').json()
         policies=cfg['settings']['memory_policies']
         policies['recent']['curve_shape']='dual'
@@ -155,8 +157,8 @@ def test_saving_memory_curves_does_not_reactivate_unrelated_failed_jobs(tmp_path
         if gateway_change:changes['workbuddy_url']='http://127.0.0.1:4000/v1'
         result=client.patch('/api/config',json={'revision':cfg['revision'],'changes':changes})
         assert result.status_code==200
-        if gateway_change:assert queue.get(jid)['state']=='pending'
-        else:assert queue.get(jid)==before
+        assert queue.get(jid)==before
+        assert queue.get(auth_id)['state']==('pending' if gateway_change else 'needs_attention')
 
 
 async def test_delayed_merge_uses_original_event_time_not_maintenance_time(tmp_path,monkeypatch):

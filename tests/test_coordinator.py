@@ -28,6 +28,30 @@ def test_queue_priority_deduplication_and_failure_survive_restart(tmp_path):
     store.close()
 
 
+def test_legacy_candidate_cleanup_preserves_other_proposals_and_faults(tmp_path):
+    path = tmp_path / "bot.db"
+    store = Store(path)
+    queue = JobQueue(store)
+    only_weak = {"proposals": [{"confidence": .5}], "applied": []}
+    mixed = {"proposals": [{"confidence": .5}, {"confidence": .9}], "applied": []}
+    weak = queue.enqueue("memory", only_weak, dedupe_key="weak", priority=2, source_time=1)
+    valid = queue.enqueue("memory", mixed, dedupe_key="mixed", priority=2, source_time=1)
+    fault = queue.enqueue("memory", only_weak, dedupe_key="fault", priority=2, source_time=1)
+    for jid in (weak, valid):
+        queue.defer(jid, "uncertain fact must remain a candidate", now=1, needs_attention=True)
+    queue.defer(fault, "gateway HTTP 401", now=1, needs_attention=True)
+    store.close()
+    store = Store(path)
+    queue = JobQueue(store)
+    try:
+        assert queue.get(weak)["state"] == "skipped_ineligible"
+        assert queue.get(weak)["payload"] == only_weak and not queue.retry(weak)
+        assert queue.get(valid)["state"] == "pending" and queue.get(valid)["payload"] == mixed
+        assert queue.get(fault)["state"] == "needs_attention"
+    finally:
+        store.close()
+
+
 @pytest.mark.parametrize('rejected', [True, False])
 def test_retry_rebuilds_rejected_consolidation_but_preserves_transport_progress(tmp_path, rejected):
     store = Store(tmp_path/'retry.db')

@@ -16,6 +16,7 @@ const labels = {setup:"等待配置", paused:"人工暂停", active:"活跃中",
   unchecked:"待检查", available:"可用", unavailable:"等待恢复", needs_attention:"需要检查", disabled:"关闭",
   loading:"正在加载", ready:"已就绪", error:"需要检查", pending:"待处理", running:"处理中", retry_wait:"等待重试",
   succeeded:"已完成", skipped_uncertain:"发送结果不明，已跳过", skipped_recalled:"原消息已撤回", skipped_expired:"任务已过期或取消",
+  skipped_ineligible:"未达到记忆采纳条件",
   skipped_duplicate:"同一消息已有回复，已跳过",
   skipped_silent:"保持沉默",
   core:"核心记忆", feeling:"情绪感受", context:"动态上下文", long_term:"长期记忆", important:"重要长期", secondary:"次要长期", recent:"近期记忆", greeting:"问候", scan:"话题判断", reply:"回复",
@@ -337,10 +338,14 @@ async function loadConfig(retrievalOnly = false) {
       h("p",{class:"hint"},h("a",{href:"#activity-qq"},"前往 QQ 聊天设置账号、连接和授权会话"))]),
     configSection("模型连接", "通过你配置的兼容 API 网关调用模型。密钥留空会保留已保存值；首次配置按服务端要求填写，免鉴权网关可使用自定义非敏感占位值。", [
       field("workbuddy_url","模型 API 地址","url"),field("workbuddy_key","API 密钥","password"),
-      field("primary_model","主意识模型","text","固定使用 DS，填写网关提供的准确模型名称。"),
+      field("primary_model","默认模型 / 聊天备用模型","text","填写原网关提供的 DS 模型名称。"),
+      field("chat_gateway_url","聊天首选 API 地址","url"),
+      field("chat_gateway_key","聊天首选 API 密钥","password"),
+      field("chat_gateway_model","求助与通用聊天模型","text","不可用时切到默认连接。"),
+      field("casual_gateway_model","闲聊首选模型","text","使用同一个聊天 API 地址和密钥。留空时使用通用聊天模型，故障时切到默认连接。"),
       field("auxiliary_model","后台辅助模型"),
       field("scene_analysis_enabled","辅助对话核对","checkbox","后台梳理对象与话题，并核对普通回复中的无依据状态、行动承诺和串题。"),field("reviewer_model","独立复核模型"),
-      h("p",{class:"hint"},`主意识：${config.settings.primary_model}。DS 故障时保留任务等待恢复，其他模型不代答。`)]),
+      h("p",{class:"hint"},`聊天首选：${config.settings.chat_gateway_model || config.settings.primary_model}。后台默认：${config.settings.primary_model}。`)]),
     configSection("本体作息", "为断电前预留休息时间。暂停时不处理聊天或后台 AI，仅保留管理页和定时恢复；不自动发送早晚安。", [
       field("routine_enabled","启用作息模式","checkbox"),field("bedtime","开始休息时间","time"),
       field("reboot_wakeup","开机后最早恢复时间","time"),field("continuous_wakeup","持续供电恢复时间","time")]),
@@ -666,8 +671,13 @@ async function loadRecords() {
       ["needs_attention","retry_wait"].includes(item.state)?button("重试",async()=>{await api(`jobs/${item.id}/retry`,"POST",{});await loadRecords();}):"—"]);
   }
   const filter = recordType==="jobs" ? h("div",{class:"filter-bar"},h("label",{class:"field"},"任务状态",
-    h("select",{onChange:event=>{jobState=event.target.value;offset=0;run(loadRecords);}},["","pending","running","retry_wait","needs_attention","succeeded","skipped_uncertain"].map(value=>
-      h("option",{value,selected:value===jobState},value?textLabel(value):"全部状态"))))) : h("p",{class:"hint"},recordType==="messages" ?
+    h("select",{onChange:event=>{jobState=event.target.value;offset=0;run(loadRecords);}},["","pending","running","retry_wait","needs_attention","succeeded","skipped_uncertain","skipped_ineligible"].map(value=>
+      h("option",{value,selected:value===jobState},value?textLabel(value):"全部状态")))),
+    button("全部重试",async()=>{
+      const {requeued}=await api("jobs/retry-all","POST",{});
+      if(recordType==="jobs" && page==="records"){offset=0;await loadRecords();}
+      notify(requeued ? `已将 ${requeued} 项任务重新排队` : "暂无可重试的任务");
+    }), h("p",{class:"hint"},"重新排队所有等待重试的任务，含其他分页。需要检查的任务可在修复后逐条重试。")) : h("p",{class:"hint"},recordType==="messages" ?
       `原始记录保留约 ${config.settings.retention_days} 天。只显示已授权会话的记录。` : "记录回复、保持沉默和收藏表情包的简短原因，按需刷新查看。");
   $("#content").replaceChildren(tabs,filter,table(headings,rows),pager(result.total ?? result.items.length,loadRecords));
 }

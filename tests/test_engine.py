@@ -1332,8 +1332,6 @@ async def test_memory_lane_runs_while_images_block_and_context_is_not_starved(tm
 
 @pytest.mark.parametrize('quoted_source', ['external', 'same_batch', 'missing'])
 async def test_quoted_member_memory_requires_review_even_for_secondary_tier(tmp_path, quoted_source):
-    from buwubot.memory import ReviewRequired
-
     now = datetime(2026, 10, 25, 13, tzinfo=ZoneInfo('Asia/Shanghai'))
     store, engine, _, models = build(tmp_path, lambda: now)
     engine.ingest({'post_type':'message', 'message_type':'group', 'group_id':123,
@@ -1362,8 +1360,8 @@ async def test_quoted_member_memory_requires_review_even_for_secondary_tier(tmp_
         'review_feedback':{'reason':'One correction was already attempted'}},
         dedupe_key='quoted-member-review', priority=2, source_time=introduction.time)
     try:
-        with pytest.raises(ReviewRequired):
-            await engine.process(engine.queue.get(jid))
+        await engine.process(engine.queue.get(jid))
+        assert engine.queue.get(jid)['state'] == 'skipped_ineligible'
         assert roles == ['auxiliary', 'memory', 'review']
         assert not store.rows('SELECT id FROM memories')
     finally:
@@ -1372,8 +1370,6 @@ async def test_quoted_member_memory_requires_review_even_for_secondary_tier(tmp_
 
 @pytest.mark.parametrize('approved', [True, False])
 async def test_memory_review_replans_once_and_reviews_lower_tier_after_restart(tmp_path, approved):
-    from buwubot.memory import ReviewRequired
-
     now = datetime(2026, 10, 25, 13, tzinfo=ZoneInfo('Asia/Shanghai'))
     store, engine, _, models = build(tmp_path, lambda: now)
     source = engine.ingest({'post_type':'message', 'message_type':'group', 'group_id':123,
@@ -1413,8 +1409,8 @@ async def test_memory_review_replans_once_and_reviews_lower_tier_after_restart(t
             assert len(store.rows('SELECT id FROM memories')) == 1
             await engine.process(engine.queue.get(jid))
         else:
-            with pytest.raises(ReviewRequired):
-                await engine.process(engine.queue.get(jid))
+            await engine.process(engine.queue.get(jid))
+            assert engine.queue.get(jid)['state'] == 'skipped_ineligible'
             assert not store.rows('SELECT id FROM memories')
             assert 'proposals' in engine.queue.get(jid)['payload']
         assert roles == ['auxiliary', 'memory', 'review']
@@ -1422,9 +1418,44 @@ async def test_memory_review_replans_once_and_reviews_lower_tier_after_restart(t
         store.close()
 
 
+@pytest.mark.parametrize('corrected', [True, False])
+async def test_memory_output_retry_includes_schema_error_and_stops_when_repeat_invalid(tmp_path, corrected):
+    import json
+
+    from buwubot.memory import ReviewRequired
+
+    now = datetime(2026, 10, 25, 13, tzinfo=ZoneInfo('Asia/Shanghai'))
+    store, engine, _, models = build(tmp_path, lambda: now)
+    source = engine.ingest({'post_type':'message', 'message_type':'group', 'group_id':123,
+        'self_id':11, 'user_id':22, 'message_id':1, 'time':now.timestamp(),
+        'message':[{'type':'text','data':{'text':'A test message'}}]})
+    requests = []
+
+    async def call(role, messages, **kwargs):
+        requests.append(json.loads(messages[-1]['content']))
+        return Completion('', engine.settings.primary_model,
+                          {'memories': []} if corrected and len(requests) > 1 else {'items': []})
+
+    models.call = call
+    jid = engine.queue.enqueue('memory', {'group_id':'123', 'messages':[vars(source)]},
+        dedupe_key='schema-retry', priority=2, source_time=source.time)
+    try:
+        await engine.process(engine.queue.get(jid))
+        assert engine.queue.get(jid)['state'] == 'retry_wait'
+        if corrected:
+            await engine.process(engine.queue.get(jid))
+            assert engine.queue.get(jid)['state'] == 'succeeded'
+        else:
+            with pytest.raises(ReviewRequired, match='仍无效'):
+                await engine.process(engine.queue.get(jid))
+        assert 'memories array' in requests[1]['review_feedback']['schema_error']
+    finally:
+        store.close()
+
+
 @pytest.mark.parametrize('protected', ['manual', 'partial'])
 async def test_memory_review_does_not_replan_over_manual_guard_or_partial_commit(tmp_path, protected):
-    from buwubot.memory import MemoryProposal, ReviewRequired
+    from buwubot.memory import MemoryProposal
 
     now = datetime(2026, 10, 25, 13, tzinfo=ZoneInfo('Asia/Shanghai'))
     store, engine, _, models = build(tmp_path, lambda: now)
@@ -1448,8 +1479,8 @@ async def test_memory_review_does_not_replan_over_manual_guard_or_partial_commit
         dedupe_key='review-protected',priority=2,source_time=message.time)
     before = engine.memory.get(mid)
     try:
-        with pytest.raises(ReviewRequired):
-            await engine.process(engine.queue.get(jid))
+        await engine.process(engine.queue.get(jid))
+        assert engine.queue.get(jid)['state'] == ('succeeded' if protected == 'partial' else 'skipped_ineligible')
         assert 'review_feedback' not in engine.queue.get(jid)['payload']
         assert engine.memory.get(mid) == before
         assert calls == ['review']

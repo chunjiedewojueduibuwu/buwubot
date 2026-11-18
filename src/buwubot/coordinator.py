@@ -88,6 +88,9 @@ class JobQueue:
             if not job or job['state'] not in {'needs_attention', 'retry_wait'}:
                 return False
             payload = job['payload']
+            if job['state'] == 'needs_attention' and (job['last_error'] or '').startswith(
+                    '记忆模型输出修正后仍无效：'):
+                payload.pop('output_corrected', None)
             if job['kind'] == 'consolidate' and payload.get('last_rejection'):
                 # Re-adopt from the original evidence; never retry the same rejected cached plan.
                 payload['review_feedback'] = payload.pop('last_rejection')
@@ -97,11 +100,6 @@ class JobQueue:
             db.execute("UPDATE jobs SET state='pending',next_attempt=0,last_error=NULL,payload=?,updated_at=? WHERE id=?",
                        (json.dumps(payload,ensure_ascii=False),time.time(),jid))
         return True
-
-    def retry_attention(self):
-        for row in self.store.rows("SELECT id FROM jobs WHERE state='needs_attention'"):
-            self.retry(row['id'])
-
 
 class Coordinator:
     def __init__(self, store: Store, qq, settings: Settings,

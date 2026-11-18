@@ -79,6 +79,22 @@ def test_manual_retry_does_not_replay_finished_or_uncertain_sends(tmp_path):
         assert client.get("/api/jobs?pending_only=true").json()["items"] == []
 
 
+def test_retry_all_only_requeues_retryable_jobs(tmp_path):
+    with TestClient(create_app(tmp_path, run_bot=False), base_url="http://127.0.0.1:8765") as client:
+        queue = client.app.state.coordinator.queue
+        states = ("needs_attention", "retry_wait", "skipped_uncertain", "skipped_ineligible",
+                  "succeeded", "running", "pending")
+        jobs = {state: queue.enqueue("memory", {}, dedupe_key=state, priority=2, source_time=1)
+                for state in states}
+        for state, jid in jobs.items():
+            queue.finish(jid, state)
+        assert client.post("/api/jobs/retry-all", json={}).json() == {"requeued": 1}
+        for state, jid in jobs.items():
+            expected = "pending" if state == "retry_wait" else state
+            assert queue.get(jid)["state"] == expected
+        assert client.post("/api/jobs/retry-all", json={}).json() == {"requeued": 0}
+
+
 def test_capacity_confirmation_tracks_global_eviction_set_and_rolls_back_on_failure(tmp_path):
     from io import BytesIO
 

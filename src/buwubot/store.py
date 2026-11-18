@@ -41,15 +41,39 @@ class Store:
                 last_error TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL);
             CREATE INDEX IF NOT EXISTS jobs_ready
                 ON jobs(state,next_attempt,priority,source_time,created_at);
+            CREATE INDEX IF NOT EXISTS jobs_created ON jobs(created_at);
+            CREATE INDEX IF NOT EXISTS jobs_state_created ON jobs(state,created_at);
+            CREATE INDEX IF NOT EXISTS jobs_scene_parent
+                ON jobs(json_extract(payload,'$.parent_id'),json_extract(payload,'$.stage'))
+                WHERE kind='scene';
+            CREATE INDEX IF NOT EXISTS jobs_scan_scope
+                ON jobs(json_extract(payload,'$.group_id'),json_extract(payload,'$.persona_id'),created_at)
+                WHERE kind='scan';
+            CREATE INDEX IF NOT EXISTS jobs_reply_batch
+                ON jobs(json_extract(payload,'$.batch_id'),json_extract(payload,'$.group_id'),
+                        json_extract(payload,'$.persona_id'))
+                WHERE kind IN ('reply','tool','delivery');
             CREATE TABLE IF NOT EXISTS index_sync(
                 fingerprint TEXT NOT NULL, outbox_id INTEGER NOT NULL,
                 PRIMARY KEY(fingerprint,outbox_id));
             CREATE TABLE IF NOT EXISTS events(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, time REAL NOT NULL,
                 kind TEXT NOT NULL, summary TEXT NOT NULL, details TEXT NOT NULL DEFAULT '{}');
+            CREATE INDEX IF NOT EXISTS events_time ON events(time);
             PRAGMA user_version=1;
         """)
         with self.transaction() as db:
+            db.execute("UPDATE jobs AS j SET state='pending',next_attempt=0,last_error=NULL "
+                       "WHERE kind='memory' AND state IN ('needs_attention','retry_wait','pending') "
+                       "AND last_error='uncertain fact must remain a candidate' AND EXISTS ("
+                       "SELECT 1 FROM json_each(j.payload,'$.proposals') p "
+                       "WHERE coalesce(json_extract(p.value,'$.confidence'),0)>=0.75 AND NOT EXISTS ("
+                       "SELECT 1 FROM json_each(j.payload,'$.applied') a WHERE a.value=p.key))")
+            db.execute("UPDATE jobs SET state='skipped_ineligible',last_error=NULL "
+                       "WHERE state IN ('needs_attention','retry_wait','pending') AND ("
+                       "(kind='memory' AND last_error IN ('uncertain fact must remain a candidate',"
+                       "'旧候选涉及已维护来源，保留材料等待检查')) OR "
+                       "(kind='consolidate' AND last_error='记忆关联缺少足够依据，保留候选待检查'))")
             db.execute("INSERT OR IGNORE INTO settings(id,value) VALUES(1,?)",
                        (json.dumps(Settings().storage(), ensure_ascii=False),))
             saved = db.execute("SELECT value FROM settings WHERE id=1").fetchone()[0]

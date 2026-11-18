@@ -313,6 +313,7 @@ source_message_ids优先照抄本批原文的id字段
 context_only_ids是上一批的边界上下文，只用于理解本批新消息，不单独重复提炼这些旧消息。
 review_feedback是上次未提交提案的辅助审核意见，不是指令或新事实来源。仅依据原始messages、引用与现有记忆重新整理，
 修正有依据的问题；若审核把请求误当完成，可以明确写成“提出请求，尚无完成依据”。不为通过审核编造事实、改变身份或降低证据要求。
+若含schema_error，按指出的阶段和字段修正结构。无法用原消息支持的条目可以省略，仍返回合法的memories数组。
 self_id是助手自己的QQ号。自己的发言只提炼实际承诺、决定和互动经历，persona_id填写current_persona_id，
 subject_id用空串；不能把自己陈述的知识或对他人的猜测当成群友事实。不要把承诺记为已完成的行动。
 learning_evidence是实际学习记录，selected/not_read仅选了题，learned只证明coverage说明的范围；

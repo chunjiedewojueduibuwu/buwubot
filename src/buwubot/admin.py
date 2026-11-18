@@ -349,16 +349,11 @@ def register_admin(app: FastAPI):
                 if current.mood_half_life_minutes!=updated.mood_half_life_minutes:
                     state.memory.mood.reconfigure(updated.mood_half_life_minutes,now=time.time())
                 selected.enforce_limits()
-                memory_fields={'memory_policies','memory_deleted_retention_days',
-                    'memory_relation_expansion','memory_relation_depth','mood_half_life_minutes'}
-                if any(getattr(current,key)!=getattr(updated,key) for key in set(body.changes)-memory_fields):
-                    model_fields={'workbuddy_url','workbuddy_key','primary_model','auxiliary_model','reviewer_model'}
-                    if set(body.changes) <= model_fields:
-                        db.execute("UPDATE jobs SET state='pending',next_attempt=0 WHERE state='needs_attention' "
-                                   "AND (last_error LIKE 'gateway HTTP %' OR last_error=?)",
-                                   ('模型认证或配置需要修复',))
-                    else:
-                        state.coordinator.queue.retry_attention()
+                model_fields={'workbuddy_url','workbuddy_key','primary_model','auxiliary_model','reviewer_model'}
+                if any(getattr(current,key)!=getattr(updated,key) for key in set(body.changes) & model_fields):
+                    db.execute("UPDATE jobs SET state='pending',next_attempt=0 WHERE state='needs_attention' "
+                               "AND (last_error LIKE 'gateway HTTP %' OR last_error IN (?,?,?))",
+                               ('模型认证或配置需要修复', '审核模型未配置', 'no independent reviewer configured'))
                 state.store.event("config", "管理页面更新配置", {"fields": list(body.changes)})
             state.memory.settings = updated
             state.stickers.settings = updated
@@ -478,6 +473,21 @@ def register_admin(app: FastAPI):
         if state.bot and state.bot.models:
             state.bot.models.reset()
         return {"state": "pending"}
+
+    @app.post("/api/jobs/retry-all")
+    async def retry_all_jobs(request: Request):
+        state = request.app.state
+
+        def retry():
+            with state.store.transaction() as db:
+                jobs = db.execute("SELECT id FROM jobs WHERE state='retry_wait'").fetchall()
+                count = sum(state.coordinator.queue.retry(job["id"]) for job in jobs)
+                if count:
+                    state.store.event("job", "管理页面请求批量重试任务", {"count": count})
+                return count
+
+        count = await state.coordinator.commit(retry)
+        return {"requeued": count}
 
     @app.post('/api/memory-maintenance/preview')
     async def preview_maintenance(body: MaintenancePlan, request: Request):
@@ -744,7 +754,9 @@ def register_admin(app: FastAPI):
                 where.append(f"{time_column}{operator}?")
                 args.append(value)
         clause = " AND ".join(where) or "1=1"
-        rows = state.store.rows(f"SELECT * FROM {resource} WHERE {clause} "
+        columns = ("id,dedupe_key,kind,priority,source_time,state,attempts,next_attempt,"
+                   "last_error,created_at,updated_at") if resource == "jobs" else "*"
+        rows = state.store.rows(f"SELECT {columns} FROM {resource} WHERE {clause} "
                                 f"ORDER BY {time_column} DESC LIMIT ? OFFSET ?", [*args, limit, offset])
         total = state.store.rows(f"SELECT count(*) n FROM {resource} WHERE {clause}", args)[0]["n"]
         items = []
@@ -752,9 +764,7 @@ def register_admin(app: FastAPI):
             item = dict(row)
             if resource == "messages":
                 item["message"] = json.loads(item.pop("payload"))
-            elif resource == "jobs":
-                item.pop("payload")
-            else:
+            elif resource == "events":
                 item["details"] = json.loads(item["details"])
             items.append(item)
         return {"items": items, "total": total}
