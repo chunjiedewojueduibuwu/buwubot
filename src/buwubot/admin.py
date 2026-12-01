@@ -150,8 +150,18 @@ class StickerPatch(BaseModel):
     tags: list[str] = Field(default_factory=list, max_length=20)
 
 
+def all_scopes(state, *, include_public=False):
+    cfg, _ = state.store.settings()
+    keys = list(cfg.conversation_keys)
+    if include_public:
+        keys.append(KNOWLEDGE_SCOPE)
+    return list(dict.fromkeys(keys))
+
+
 def scope_key(state, conversation_id=None, *, allow_public=False, allow_core=False):
     cfg, _ = state.store.settings()
+    if conversation_id == "all":
+        conversation_id = None
     key = conversation_id or cfg.group_id or next(iter(cfg.conversation_keys), "")
     if not key:
         return ""
@@ -577,14 +587,24 @@ def register_admin(app: FastAPI):
                  limit: int = Query(50, ge=1, le=200), conversation_id: str | None = None):
         state = request.app.state
         settings, revision = state.store.settings()
-        selected = (core_scope(settings.persona_id) if tier == 'core' else
-                    scope_key(state, conversation_id, allow_public=True))
+        is_all = conversation_id == "all" and tier != "core"
+        scopes = all_scopes(state, include_public=True) if is_all else [
+            core_scope(settings.persona_id) if tier == 'core' else
+            scope_key(state, conversation_id, allow_public=True)
+        ]
+        selected = scopes[0] if scopes else ""
         if tier == 'context':
-            memory, _ = scoped_services(state, selected, allow_public=True)
-            items = memory.context_memory()
-            items = [item for item in items if (not query or query.casefold() in
-                     json.dumps(item, ensure_ascii=False).casefold()) and (not subject or
-                     any(m['user_id'] == subject for m in item['messages']))]
+            target_scopes = all_scopes(state) if is_all else scopes
+            keyword = query.casefold()
+            items = []
+            for scope in target_scopes:
+                if not scope:
+                    continue
+                memory, _ = scoped_services(state, scope, allow_public=True)
+                items.extend(item | {'group_id': scope} for item in memory.context_memory()
+                             if (not keyword or keyword in json.dumps(item, ensure_ascii=False).casefold())
+                             and (not subject or any(m['user_id'] == subject for m in item['messages'])))
+            items.sort(key=lambda x: x.get('created_at') or 0, reverse=True)
             return {'items':items[offset:offset + limit], 'total':len(items),
                     'core':settings.persona, 'config_revision':revision}
         memory, _ = scoped_services(state, selected, allow_public=True, allow_core=True)
@@ -595,12 +615,22 @@ def register_admin(app: FastAPI):
                     | {'relations': consolidation.relations(item['id'])}
                     | memory.lifecycle.lineage(memory, item))
         if query:
-            items = memory.search_text(query, group_id=selected, limit=200)
-            items = [view(x) for x in items if (not tier or x["tier"] == tier)
-                     and (not subject or x["subject_id"] == subject)]
-            return {"items": items[offset:offset + limit], "total": len(items),
+            found = []
+            seen = set()
+            for scope in scopes:
+                if not scope:
+                    continue
+                for x in memory.search_text(query, group_id=scope, limit=200):
+                    if x["id"] not in seen and (not tier or x["tier"] == tier) and (not subject or x["subject_id"] == subject):
+                        seen.add(x["id"])
+                        found.append(view(x))
+            found.sort(key=lambda x: x.get("updated_at") or 0, reverse=True)
+            return {"items": found[offset:offset + limit], "total": len(found),
                     "core": settings.persona, "config_revision": revision}
-        where, args = "group_id=? AND deleted=0 AND (tier!='feeling' OR persona_id=?)", [selected, settings.persona_id]
+        if not scopes:
+            return {"items": [], "total": 0, "core": settings.persona, "config_revision": revision}
+        placeholders = ",".join("?" for _ in scopes)
+        where, args = f"group_id IN ({placeholders}) AND deleted=0 AND (tier!='feeling' OR persona_id=?)", [*scopes, settings.persona_id]
         for field, value in (("tier", tier), ("subject_id", subject)):
             if value:
                 where += f" AND {field}=?"
@@ -721,6 +751,12 @@ def register_admin(app: FastAPI):
     @app.get("/api/members")
     def members(request: Request, conversation_id: str | None = None):
         state = request.app.state
+        if conversation_id == "all":
+            items = []
+            for scope in all_scopes(state):
+                for member in state.memory.archive.members(scope):
+                    items.append(member | {"group_id": scope})
+            return {"items": items}
         return {"items": state.memory.archive.members(scope_key(state, conversation_id))}
 
     @app.get("/api/{resource}")
@@ -736,8 +772,16 @@ def register_admin(app: FastAPI):
         where, args = [], []
         time_column = "created_at" if resource == "jobs" else "time"
         if resource == "messages":
-            where.append("group_id=?")
-            args.append(scope_key(state, conversation_id))
+            if conversation_id == "all":
+                scopes = all_scopes(state)
+                if scopes:
+                    where.append(f"group_id IN ({','.join('?' for _ in scopes)})")
+                    args.extend(scopes)
+                else:
+                    where.append("1=0")
+            else:
+                where.append("group_id=?")
+                args.append(scope_key(state, conversation_id))
             if user_id:
                 where.append("user_id=?")
                 args.append(user_id)
