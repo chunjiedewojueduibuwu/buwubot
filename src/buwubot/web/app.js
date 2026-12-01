@@ -98,6 +98,22 @@ let activityPlugins = {};
 let memoryQuery = "", memoryTier = "", stickerCategory = "", jobState = "";
 const textLabel = (value) => labels[value] || value || "—";
 const date = (timestamp) => timestamp ? new Date(timestamp * 1000).toLocaleString("zh-CN", {hour12:false}) : "—";
+function conversationChoices(includePublic = false) {
+  const cfg = config.settings;
+  const groups = [...new Set([cfg.group_id, ...cfg.group_ids].filter(Boolean))];
+  const choices = [["all", "全部会话"], ...groups.map(id => ["group:" + id, "群 " + id])];
+  if (cfg.owner_private_enabled && cfg.owner_id) choices.push(["private:" + cfg.owner_id, "主号私聊 " + cfg.owner_id]);
+  for (const id of cfg.private_ids || []) if (!choices.some(([key]) => key === "private:" + id)) choices.push(["private:" + id, "私聊 " + id]);
+  if (includePublic) choices.push(["knowledge:public", "公开学习知识"]);
+  if (!choices.some(([id]) => id === selectedConversation)) selectedConversation = "all";
+  return choices;
+}
+function scopeSelect(includePublic = false, onReload = refresh) {
+  const choices = conversationChoices(includePublic);
+  return h("select", {"aria-label":"切换会话", onChange: event => {
+    selectedConversation = event.target.value; offset = 0; run(onReload);
+  }}, choices.map(([value, label]) => h("option", {value, selected: value === selectedConversation}, label)));
+}
 function formatScope(groupId) {
   if (!groupId) return "";
   if (groupId === "knowledge:public") return "公开知识";
@@ -567,6 +583,7 @@ async function loadMemories() {
   const settingsOnly=page==="memory-settings";
   const result = settingsOnly?{items:[],total:0}:await api("memories?"+query);
   const search = h("form", {class:"filter-bar", onSubmit:event=>{event.preventDefault();memoryQuery=search.elements.query.value;memoryTier=search.elements.tier.value;offset=0;run(loadMemories);}},
+    h("label",{class:"field"},"会话",scopeSelect(true, loadMemories)),
     h("label",{class:"field"},"检索内容",h("input",{name:"query",value:memoryQuery,placeholder:"关键词或群友记忆"})),
     h("label",{class:"field"},"记忆层级",h("select",{name:"tier"}, [["","全部层级"],...layerOptions.map(value=>[value,textLabel(value)])].map(([value,label])=>h("option",{value,selected:value===memoryTier},label)))),
     h("button",{type:"submit"},"筛选"));
@@ -760,9 +777,10 @@ async function loadRecords() {
     })) : null;
   const totalCount = result.total ?? result.items.length;
   const topPager = pager(totalCount, loadRecords);
+  const recordScope = ["messages", "members"].includes(recordType) ? h("div", {class:"scope-inline"}, scopeSelect(false, loadRecords)) : null;
   const topControls = filter
     ? [tabs, h("div", {class:"bar-split"}, filter, topPager)]
-    : [h("div", {class:"bar-split"}, tabs, topPager)];
+    : [h("div", {class:"bar-split"}, h("div", {class:"header-actions"}, tabs, recordScope), topPager)];
   $("#content").replaceChildren(...topControls, table(headings, rows), pager(totalCount, loadRecords));
 }
 async function refresh() {
@@ -772,17 +790,9 @@ async function refresh() {
     const cfg=config.settings;
     const environment=$("#environment"); environment.hidden=!status.preview_mode;
     environment.textContent=status.preview_mode?"独立预览：使用测试配置，不连接 QQ，也不会发送消息。":"";
-    const groups=[...new Set([cfg.group_id,...cfg.group_ids].filter(Boolean))];
-    const choices=[["all","全部会话"], ...groups.map(id=>["group:"+id,"群 "+id])];
-    if(cfg.owner_private_enabled && cfg.owner_id) choices.push(["private:"+cfg.owner_id,"主号私聊 "+cfg.owner_id]);
-    for(const id of cfg.private_ids || []) if(!choices.some(([key])=>key==="private:"+id)) choices.push(["private:"+id,"私聊 "+id]);
-    if(page==="memories") choices.push(["knowledge:public","公开学习知识"]);
-    if(!choices.some(([id])=>id===selectedConversation)) selectedConversation="all";
     const controls=$("#scope-controls");
-    controls.hidden=!["memories","stickers","records"].includes(page);
-    controls.replaceChildren(h("select",{"aria-label":"切换会话",onChange:event=>{
-      selectedConversation=event.target.value;offset=0;run(refresh);
-    }},choices.map(([value,label])=>h("option",{value,selected:value===selectedConversation},label))));
+    controls.hidden=true;
+    controls.replaceChildren();
     setHeaderActions();
     if(page==="overview") await loadOverview(); else if(page==="persona")await loadConfig("persona"); else if(page==="config")await loadConfig("config");
     else if(page==="retrieval")await loadConfig("retrieval"); else if(["memories","memory-settings"].includes(page))await loadMemories();
