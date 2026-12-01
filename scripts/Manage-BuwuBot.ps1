@@ -92,8 +92,8 @@ switch ($Action) {
                 Remove-Item -LiteralPath $stopFile
                 Write-LauncherEvent 'stale_stop_cleared'
             }
-            # RestartOnFailure did not restart child failures on the acceptance machine.
-            # Keep the scheduled launcher alive; an intentional graceful stop exits zero.
+            # Keep the scheduled launcher alive so non-zero child exits are retried;
+            # an intentional graceful stop exits zero.
             do {
                 if (Test-Path -LiteralPath $stopFile) {
                     Write-LauncherEvent 'stop_requested'

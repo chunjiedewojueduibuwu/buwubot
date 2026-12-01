@@ -15,8 +15,9 @@ def test_clean_install_has_no_identity_secrets_or_enabled_channels(tmp_path):
     assert not cfg.owner_private_enabled and not cfg.learning_enabled
     assert cfg.persona_name == "AI助手" and cfg.persona_id == "assistant"
     assert not cfg.ready
-    assert not any(cfg.storage()[k] for k in ("workbuddy_key", "qq_token", "qq_ws_token", "embedding_key", "snowluma_password"))
+    assert not any(cfg.storage()[k] for k in ("workbuddy_key", "chat_gateway_key", "qq_token", "qq_ws_token", "embedding_key", "snowluma_password"))
     with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
+        assert client.get("/openapi.json").status_code == 404
         state = client.get("/api/status").json()
         assert state["mode"] == "setup" and state["pending_jobs"] == 0
         assert not state["qq_connected"] and not state["embedding_loaded"]

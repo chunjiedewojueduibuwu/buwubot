@@ -19,10 +19,78 @@ const labels = {setup:"等待配置", paused:"人工暂停", active:"活跃中",
   skipped_ineligible:"未达到记忆采纳条件",
   skipped_duplicate:"同一消息已有回复，已跳过",
   skipped_silent:"保持沉默",
-  core:"核心记忆", feeling:"情绪感受", context:"动态上下文", long_term:"长期记忆", important:"重要长期", secondary:"次要长期", recent:"近期记忆", greeting:"问候", scan:"话题判断", reply:"回复",
-  tool:"工具任务", "uncertain fact must remain a candidate":"依据不足，暂存为候选记忆",
-  scene:"场景分析", memory:"记忆整理", consolidate:"闲时记忆整理", initiative:"主动私聊", delivery:"回复", image:"图片理解", forward:"转发读取", "forward-images":"转发图片分批读取", config:"配置", decision:"处理判断", sticker:"表情包", qq:"QQ 接入"};
+  core:"核心记忆", feeling:"情绪感受", context:"动态上下文", recent_batches:"最近批次", long_term:"长期记忆", important:"重要长期", secondary:"次要长期", recent:"近期记忆", greeting:"问候", scan:"话题判断", reply:"回复",
+  tool:"工具任务", failed_review:"复核未通过", skipped_merged:"已并入其他批次",
+  "uncertain fact must remain a candidate":"依据不足，暂存为候选记忆",
+  scene:"场景分析", memory:"记忆整理", consolidate:"闲时记忆整理", initiative:"主动私聊", delivery:"回复", image:"图片理解", forward:"转发读取", "forward-images":"转发图片分批读取", config:"配置", decision:"处理判断", sticker:"表情包", qq:"QQ 接入",
+  draft:"回复草稿", index:"检索索引", job:"任务调度", memory_recollection:"记忆回忆", persona:"人格管理", runtime:"运行检查", send_uncertain:"发送待核对", skip:"跳过处理"};
 Object.assign(labels,{learning:"闲时学习",queued:"待学习",reading:"读取材料",thinking:"整理笔记",held:"手动暂停",abandoned:"已放弃",completed:"已学完",needs_source:"缺少可读资料"});
+const detailFieldLabels = {
+  fields:"变更项", items:"条目数", count:"数量", persona_id:"目标人格", reason:"说明",
+  stage:"阶段", category:"分类", kept:"保留", requeued:"重新排队", state:"状态",
+  skipped:"已跳过", updated:"已更新", deleted:"已删除", created:"已新增",
+};
+const hiddenDetailKeys = new Set([
+  "job_id", "qq_message_id", "source_message_id", "asset_hash", "fingerprint",
+  "error_type", "origin", "error", "memory_id", "target_id", "source_id", "batch_id",
+]);
+function formatError(raw) {
+  if (!raw) return "—";
+  const text = String(raw).trim();
+  if (!text) return "—";
+  if (labels[text]) return labels[text];
+  const parts = text.split(/\s*;\s*/).filter(Boolean).map(part => {
+    if (labels[part]) return labels[part];
+    if (part === "no independent reviewer configured") return "尚未配置独立复核模型";
+    if (part === "gateway response deadline exceeded") return "模型服务响应超时";
+    if (part === "gateway transport unavailable") return "模型服务连接中断";
+    if (part === "invalid or truncated model response") return "模型返回内容不完整或格式异常";
+    const http = part.match(/^gateway HTTP (\d{3})/);
+    if (http) {
+      const code = Number(http[1]);
+      if (code === 401 || code === 403) return "模型服务鉴权失败，请检查密钥";
+      if (code === 404) return "模型服务地址或模型名称无效";
+      if (code === 408) return "模型服务请求超时";
+      if (code === 429) return "模型服务请求过于频繁，等待重试";
+      if (code >= 500) return "模型服务暂时不可用，等待恢复";
+      return "模型服务返回异常";
+    }
+    if (/^[A-Za-z0-9_ :;()./-]+$/.test(part) || /\b(?:Error|Exception|Traceback|HTTP)\b/.test(part)) {
+      return "服务暂时异常，请稍后重试或查看运行日志";
+    }
+    return part;
+  });
+  return [...new Set(parts)].join("；") || "—";
+}
+function formatEmbeddingError(raw) {
+  if (!raw) return "";
+  const text = String(raw).trim();
+  if (!text) return "";
+  if (/embedding HTTP/i.test(text)) return "外部向量服务返回异常，请检查接口配置。";
+  if (/dimensions/i.test(text)) return "向量维度与当前索引不一致，请核对配置后重建索引。";
+  if (/omitted/i.test(text)) return "外部向量服务返回结果不完整。";
+  if (/^[A-Za-z0-9_ :;()./-]+$/.test(text) || /\b(?:Error|Exception|Traceback|HTTP|embedding)\b/i.test(text)) {
+    return "向量检索初始化异常，已自动回退为文本检索。";
+  }
+  return text.endsWith("。") ? text : text + "。";
+}
+function formatEventDetails(details) {
+  if (!details || typeof details !== "object" || Array.isArray(details)) return null;
+  const entries = Object.entries(details).filter(([key, value]) => !hiddenDetailKeys.has(key) && value !== null && value !== undefined && value !== "");
+  if (!entries.length) return null;
+  const lines = entries.map(([key, value]) => {
+    const label = detailFieldLabels[key] || (/[A-Za-z_]/.test(key) ? null : key);
+    if (!label) return null;
+    const text = Array.isArray(value)
+      ? value.map(item => (typeof item === "string" ? (detailFieldLabels[item] || textLabel(item)) : String(item))).join("、")
+      : typeof value === "boolean" ? (value ? "是" : "否")
+      : typeof value === "string" ? (labels[value] || (/^[a-z0-9_:-]{1,40}$/i.test(value) ? value : formatError(value)))
+      : typeof value === "number" ? String(value) : "已记录";
+    return h("li", {}, `${label}：${text}`);
+  }).filter(Boolean);
+  if (!lines.length) return null;
+  return h("details", {}, h("summary", {}, "查看详情"), h("ul", {}, lines));
+}
 let page = "overview", config = null, status = null, offset = 0, recordType = "events", dirty = false;
 let selectedConversation = "";
 let activityPlugins = {};
@@ -139,7 +207,7 @@ async function loadPlugins() {
     event.preventDefault(); run(async()=>{
       const selected=file.files[0];
       if(!selected)throw new Error("请先选择插件包。");
-      if(selected.size>8*1024*1024)throw new Error("插件包不能超过 8 MiB。");
+      if(selected.size>8*1024*1024)throw new Error("插件包大小不能超过 8 兆。");
       const response=await fetch("/api/skill-plugins/install",{method:"POST",credentials:"same-origin",
         headers:{"Content-Type":"application/zip"},body:selected});
       const result=await response.json();
@@ -151,17 +219,17 @@ async function loadPlugins() {
     h("div",{class:"panel-heading"},h("h2",{},item.name),h("span",{class:"badge"},item.error?"载入异常":item.enabled?"已启用":"已停用")),
     h("p",{class:"hint"},`版本 ${item.version}`),h("p",{},item.description),
     h("p",{class:"hint"},"提供能力："+item.tools.map(tool=>({web_search:"搜索资料",web_read:"读取网页正文",video_discover:"发现公开视频",video_read:"读取视频片段",video_summarize:"总结视频内容"}[tool.name]||tool.description)).join("；")),
-    item.error?h("p",{class:"hint"},item.error):null,
+    item.error?h("p",{class:"hint"},formatError(item.error)):null,
     h("div",{class:"item-actions"},button(item.enabled?"停用":"启用",async()=>{
       await api(`skill-plugins/${encodeURIComponent(item.id)}/enabled`,"PATCH",{revision:item.revision,enabled:!item.enabled});
       await loadPlugins();notify(item.enabled?"技能已停用，正在进行的调用可完成。":"技能已启用。");
     }),item.settings.length?button("设置",()=>skillSettingsEditor(item)):null,
     button("移除",()=>showEditor("移除技能",[
       h("p",{},`确定移除“${item.name}”？代码和设置将删除，技能自身的运行数据会保留，便于重新安装后恢复。`),
-      h("p",{class:"hint"},"助手的人格、记忆和聊天记录由本体保存，不属于技能插件。")],
+      h("p",{class:"hint"},"当前角色的人格、记忆与聊天记录由本体统一保存，不属于技能插件。")],
       ()=>api(`skill-plugins/${encodeURIComponent(item.id)}?revision=${item.revision}`,"DELETE",{}),"确认移除"),"danger"))));
   $("#content").replaceChildren(h("div",{class:"section-heading"},h("h2",{},"已安装技能")),
-    panel(upload,h("p",{class:"hint"},"使用可信来源的 ZIP 插件包，最大 8 MiB。安装不会执行插件，启用后才允许助手调用。")),
+    panel(upload,h("p",{class:"hint"},"请仅安装可信来源的插件压缩包（不超过 8 兆）。安装后默认停用，启用后才允许当前角色调用。")),
     ...(cards.length?cards:[empty("暂无已安装的技能插件。")]),
     h("div",{class:"section-heading"},h("h2",{},"后续接入")),
     panel(table(["能力","用途","状态"],data.available_tools.filter(item=>!ids.has(item.id)).map(item=>[item.name,
@@ -276,13 +344,13 @@ async function loadOverview() {
     statusItem("pulse", "当前状态", textLabel(status.mode))));
   const heartbeat = panel(h("div", {class:"panel-heading"}, h("h2", {}, "本体心跳"),h("span",{class:"badge"},textLabel(status.mode))),
     h("p",{},`活跃时每 ${cfg.active_poll_seconds} 秒查看新消息，空闲时每 ${cfg.sleeping_poll_seconds} 秒查看。`),
-    h("p",{class:"hint"},"非作息暂停期间，收到名字呼叫可立即唤醒。作息暂停时停止心跳和后台 AI，管理页仍可访问。"),
+    h("p",{class:"hint"},"非作息暂停期间，收到名字呼叫可立即唤醒。作息暂停时停止心跳和后台任务，管理页仍可访问。"),
     h("p",{class:"hint"},status.last_heartbeat?"最近心跳："+date(status.last_heartbeat):"等待心跳状态。"),
     button("心跳设置",()=>{location.hash="config";}));
   const retrieval = panel(h("div", {class:"panel-heading"}, h("h2", {}, "记忆检索"),
     h("span", {class:"badge"}, cfg.embedding_provider === "none" ? "关闭" : textLabel(status.embedding?.state))),
-    h("p", {}, cfg.embedding_provider === "none" ? "当前使用关键词检索，再由 DS 筛选结果。也可以开启语义检索。" :
-      `当前使用${cfg.embedding_provider === "local" ? "本地 CPU 模型" : "外部 embedding 接口"}。${status.embedding?.error || "可随时关闭，关闭后释放本地模型内存。"}`),
+    h("p", {}, cfg.embedding_provider === "none" ? "当前使用关键词与语言模型联合筛选记忆，也可按需开启语义检索。" :
+      `当前使用${cfg.embedding_provider === "local" ? "本地轻量化向量模型" : "外部向量检索服务"}。${formatEmbeddingError(status.embedding?.error) || "可随时关闭，关闭后释放本地内存占用。"}`),
     button("检索设置", ()=>{location.hash="retrieval";}, "primary wide-button"));
   const pending = jobs.items.filter(item=>["pending","running","retry_wait","needs_attention"].includes(item.state));
   const tasks = panel(h("div", {class:"panel-heading"}, h("h2", {}, "待处理任务"), h("a", {href:"#records"}, `查看记录 · ${status.pending_jobs}`)),
@@ -315,10 +383,9 @@ function configForm(saver=saveConfig) {
       const changes = {};
       for (const input of form.elements) {
         if (!input.name) continue;
-        let value = input.type === "checkbox" ? input.checked : input.type === "number" ?
-          (input.value === "" && input.name === "drawing_daily_limit" ? null : Number(input.value)) : input.value;
+        let value = input.type === "checkbox" ? input.checked : input.type === "number" ? Number(input.value) : input.value;
         if (input.type === "password" && value === "") continue;
-        if (["aliases","group_ids","private_ids","learning_topics","learning_sources"].includes(input.name)) value = value.split(/[,，\n]/).map(x=>x.trim()).filter(Boolean);
+        if (["aliases","group_ids","private_ids"].includes(input.name)) value = value.split(/[,，\n]/).map(x=>x.trim()).filter(Boolean);
         if (JSON.stringify(value) !== JSON.stringify(initial.settings[input.name])) changes[input.name] = value;
       }
       if (!Object.keys(changes).length) { notify("没有需要保存的修改。"); dirty=false; return; }
@@ -332,36 +399,36 @@ async function loadConfig(retrievalOnly = false) {
   if (!retrievalOnly) {
     form.append(configSection("当前人格", "所有授权会话共用当前角色。切换角色后，未发送的回复会重新生成，原角色档案继续保留。", [
       field("persona_name","角色名称"),field("persona","固定核心人设","textarea","只保留稳定身份、基础性格、关系和边界。表达习惯与场景参照在核心记忆中管理。"), field("aliases","机器人称呼","text","多个称呼以中文或英文逗号分隔。"),
-      field("runtime_enabled","允许运行","checkbox","关闭后暂停收件、回复与后台 AI；管理页仍可使用。"),
+      field("runtime_enabled","允许运行","checkbox","关闭后暂停消息收发与后台处理，管理页仍可使用。"),
 
 
       h("p",{class:"hint"},h("a",{href:"#activity-qq"},"前往 QQ 聊天设置账号、连接和授权会话"))]),
-    configSection("模型连接", "通过你配置的兼容 API 网关调用模型。密钥留空会保留已保存值；首次配置按服务端要求填写，免鉴权网关可使用自定义非敏感占位值。", [
-      field("workbuddy_url","模型 API 地址","url"),field("workbuddy_key","API 密钥","password"),
-      field("primary_model","默认模型 / 聊天备用模型","text","填写原网关提供的 DS 模型名称。"),
-      field("chat_gateway_url","聊天首选 API 地址","url"),
-      field("chat_gateway_key","聊天首选 API 密钥","password"),
-      field("chat_gateway_model","求助与通用聊天模型","text","不可用时切到默认连接。"),
-      field("casual_gateway_model","闲聊首选模型","text","使用同一个聊天 API 地址和密钥。留空时使用通用聊天模型，故障时切到默认连接。"),
+    configSection("模型连接", "通过兼容的模型服务网关接入语言模型。密钥留空将保留已保存值；免鉴权服务可填写自定义占位字符。", [
+      field("workbuddy_url","默认模型服务地址","url"),field("workbuddy_key","默认服务密钥","password"),
+      field("primary_model","默认主模型 / 聊天备用模型","text","填写默认模型服务提供的主模型名称。"),
+      field("chat_gateway_url","聊天首选服务地址","url"),
+      field("chat_gateway_key","聊天首选服务密钥","password"),
+      field("chat_gateway_model","通用聊天首选模型","text","首选服务不可用时自动切换至默认模型。"),
+      field("casual_gateway_model","日常闲聊首选模型","text","复用上方聊天首选服务地址与密钥；留空时使用通用聊天模型，故障时切换至默认模型。"),
       field("auxiliary_model","后台辅助模型"),
-      field("scene_analysis_enabled","辅助对话核对","checkbox","后台梳理对象与话题，并核对普通回复中的无依据状态、行动承诺和串题。"),field("reviewer_model","独立复核模型"),
+      field("scene_analysis_enabled","启用辅助对话核对","checkbox","在后台梳理对话对象与话题，复核回复中是否存在无依据的状态描述、行动承诺或串题。"),field("reviewer_model","独立复核模型"),
       h("p",{class:"hint"},`聊天首选：${config.settings.chat_gateway_model || config.settings.primary_model}。后台默认：${config.settings.primary_model}。`)]),
-    configSection("本体作息", "为断电前预留休息时间。暂停时不处理聊天或后台 AI，仅保留管理页和定时恢复；不自动发送早晚安。", [
+    configSection("日常作息", "设定每日静默休息时段。休息期间暂停聊天处理与后台任务，仅保留管理页和定时唤醒，不自动发送早晚安。", [
       field("routine_enabled","启用作息模式","checkbox"),field("bedtime","开始休息时间","time"),
-      field("reboot_wakeup","开机后最早恢复时间","time"),field("continuous_wakeup","持续供电恢复时间","time")]),
-    configSection("本体心跳与记忆", "本体在工作时段按活跃与空闲节奏处理任务。作息暂停期间停止心跳、收件、发言和后台 AI。", [
+      field("reboot_wakeup","重启后最早唤醒时间","time"),field("continuous_wakeup","持续运行时唤醒时间","time")]),
+    configSection("本体心跳与记忆", "本体在工作时段按活跃与空闲节奏处理任务。作息暂停期间停止心跳、收件、发言和后台任务。", [
       field("active_poll_seconds","活跃时查看间隔（秒）","number"),field("inactive_after_seconds","转为空闲状态的等待时间（秒）","number"),
       field("sleeping_poll_seconds","空闲时查看间隔（秒）","number"),field("background_concurrency","后台并发任务数","number"),
       field("retention_days","原始聊天保留（天）","number"),
       h("p",{class:"hint"},"已保存的长期记忆持续保留，可在记忆页面修订。")]) );
   } else {
-    form.append(configSection("语义检索", "数据库检索与大模型筛选始终可用。语义检索可选；关闭后释放本地模型内存。", [
-      field("embedding_provider","语义检索方式","text","本地模式使用 CPU，不占用显卡。",[["none","关闭"],["local","本地小模型（CPU）"],["api","外部 embedding API"]]),
-      field("local_embedding_model","本地模型"),field("embedding_download_allowed","允许首次下载本地模型","checkbox"),
-      field("local_threads","本地 CPU 线程数","number"),field("local_batch_size","本地批量大小","number"),
-      field("embedding_url","外部 embedding API 地址","url"),field("embedding_model","外部 embedding 模型"),
-      field("embedding_key","外部 embedding 密钥","password"),field("embedding_dimensions","外部向量维度","number")]),
-      h("p", {class:"hint"}, `当前状态：${textLabel(status.embedding?.state || "disabled")}。${status.embedding?.error || "本地模型需要先安装可选依赖，首次下载需要联网。"}`));
+    form.append(configSection("语义检索", "数据库检索与语言模型筛选始终可用。语义检索为可选项，关闭后将释放本地内存占用。", [
+      field("embedding_provider","语义检索方式","text","本地模式仅使用处理器运算，不占用显卡。",[["none","关闭"],["local","本地轻量化模型"],["api","外部向量服务"]]),
+      field("local_embedding_model","本地向量模型"),field("embedding_download_allowed","允许首次下载本地模型","checkbox"),
+      field("local_threads","本地运算线程数","number"),field("local_batch_size","本地批量大小","number"),
+      field("embedding_url","外部向量服务地址","url"),field("embedding_model","外部向量模型名称"),
+      field("embedding_key","外部向量服务密钥","password"),field("embedding_dimensions","外部向量维度","number")]),
+      h("p", {class:"hint"}, `当前状态：${textLabel(status.embedding?.state || "disabled")}。${formatEmbeddingError(status.embedding?.error) || "本地模式需先安装可选依赖，首次下载模型需要联网。"}`));
   }
   form.append(h("div", {class:"form-actions"}, h("button", {type:"submit",class:"primary"}, "保存配置")));
   const nodes = [form];
@@ -387,42 +454,6 @@ async function loadConfig(retrievalOnly = false) {
       button("重新同步索引", async()=>{await api("embedding/reindex","POST",{});notify("已安排重新同步索引。");})));
   }
   $("#content").replaceChildren(...nodes);
-}
-
-async function learningPanel() {
-  const data=await api("learning");
-  const add=h("form",{class:"filter-bar",onSubmit:event=>{
-    event.preventDefault();run(async()=>{
-      await api("learning","POST",{url:add.elements.url.value.trim(),part:Number(add.elements.part.value)});
-      await refresh();notify("资料已加入学习队列；关闭学习或运行暂停时不会读取。");
-    },event.submitter);
-  }},h("label",{class:"field"},"视频地址",h("input",{name:"url",type:"url",required:true,placeholder:"https://www.bilibili.com/video/BV…/"})),
-    h("label",{class:"field"},"分 P",h("input",{name:"part",type:"number",value:1,min:1,max:10000,required:true})),
-    h("button",{type:"submit"},"加入队列"));
-  const control=(item,action,title)=>button(title,async()=>{
-    if(action==="abandon" && !confirm("放弃这条学习任务？已保存的知识和笔记仍会保留。"))return;
-    await api(`learning/${item.id}/${action}`,"POST",{});await refresh();
-  });
-  return panel(h("h2",{},"学习队列与检查点"),
-    h("p",{class:"hint"},"已读表示材料已保存，已学表示笔记已提交。字幕或少量抽帧不代表已完整理解声音与画面。"),add,
-    table(["资料","状态","进度","操作"],data.items.map(item=>[
-      h("a",{href:item.url+(item.part>1?`?p=${item.part}`:""),target:"_blank",rel:"noreferrer"},`${item.title || item.url} · P${item.part}`),
-      h("div",{},h("div",{style:"white-space:nowrap"},textLabel(item.state)),item.reason && h("p",{class:"hint"},item.reason)),
-      `已读 ${Math.floor(item.read_seconds)} 秒 / 已学 ${Math.floor(item.cursor_seconds)} 秒`,
-      ["completed","abandoned"].includes(item.state)?"—":h("div",{class:"item-actions"},
-        control(item,"pause","暂停"),control(item,"resume","继续"),control(item,"abandon","放弃"))
-    ]),"暂无学习资料"),
-    h("h3",{},"聊天中的视频候选"),
-    h("p",{class:"hint"},"这里只记录推荐出处，由当前角色在闲时选择；列入候选不表示已经观看。"),
-    table(["视频","推荐来源","收到时间"],(data.recommendations||[]).map(item=>[
-      h("a",{href:item.url+(item.part>1?`?p=${item.part}`:""),target:"_blank",rel:"noreferrer"},`${item.url} · P${item.part}`),
-      `${item.group_id.startsWith("private:")?"私聊":"群"} ${item.group_id.replace("private:","")} · QQ ${item.user_id} · 消息 ${item.source_id}`,
-      date(item.created_at)
-    ]),"暂无聊天推荐"),
-    h("h3",{},"最近学习笔记"),...data.notes.map(note=>h("article",{class:"memory-item"},
-      h("a",{href:note.url+(note.part>1?`?p=${note.part}`:""),target:"_blank",rel:"noreferrer"},`${note.title} · P${note.part} · ${Math.floor(note.start_seconds)}–${Math.floor(note.end_seconds)} 秒`),
-      h("p",{},note.summary),h("small",{},`UP 主：${note.uploader} · ${{sampled_frames:"抽样画面，未分析声音",timeline_frames:"分段时序画面，音轨范围见笔记"}[note.coverage]||"仅字幕"} · ${date(note.created_at)}`),
-      note.suggestions.length?h("p",{class:"hint"},`待审建议（未自动执行）：${note.suggestions.join("；")}`):null)));
 }
 
 function showEditor(title, fields, save, submitLabel="保存") {
@@ -513,9 +544,9 @@ async function loadMemories() {
           ["reinforce","新强调增强比例（%）","reinforcement_gain",100],
           ["merge","重复合并增强比例（%）","merge_recall_gain",100]].map(([name,label,key,max])=>
         h("label",{class:"field"},label,h("input",{name:`${name}_${layer}`,type:"number",min:0,max,step:"any",value:policies[layer][key]*100}))),
-      ...(v2?[h("label",{class:"field"},"遗忘曲线",h("select",{name:`curve_${layer}`},[["exponential","单指数（原曲线）"],["dual","双阶段（快降与长尾）"]].map(([key,label])=>h("option",{value:key,selected:key===(policies[layer].curve_shape||"exponential")},label)))),
+      ...(v2?[h("label",{class:"field"},"遗忘曲线",h("select",{name:`curve_${layer}`},[["exponential","单指数衰减"],["dual","双阶段衰减（快降与长尾）"]].map(([key,label])=>h("option",{value:key,selected:key===(policies[layer].curve_shape||"exponential")},label)))),
         h("label",{class:"field"},"确认间隔尺度（分钟）",h("input",{name:`spacing_${layer}`,type:"number",min:1,max:10080,step:"any",value:policies[layer].spacing_half_life_minutes})),
-        h("p",{class:"hint"},"双阶段曲线将密集确认计作一轮，间隔回想主要增强巩固并部分回退有效年龄，不恢复缺失细节。原曲线保留旧增强方式。同一来源重读不重复计入。")]:[]),
+        h("p",{class:"hint"},"双阶段曲线将密集确认合并计为一轮，间隔回想主要增强巩固并适度回退有效年龄，不恢复已流失细节；单指数曲线采用经典渐进衰减。同一来源重读不重复计入。")]:[]),
       ...(layer==="recent"?[["distilled_secondary_days",v2?"提炼后原近期半衰期下界（天）":"提炼为次要后，原近期半衰期（天）"],
         ["distilled_important_days",v2?"提炼后原近期半衰期上界（天）":"提炼为重要后，原近期半衰期（天）"]].map(([name,label])=>
           h("label",{class:"field"},label,h("input",{name,type:"number",min:1,max:36500,step:"any",value:policies.recent[name]}))):[])),
@@ -614,7 +645,7 @@ async function loadMemories() {
       h("p",{class:"hint"},"当前角色共用的即时状态，随真实互动变化并逐渐平复，与长期人格和历史情绪记忆分开。"),
       h("details",{},h("summary",{},"最近变化依据"),...(mood.changes?.length?mood.changes.map(change=>
         h("div",{},h("p",{class:"item-text"},`${change.kind==="explicit_recall"?"主动回想：":""}${change.reason}`),
-          h("p",{class:"hint"},`${date(change.time)}${change.memory_id?` · 来源记忆 ${change.memory_id.slice(0,8)} · 版本 ${change.memory_revision}`:""}`))):[h("p",{class:"hint"},"暂无有效的近期变化依据") ])),
+          h("p",{class:"hint"},`${date(change.time)}${change.memory_id?` · 关联记忆（版本 ${change.memory_revision}）`:""}`))):[h("p",{class:"hint"},"暂无有效的近期变化依据") ])),
       button("调整当前心情",()=>showEditor("调整当前心情",[fractionField("valence","方向（-1至1）",mood.valence,-1,1),fractionField("intensity","强度（0至1）",mood.intensity),...profileFields(mood.emotions,mood.arousal)],
         form=>api("mood","POST",{revision:config.revision,operation_id:crypto.randomUUID(),valence:Number(form.get("valence")),intensity:Number(form.get("intensity")),...readProfile(form)}))),
       button("恢复平静",async()=>{await api("mood","POST",{revision:config.revision,operation_id:crypto.randomUUID(),reset:true});await loadMemories();}))]:[]),
@@ -655,19 +686,19 @@ async function loadRecords() {
   let headings, rows;
   if (recordType==="events") {
     headings=["时间","类型","简短说明","详情"];
-    rows=result.items.map(item=>[date(item.time),textLabel(item.kind),item.summary || item.reason || item.message || "—",
-      h("details",{},h("summary",{},"展开"),h("pre",{},JSON.stringify(item.details,null,2)))]);
+    rows=result.items.map(item=>[date(item.time),textLabel(item.kind),formatError(item.summary || item.reason || item.message),
+      formatEventDetails(item.details) || "—"]);
   } else if(recordType==="messages") {
     headings=["时间","群友","内容"];
     rows=result.items.map(item=>[date(item.time),`${item.message.display_name || item.user_id} · ${item.user_id}`,
       h("div",{},h("p",{class:"item-text"},item.message.text || "[图片或其他消息]"), item.recalled ? h("span",{class:"badge"},"已撤回") : null)]);
   } else if(recordType==="members") {
     headings=["QQ 号","当前群昵称","昵称历史"];
-    rows=result.items.map(item=>[item.user_id,item.display_name || item.nickname || "—",h("pre",{},JSON.stringify(item.aliases || [],null,2))]);
+    rows=result.items.map(item=>[item.user_id,item.display_name || item.nickname || "—",(item.aliases || []).join("、") || "—"]);
   } else {
     headings=["时间 / 类型","状态","最近情况","操作"];
     rows=result.items.map(item=>[h("div",{},textLabel(item.kind),h("p",{class:"hint"},date(item.created_at))),item.kind==="delivery"&&item.state==="held"?"等待发送":textLabel(item.state),
-      h("div",{},textLabel(item.last_error),h("p",{class:"hint"},`已尝试 ${item.attempts} 次`)),
+      h("div",{},formatError(item.last_error),h("p",{class:"hint"},`已尝试 ${item.attempts} 次`)),
       ["needs_attention","retry_wait"].includes(item.state)?button("重试",async()=>{await api(`jobs/${item.id}/retry`,"POST",{});await loadRecords();}):"—"]);
   }
   const filter = recordType==="jobs" ? h("div",{class:"filter-bar"},h("label",{class:"field"},"任务状态",

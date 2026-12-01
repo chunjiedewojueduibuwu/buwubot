@@ -117,7 +117,7 @@ class MediaStore:
             db.execute("DELETE FROM media_analysis WHERE created_at<?", (now - retention_days * 86400,))
         cutoff = now - retention_days * 86400
         removed = 0
-        # ponytail: daily scan over retained media/jobs; add a media-reference table
+        # Daily scan over retained media/jobs; add a media-reference table
         # only if the one-week archive grows enough to make this measurable.
         with self.store.transaction() as db:
             rows = db.execute("SELECT hash,filename FROM media m WHERE last_seen<? AND NOT EXISTS "

@@ -142,7 +142,7 @@ async def test_only_immediate_quote_of_bot_bypasses_observation(tmp_path,immedia
     ('这是你', False, False),
     ('这是你吗？', False, False),
     ('这是你', True, True),
-    ('小无，这是你吗', False, True),
+    ('助手，这是你吗', False, True),
     ('有人知道这张图出自哪吗？', False, True),
 ])
 async def test_third_party_quote_does_not_turn_you_into_the_bot(tmp_path, text, called, expected):
@@ -160,10 +160,10 @@ async def test_third_party_quote_does_not_turn_you_into_the_bot(tmp_path, text, 
             segments=[{'type':'reply','data':{'id':'89'}}], **base), engine.settings)
         source = engine.memory.archive.accept(Message(id='source', message_id='91', user_id='22',
             time=now.timestamp(), text=text, segments=segments, called=called,
-            name_mentioned=text.startswith('小无'), **base), engine.settings)
+            name_mentioned=text.startswith('助手'), **base), engine.settings)
         jid = engine.queue.enqueue('scan', {'group_id':'123','messages':[vars(source)],
             'topics':[{'source_message_ids':[source.id], 'reply_source_id':source.id,
-                       'reason':'这是在对小无说话'}]}, dedupe_key='misaddressed-scan',
+                       'reason':'这是在对助手说话'}]}, dedupe_key='misaddressed-scan',
             priority=1, source_time=source.time)
         await engine.process(engine.queue.get(jid))
         assert bool(store.rows("SELECT id FROM jobs WHERE kind='reply'")) is expected

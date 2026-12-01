@@ -56,22 +56,22 @@ def create_app(data_dir: Path | None = None, *, run_bot: bool = True, port: int 
                     await app.state.bot.close()
                 store.close()
 
-    app = FastAPI(title="助手", lifespan=lifespan, docs_url=None, redoc_url=None)
+    app = FastAPI(title="BuwuBot", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
     @app.middleware("http")
     async def local_boundary(request: Request, call_next):
         host = request.headers.get("host", "").split(":")[0]
         if host not in {"127.0.0.1", "localhost"}:
-            return JSONResponse({"detail": "local access only"}, status_code=403)
+            return JSONResponse({"detail": "仅限本机访问"}, status_code=403)
         if request.method not in {"GET", "HEAD", "OPTIONS"}:
             origin = request.headers.get("origin")
             if origin and origin != str(request.base_url).rstrip("/"):
-                return JSONResponse({"detail": "cross-site writes are not allowed"}, status_code=403)
+                return JSONResponse({"detail": "不允许跨站写入请求"}, status_code=403)
             content_type = request.headers.get('content-type','').split(';')[0].strip()
             package_upload = (request.method == 'POST' and request.url.path == '/api/skill-plugins/install'
                               and content_type == 'application/zip')
             if content_type != 'application/json' and not package_upload:
-                return JSONResponse({"detail": "JSON request required"}, status_code=415)
+                return JSONResponse({"detail": "需要 JSON 格式的请求体"}, status_code=415)
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Cache-Control"] = "no-store"
@@ -111,7 +111,7 @@ def create_app(data_dir: Path | None = None, *, run_bot: bool = True, port: int 
 
         callback = getattr(app.state,"shutdown",None)
         if not callback:
-            raise HTTPException(409,"Service lifecycle is managed externally")
+            raise HTTPException(409,"服务生命周期由外部管理")
         logger.info("event=management_stop_requested pid=%s", os.getpid())
         app.state.shutdown_requested = True
         callback()

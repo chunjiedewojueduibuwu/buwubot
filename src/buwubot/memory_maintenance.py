@@ -220,7 +220,7 @@ class MemoryMaintenance:
         reviews=[]
         consolidation_reviews=[]
         failed_output=None
-        # ponytail: four-operation review batches reuse the existing model, no new service.
+        # Four-operation review batches reuse the existing model, no new service.
         groups={}
         for change in snapshot['changes']:
             before=change['before']

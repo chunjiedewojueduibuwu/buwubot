@@ -42,7 +42,7 @@ CLICHE_GUIDANCE = '''【具体套话核对】
 
 
 def strip_cliche_footer(text, *, source_texts):
-    # ponytail: only exact sentence/paragraph tails; semantic rewriting stays with the helper.
+    # Only exact sentence/paragraph tails; semantic rewriting stays with the helper.
     if '```' in text or '~~~' in text:
         return text
     result=text

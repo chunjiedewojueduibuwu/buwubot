@@ -440,7 +440,7 @@ def register_admin(app: FastAPI):
                      "embedding_key", "embedding_dimensions", "embedding_download_allowed",
                      "local_threads", "local_batch_size"}
         if not set(body.changes) <= permitted:
-            raise HTTPException(422, "only embedding settings may be changed here")
+            raise HTTPException(422, "只能在此修改语义检索相关设置")
         return await patch_config(request, body)
 
     @app.post("/api/embedding/reindex")
@@ -711,7 +711,7 @@ def register_admin(app: FastAPI):
         try:
             path = request.app.state.media.path(digest)
         except (ValueError, FileNotFoundError):
-            raise HTTPException(404, "image not found") from None
+            raise HTTPException(404, "图片不存在") from None
         return FileResponse(path)
 
     @app.get("/api/tools")

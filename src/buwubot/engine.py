@@ -1207,7 +1207,7 @@ class BotEngine:
             for source in quoted:
                 if not any(p.get('type') == 'image' for p in source.segments):
                     continue
-                # ponytail: four nearby image messages from a bounded local archive slice.
+                # Four nearby image messages from a bounded local archive slice.
                 received = self.store.rows('SELECT received_order FROM messages WHERE id=?',
                                            (source.id,))
                 if not received:
@@ -1553,7 +1553,7 @@ class BotEngine:
                 digest = lambda name,args:hashlib.sha256(json.dumps([name,args],sort_keys=True,allow_nan=False).encode()).hexdigest()
                 following = digest(decision['tool'],arguments)
                 seen = {digest(entry['tool_name'],entry['tool_args']) for entry in [*history,record]}
-                # ponytail: bounded durable flow; retain checkpoint for manual review at the ceiling.
+                # Bounded durable flow; retain checkpoint for manual review at the ceiling.
                 if (following in seen or len(history) >= 32
                         or len(json.dumps([*history,record],ensure_ascii=False).encode()) > 262144):
                     self.queue.defer(job['id'],'工具续步重复或材料预算已满，保留检查点等待检查',

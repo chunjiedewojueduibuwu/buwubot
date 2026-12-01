@@ -1,7 +1,6 @@
 .bootstrap/
 .venv/
 .tools/
-.superpowers/
 data/
 *.egg-info/
 __pycache__/
@@ -13,4 +12,3 @@ dist/
 build/
 .test-run-*/
 /runtime/
-/待删除/

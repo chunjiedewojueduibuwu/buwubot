@@ -259,6 +259,20 @@ class Settings(BaseModel):
             raise ValueError("aliases must contain 1–40 characters")
         return list(dict.fromkeys(value.strip() for value in values))
 
+    @field_validator("qq_url", "workbuddy_url", "embedding_url")
+    @classmethod
+    def valid_http_url(cls, value: str) -> str:
+        if value and not value.startswith(("http://", "https://")):
+            raise ValueError("服务地址需以 http:// 或 https:// 开头")
+        return value
+
+    @field_validator("qq_ws_url")
+    @classmethod
+    def valid_ws_url(cls, value: str) -> str:
+        if value and not value.startswith(("ws://", "wss://")):
+            raise ValueError("事件推送地址需以 ws:// 或 wss:// 开头")
+        return value
+
     @model_validator(mode="after")
     def ordered_routine(self):
         if (self.chat_gateway_model or self.casual_gateway_model) and not self.chat_gateway_url.startswith(("http://", "https://")):
