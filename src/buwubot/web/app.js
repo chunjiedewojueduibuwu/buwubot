@@ -101,9 +101,26 @@ const date = (timestamp) => timestamp ? new Date(timestamp * 1000).toLocaleStrin
 function formatScope(groupId) {
   if (!groupId) return "";
   if (groupId === "knowledge:public") return "公开知识";
-  if (groupId.startsWith("core:")) return "角色共用";
+  if (groupId.startsWith("persona:core:") || groupId.startsWith("core:")) return "角色共用";
   if (groupId.startsWith("private:")) return "私聊 " + groupId.slice(8);
   return "群 " + groupId.replace(/^group:/, "");
+}
+const tagLabels = {
+  "persona_growth:habit": "表达习惯",
+  "persona_growth:interest": "角色兴趣",
+  "persona_growth:opinion": "角色观点",
+  "persona_growth:view": "角色观点",
+  "owner_teaching:owner": "主号教导",
+};
+function formatTag(tag) {
+  if (!tag) return "";
+  if (tagLabels[tag]) return tagLabels[tag];
+  if (tag.startsWith("persona_growth:")) return "角色成长";
+  if (tag.startsWith("owner_teaching:")) return "主号教导";
+  if (tag.startsWith("teaching:")) return "教导记录";
+  if (tag.startsWith("expression:")) return "表达偏好";
+  if (/^[a-z0-9_]+:[a-z0-9_:-]+$/i.test(tag)) return "";
+  return tag;
 }
 function kvStrip(items) {
   return h("div", {class:"kv-strip"}, items.map(([label, value]) =>
@@ -196,8 +213,9 @@ function metricSummary(label, ratio, pills = []) {
       h("span", {class:"metric-pill"}, k ? [k, h("strong", {}, v)] : h("strong", {}, v)))) : null);
 }
 function tagChips(tags) {
-  if (!tags?.length) return null;
-  return h("div", {class:"tag-list"}, tags.map(tag => h("span", {class:"tag"}, tag)));
+  const cleaned = [...new Set((tags || []).map(formatTag).filter(Boolean))];
+  if (!cleaned.length) return null;
+  return h("div", {class:"tag-list"}, cleaned.map(tag => h("span", {class:"tag"}, tag)));
 }
 function table(headings, rows, emptyText = "暂无记录") {
   return h("div", {class:"table-wrap"}, h("table", {},
@@ -294,9 +312,9 @@ function saveActivityConfig(plugin, changes, revision=config.revision) {
 function activitySettingsForm(plugin) {
   if(!plugin.settings_sections?.length)return empty("此活动范围没有可在此处修改的设置。");
   const form=configForm((changes,revision)=>saveActivityConfig(plugin,changes,revision));
+  form.append(h("div",{class:"form-top-bar"},h("button",{type:"submit",class:"primary"},"保存设置")));
   for(const section of plugin.settings_sections) form.append(configSection(section.title,section.description,
     section.fields.map(item=>field(item.key,item.label,item.type || "text",item.hint || "",item.options || null))));
-  form.append(h("div",{class:"form-actions"},h("button",{type:"submit",class:"primary"},"保存设置")));
   return form;
 }
 async function loadActivity() {
@@ -429,7 +447,7 @@ async function loadOverview() {
 function field(name, title, type = "text", hint = "", options = null) {
   let input;
   if (options) input = h("select", {name}, options.map(([value,label])=>h("option", {value, selected:String(config.settings[name])===value}, label)));
-  else if (type === "textarea") input = h("textarea", {name, value:Array.isArray(config.settings[name]) ? config.settings[name].join("\n") : config.settings[name] || "", rows:name === "persona" ? 7 : 3});
+  else if (type === "textarea") input = h("textarea", {name, value:Array.isArray(config.settings[name]) ? config.settings[name].join("\n") : config.settings[name] || "", rows:name === "persona" ? 18 : 3});
   else if (type === "checkbox") return h("div", {class:"field"}, h("label", {class:"check-field"}, h("input", {name, type, checked:config.settings[name], "aria-label":title}), title), hint && h("small",{},hint));
   else input = h("input", {name, type, value:type==="password" ? "" : name === "aliases" ? config.settings.aliases.join("，") : config.settings[name] ?? "",
     autocomplete:type === "password" ? "new-password" : "off", placeholder:type==="password" ?
@@ -490,6 +508,7 @@ async function loadConfig(mode = "config") {
   }
   if (mode === "config") {
     form.append(
+      h("div", {class:"form-top-bar"}, h("button", {type:"submit",class:"primary"}, "保存配置")),
       configSection("模型连接", "", [
         field("workbuddy_url","默认模型服务地址","url"),field("workbuddy_key","默认服务密钥","password"),
         field("primary_model","默认主模型 / 聊天备用模型","text"),
@@ -506,20 +525,18 @@ async function loadConfig(mode = "config") {
         field("retention_days","原始聊天保留（天）","number")]) );
   } else {
     const embBadge = config.settings.embedding_provider === "none" ? "关闭" : textLabel(status.embedding?.state || "disabled");
-    form.append(configSection("语义检索", status.embedding?.error ? formatEmbeddingError(status.embedding.error) : "", [
-      field("embedding_provider","语义检索方式","text","",[["none","关闭"],["local","本地轻量化模型"],["api","外部向量服务"]]),
-      field("local_embedding_model","本地向量模型"),field("embedding_download_allowed","允许首次下载本地模型","checkbox"),
-      field("local_threads","本地运算线程数","number"),field("local_batch_size","本地批量大小","number"),
-      field("embedding_url","外部向量服务地址","url"),field("embedding_model","外部向量模型名称"),
-      field("embedding_key","外部向量服务密钥","password"),field("embedding_dimensions","外部向量维度","number")], embBadge));
+    form.append(
+      h("div", {class:"form-top-bar"},
+        h("button", {type:"submit",class:"primary"}, "保存配置"),
+        button("重新同步索引", async()=>{await api("embedding/reindex","POST",{});notify("已安排重新同步索引。");})),
+      configSection("语义检索", status.embedding?.error ? formatEmbeddingError(status.embedding.error) : "", [
+        field("embedding_provider","语义检索方式","text","",[["none","关闭"],["local","本地轻量化模型"],["api","外部向量服务"]]),
+        field("local_embedding_model","本地向量模型"),field("embedding_download_allowed","允许首次下载本地模型","checkbox"),
+        field("local_threads","本地运算线程数","number"),field("local_batch_size","本地批量大小","number"),
+        field("embedding_url","外部向量服务地址","url"),field("embedding_model","外部向量模型名称"),
+        field("embedding_key","外部向量服务密钥","password"),field("embedding_dimensions","外部向量维度","number")], embBadge));
   }
-  form.append(h("div", {class:"form-actions"}, h("button", {type:"submit",class:"primary"}, "保存配置")));
-  const nodes = [form];
-  if (mode === "retrieval") {
-    nodes.push(panel(h("h2", {}, "重新同步记忆索引"),
-      button("重新同步索引", async()=>{await api("embedding/reindex","POST",{});notify("已安排重新同步索引。");})));
-  }
-  $("#content").replaceChildren(...nodes);
+  $("#content").replaceChildren(form);
 }
 
 function showEditor(title, fields, save, submitLabel="保存") {
@@ -632,7 +649,7 @@ async function loadMemories() {
     h("article",{class:"panel memory-item"},
     h("div",{class:"item-meta"},
       h("span",{class:"badge"},textLabel(item.tier)),
-      selectedConversation==="all" && item.group_id ? h("span",{class:"badge subtle"},formatScope(item.group_id)) : null,
+      selectedConversation==="all" && item.tier!=="core" && item.group_id ? h("span",{class:"badge subtle"},formatScope(item.group_id)) : null,
       h("span",{},item.tier==="core"?"角色共用":item.subject_id ? `QQ ${item.subject_id}` : "会话记忆"),
       h("span",{},`版本 ${item.revision}`),
       h("span",{},date(item.updated_at))),
@@ -673,9 +690,10 @@ async function loadMemories() {
       })),
       button("删除",async()=>{if(confirm("删除这条记忆？已删除内容不会被旧的后台结果恢复。")){await api(`memories/${item.id}?revision=${item.revision}`,"DELETE");await loadMemories();}},"danger"))));
   $("#content").replaceChildren(
-    h("div",{class:"memory-toolbar"},search,
+    h("div",{class:"bar-split"},h("div",{class:"memory-toolbar"},search,
       button("记忆设置",()=>{location.hash="#memory-settings";}),
       button(memoryTier==="core"?"查看全部记忆":"核心记忆",()=>{memoryTier=memoryTier==="core"?"":"core";offset=0;run(loadMemories);})),
+      pager(result.total,loadMemories)),
     ...(memoryTier==="core"?[panel(h("div",{class:"panel-heading"},h("h2",{},"核心记忆"),
       button("新增核心记忆",()=>showEditor("新增核心记忆",[editorField("content","记忆内容","","textarea")],
         form=>api("memories","POST",{config_revision:config.revision,content:form.get("content"),tier:"core"})))),
@@ -693,7 +711,17 @@ async function loadStickers() {
       editorField("category","类别",item.category),editorField("meaning","明确含义",item.meaning,"textarea"),editorField("tags","标签（逗号分隔）",item.tags.join("，"))],
       form=>api("stickers/"+item.id,"PATCH",{revision:item.revision,category:form.get("category"),meaning:form.get("meaning"),tags:String(form.get("tags")).split(/[,，]/).map(x=>x.trim()).filter(Boolean)}))),
       button("删除",async()=>{if(confirm("确定移除这张表情包？")){await api(`stickers/${item.id}?revision=${item.revision}`,"DELETE");await loadStickers();}},"danger"))));
-  $("#content").replaceChildren(h("div",{class:"filter-bar"},h("label",{class:"field"},"类别",select)),
+  const limitsButton = button("容量设置", () => showEditor("表情包容量设置", [
+    h("label", {class:"field"}, "每类表情包上限", h("input", {name:"sticker_per_category", type:"number", min:1, max:2000, required:true, value:config.settings.sticker_per_category})),
+    h("label", {class:"field"}, "表情包总量上限", h("input", {name:"sticker_total", type:"number", min:1, max:10000, required:true, value:config.settings.sticker_total})),
+  ], form => saveConfig({
+    sticker_per_category: Number(form.get("sticker_per_category")),
+    sticker_total: Number(form.get("sticker_total")),
+  })));
+  $("#content").replaceChildren(
+    h("div",{class:"bar-split"},
+      h("div",{class:"filter-bar"},h("label",{class:"field"},"类别",select), limitsButton),
+      pager(result.total,loadStickers)),
     items.length?h("div",{class:"sticker-grid"},items):panel(empty("表情包库为空")),pager(result.total,loadStickers));
 }
 async function loadRecords() {
@@ -727,7 +755,12 @@ async function loadRecords() {
       if(recordType==="jobs" && page==="records"){offset=0;await loadRecords();}
       notify(requeued ? `已将 ${requeued} 项任务重新排队` : "暂无可重试的任务");
     })) : null;
-  $("#content").replaceChildren(tabs,...(filter?[filter]:[]),table(headings,rows),pager(result.total ?? result.items.length,loadRecords));
+  const totalCount = result.total ?? result.items.length;
+  const topPager = pager(totalCount, loadRecords);
+  const topControls = filter
+    ? [tabs, h("div", {class:"bar-split"}, filter, topPager)]
+    : [h("div", {class:"bar-split"}, tabs, topPager)];
+  $("#content").replaceChildren(...topControls, table(headings, rows), pager(totalCount, loadRecords));
 }
 async function refresh() {
   $("#content").setAttribute("aria-busy","true");

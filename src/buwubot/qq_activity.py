@@ -27,13 +27,11 @@ QQ_SETTINGS_SECTIONS = [
          {'key':'owner_initiative_interval_minutes','label':'主动聊天判断间隔（分钟）','type':'number'},
          {'key':'owner_initiative_unanswered_hours','label':'未回复时再次考虑的间隔（小时）','type':'number'},
      ]},
-    {"title": 'QQ 回复与表情包',
+    {"title": 'QQ 回复设置',
      "description": '',
      "fields": [
          {'key': 'history_reply_hours', 'label': '离线消息通常可回复时限（小时）', 'type': 'number'},
          {'key': 'qq_ambient_reply_delay_seconds', 'label': '非定向话题观察时间（秒）', 'type': 'number'},
-         {'key': 'sticker_per_category', 'label': '每类表情包上限', 'type': 'number'},
-         {'key': 'sticker_total', 'label': '表情包总量上限', 'type': 'number'},
      ]},
 ]
 
