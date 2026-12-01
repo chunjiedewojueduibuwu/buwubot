@@ -309,10 +309,12 @@ function skillSettingsEditor(item) {
 function saveActivityConfig(plugin, changes, revision=config.revision) {
   return saveConfig(changes,revision,false,null,`plugins/${encodeURIComponent(plugin.id)}/settings`);
 }
+function setHeaderActions(...nodes) {
+  $("#header-extra")?.replaceChildren(...nodes.filter(Boolean));
+}
 function activitySettingsForm(plugin) {
   if(!plugin.settings_sections?.length)return empty("此活动范围没有可在此处修改的设置。");
   const form=configForm((changes,revision)=>saveActivityConfig(plugin,changes,revision));
-  form.append(h("div",{class:"form-top-bar"},h("button",{type:"submit",class:"primary"},"保存设置")));
   for(const section of plugin.settings_sections) form.append(configSection(section.title,section.description,
     section.fields.map(item=>field(item.key,item.label,item.type || "text",item.hint || "",item.options || null))));
   return form;
@@ -389,6 +391,7 @@ async function loadChannels(plugin) {
         table(["类型","会话","状态","操作"], rows, "尚未授权任何会话"),
         add,
       ];
+  setHeaderActions(qqTab === "settings" ? h("button", {type:"submit", form:"page-form", class:"primary"}, "保存设置") : null);
   $("#content").replaceChildren(channelNotice(), summary, ...body);
 }
 
@@ -463,7 +466,7 @@ function configSection(title, description, fields, badgeText = "") {
 }
 function configForm(saver=saveConfig) {
   const initial = structuredClone(config);
-  const form = h("form", {onInput:()=>{dirty=true;}, onSubmit:event=>{
+  const form = h("form", {id:"page-form", onInput:()=>{dirty=true;}, onSubmit:event=>{
     event.preventDefault(); run(async()=>{
       const changes = {};
       for (const input of form.elements) {
@@ -507,8 +510,8 @@ async function loadConfig(mode = "config") {
     return;
   }
   if (mode === "config") {
+    setHeaderActions(h("button", {type:"submit", form:"page-form", class:"primary"}, "保存配置"));
     form.append(
-      h("div", {class:"form-top-bar"}, h("button", {type:"submit",class:"primary"}, "保存配置")),
       configSection("模型连接", "", [
         field("workbuddy_url","默认模型服务地址","url"),field("workbuddy_key","默认服务密钥","password"),
         field("primary_model","默认主模型 / 聊天备用模型","text"),
@@ -525,10 +528,10 @@ async function loadConfig(mode = "config") {
         field("retention_days","原始聊天保留（天）","number")]) );
   } else {
     const embBadge = config.settings.embedding_provider === "none" ? "关闭" : textLabel(status.embedding?.state || "disabled");
+    setHeaderActions(
+      button("重新同步索引", async()=>{await api("embedding/reindex","POST",{});notify("已安排重新同步索引。");}),
+      h("button", {type:"submit", form:"page-form", class:"primary"}, "保存配置"));
     form.append(
-      h("div", {class:"form-top-bar"},
-        h("button", {type:"submit",class:"primary"}, "保存配置"),
-        button("重新同步索引", async()=>{await api("embedding/reindex","POST",{});notify("已安排重新同步索引。");})),
       configSection("语义检索", status.embedding?.error ? formatEmbeddingError(status.embedding.error) : "", [
         field("embedding_provider","语义检索方式","text","",[["none","关闭"],["local","本地轻量化模型"],["api","外部向量服务"]]),
         field("local_embedding_model","本地向量模型"),field("embedding_download_allowed","允许首次下载本地模型","checkbox"),
@@ -780,6 +783,7 @@ async function refresh() {
     controls.replaceChildren(h("select",{"aria-label":"切换会话",onChange:event=>{
       selectedConversation=event.target.value;offset=0;run(refresh);
     }},choices.map(([value,label])=>h("option",{value,selected:value===selectedConversation},label))));
+    setHeaderActions();
     if(page==="overview") await loadOverview(); else if(page==="persona")await loadConfig("persona"); else if(page==="config")await loadConfig("config");
     else if(page==="retrieval")await loadConfig("retrieval"); else if(["memories","memory-settings"].includes(page))await loadMemories();
     else if(page==="stickers")await loadStickers();else if(page==="plugins")await loadPlugins();else if(page.startsWith("activity-"))await loadActivity();else await loadRecords();

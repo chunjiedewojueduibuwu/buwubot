@@ -182,7 +182,7 @@ main {
   background: var(--surface);
   border-color: var(--border-strong);
 }
-.page-header button {
+.page-header button:not(.primary) {
   display: inline-flex;
   align-items: center;
   gap: 7px;
