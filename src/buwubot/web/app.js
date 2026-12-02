@@ -95,6 +95,7 @@ function formatEventDetails(details) {
 let page = "overview", config = null, status = null, offset = 0, recordType = "events", qqTab = "sessions", dirty = false;
 let selectedConversation = "all";
 let activityPlugins = {};
+let activityNavLoaded = false, coreLoadedAt = 0, navSeq = 0;
 let memoryQuery = "", memoryTier = "", showMood = false, stickerCategory = "", jobState = "";
 const textLabel = (value) => labels[value] || value || "—";
 const date = (timestamp) => timestamp ? new Date(timestamp * 1000).toLocaleString("zh-CN", {hour12:false}) : "—";
@@ -341,10 +342,12 @@ async function loadActivity() {
   if(plugin.id==="qq")return loadChannels(plugin);
   $("#content").replaceChildren(activitySettingsForm(plugin));
 }
-async function loadActivityNavigation() {
+async function loadActivityNavigation(force = false) {
+  if (!force && activityNavLoaded) return;
   const data=await api("plugins");
   const items=data.items.filter(item=>item.kind==="activity" && item.installed);
   activityPlugins=Object.fromEntries(items.map(item=>["activity-"+item.page_id,item]));
+  activityNavLoaded = true;
   $("#activity-nav").replaceChildren(h("p",{class:"nav-heading"},"活动范围"),...items.map(item=>{
     const key="activity-"+item.page_id;
     pages[key]=[item.name,item.description || `管理「${item.name}」的连接和授权。`];
@@ -815,11 +818,18 @@ async function loadRecords() {
   const topBar = h("div", {class:"bar-split bar-center"}, tabs, h("div", {class:"header-actions"}, recordScope, ...jobControls, topPager));
   $("#content").replaceChildren(topBar, table(headings, rows), pager(totalCount, loadRecords));
 }
-async function refresh() {
+const instantPages = new Set(["config", "retrieval", "memory-settings"]);
+async function refresh({force = true} = {}) {
+  const seq = ++navSeq;
   $("#content").setAttribute("aria-busy","true");
   try {
-    [config,status] = await Promise.all([api("config"),api("status")]);
-    const cfg=config.settings;
+    const fresh = !force && config && status && (Date.now() - coreLoadedAt < 8000);
+    if (!fresh) {
+      if (force) await loadActivityNavigation(true);
+      [config,status] = await Promise.all([api("config"),api("status")]);
+      coreLoadedAt = Date.now();
+    }
+    if (seq !== navSeq) return;
     const environment=$("#environment"); environment.hidden=!status.preview_mode;
     environment.textContent=status.preview_mode?"独立预览：使用测试配置，不连接 QQ，也不会发送消息。":"";
     const controls=$("#scope-controls");
@@ -829,11 +839,12 @@ async function refresh() {
     if(page==="overview") await loadOverview(); else if(page==="persona")await loadConfig("persona"); else if(page==="config")await loadConfig("config");
     else if(page==="retrieval")await loadConfig("retrieval"); else if(["memories","memory-settings"].includes(page))await loadMemories();
     else if(page==="stickers")await loadStickers();else if(page==="plugins")await loadPlugins();else if(page.startsWith("activity-"))await loadActivity();else await loadRecords();
+    if (seq !== navSeq) return;
     $("#updated").textContent = "最近刷新 "+new Date().toLocaleTimeString("zh-CN",{hour12:false});
-  } finally { $("#content").setAttribute("aria-busy","false"); }
+  } finally { if (seq === navSeq) $("#content").setAttribute("aria-busy","false"); }
 }
 async function navigate() {
-  await loadActivityNavigation();
+  if (!activityNavLoaded) await loadActivityNavigation();
   if(location.hash==="#channels")history.replaceState(null,"","#activity-qq");
   const next = location.hash.slice(1) in pages ? location.hash.slice(1) : "overview";
   if(dirty && next!==page && !confirm("配置尚未保存，确定离开？")){history.replaceState(null,"","#"+page);return;}
@@ -841,7 +852,12 @@ async function navigate() {
   $("#page-title").textContent=pages[page][0];
   document.title=pages[page][0]+" · BuwuBot";
   for(const link of document.querySelectorAll("nav a")){if(link.dataset.page===(page==="memory-settings"?"memories":page))link.setAttribute("aria-current","page");else link.removeAttribute("aria-current");}
-  await refresh();
+  const canInstant = config && status && (instantPages.has(page) || page.startsWith("activity-"));
+  if (!canInstant) {
+    setHeaderActions();
+    $("#content").replaceChildren(h("p", {class:"hint"}, "正在加载…"));
+  }
+  await refresh({force: false});
 }
 $("#refresh").addEventListener("click",event=>run(async()=>{
   if(dirty && !confirm("配置尚未保存，刷新会放弃修改。确定刷新？"))return;

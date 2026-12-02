@@ -123,6 +123,7 @@ class BotEngine:
 
     def status(self) -> dict:
         ready = self.settings.ready
+        emb = self.index.status if self.index else {"state": "disabled", "loaded": False}
         return {"mode": ("setup" if not ready else "paused" if not self.settings.runtime_enabled else "night_pause" if not self.schedule_allowed() else
                          "active" if self.clock().timestamp() - self.store.get_state("last_spoke", 0)
                          < self.settings.inactive_after_seconds else "sleeping"),
@@ -130,8 +131,8 @@ class BotEngine:
                 "qq_mode": "paused" if not self.settings.qq_enabled else "night_pause" if not self.schedule_allowed() else "available",
                 "qq_connected": bool(self.qq and self.qq.connected), "qq_error": self._qq_error,
                 "model_state": getattr(self.models, "status", "unchecked"),
-                "embedding": self.index.status if self.index else {"state": "disabled", "loaded": False},
-                "embedding_loaded": bool(self.index and self.index.status["loaded"]),
+                "embedding": emb,
+                "embedding_loaded": bool(emb["loaded"]),
                 "pending_jobs": self.store.pending_count(),
                 "learning": {"enabled": self.settings.learning_enabled,
                              "active_item": self.learning.active_item if self.learning else None}}

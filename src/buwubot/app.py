@@ -91,11 +91,12 @@ def create_app(data_dir: Path | None = None, *, run_bot: bool = True, port: int 
             "preview_mode": not run_bot,
             "config_revision": revision,
             "embedding_loaded": False,
-            "pending_jobs": store.pending_count(),
             "instance_pid": os.getpid(),
         }
         if request.app.state.bot:
             result.update(request.app.state.bot.status())
+        else:
+            result["pending_jobs"] = store.pending_count()
         return result
 
     web = Path(__file__).parent / "web"
