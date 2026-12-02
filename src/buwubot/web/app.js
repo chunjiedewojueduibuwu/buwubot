@@ -575,8 +575,7 @@ const editorField = (name,title,value,type="text") => h("label", {class:"field"}
 async function loadMemories() {
   const v2=config.memory_schema_version===2;
   const factualLayers=v2?["recent","long_term"]:["recent","secondary","important"];
-  const layerOptions=["core","context",...factualLayers];
-  if (memoryTier === "feeling") memoryTier = "";
+  const layerOptions=["core","feeling","context",...factualLayers];
   const fractionField=(name,label,value,min=0,max=1)=>h("label",{class:"field"},label,
     h("input",{name,type:"number",min,max,step:"any",value,required:true}));
   const query = new URLSearchParams({query:memoryQuery, offset, limit:50}); if (memoryTier) query.set("tier",memoryTier);
@@ -598,7 +597,7 @@ async function loadMemories() {
     h("label",{class:"field"},"记忆层级",h("select",{name:"tier"}, [["","全部层级"],...layerOptions.map(value=>[value,textLabel(value)])].map(([value,label])=>h("option",{value,selected:value===memoryTier},label)))),
     h("button",{type:"submit"},"筛选"));
   const policies = config.settings.memory_policies || {};
-  const visiblePolicyLayers = Object.entries(policies).filter(([layer]) => layer !== "feeling");
+  const visiblePolicyLayers = Object.entries(policies);
   const policyForm = h("form",{onInput:()=>{dirty=true;},onSubmit:event=>{event.preventDefault();run(async()=>{
     const next=structuredClone(policies);
     for(const [layer] of visiblePolicyLayers){
