@@ -95,7 +95,7 @@ function formatEventDetails(details) {
 let page = "overview", config = null, status = null, offset = 0, recordType = "events", qqTab = "sessions", dirty = false;
 let selectedConversation = "all";
 let activityPlugins = {};
-let memoryQuery = "", memoryTier = "", stickerCategory = "", jobState = "";
+let memoryQuery = "", memoryTier = "", showMood = false, stickerCategory = "", jobState = "";
 const textLabel = (value) => labels[value] || value || "—";
 const date = (timestamp) => timestamp ? new Date(timestamp * 1000).toLocaleString("zh-CN", {hour12:false}) : "—";
 function conversationChoices(includePublic = false) {
@@ -592,7 +592,7 @@ async function loadMemories() {
     arousal:form.get("arousal")===""?null:Number(form.get("arousal"))});
   const describeEmotions=values=>Object.entries(values||{}).filter(([,value])=>value>=.005)
     .map(([key,value])=>`${emotionLabels[key]||key} ${Math.round(value*100)}%`).join(" · ")||"未记录具体类别";
-  const search = h("form", {class:"filter-bar", onSubmit:event=>{event.preventDefault();memoryQuery=search.elements.query.value;memoryTier=search.elements.tier.value;offset=0;run(loadMemories);}},
+  const search = h("form", {class:"filter-bar", onSubmit:event=>{event.preventDefault();showMood=false;memoryQuery=search.elements.query.value;memoryTier=search.elements.tier.value;offset=0;run(loadMemories);}},
     h("label",{class:"field"},"会话",scopeSelect(true, loadMemories)),
     h("label",{class:"field"},"检索内容",h("input",{name:"query",value:memoryQuery,placeholder:"关键词或群友记忆"})),
     h("label",{class:"field"},"记忆层级",h("select",{name:"tier"}, [["","全部层级"],...layerOptions.map(value=>[value,textLabel(value)])].map(([value,label])=>h("option",{value,selected:value===memoryTier},label)))),
@@ -719,17 +719,8 @@ async function loadMemories() {
         return api("memories/"+item.id,"PATCH",changes);
       })),
       button("删除",async()=>{if(confirm("删除这条记忆？已删除内容不会被旧的后台结果恢复。")){await api(`memories/${item.id}?revision=${item.revision}`,"DELETE");await loadMemories();}},"danger"))));
-  $("#content").replaceChildren(
-    h("div",{class:"bar-split"},h("div",{class:"memory-toolbar"},search,
-      button("记忆设置",()=>{location.hash="#memory-settings";}),
-      button(memoryTier==="core"?"查看全部记忆":"核心记忆",()=>{memoryTier=memoryTier==="core"?"":"core";offset=0;run(loadMemories);})),
-      pager(result.total,loadMemories)),
-    ...(memoryTier==="core"?[panel(h("div",{class:"panel-heading"},h("h2",{},"核心记忆"),
-      button("新增核心记忆",()=>showEditor("新增核心记忆",[editorField("content","记忆内容","","textarea")],
-        form=>api("memories","POST",{config_revision:config.revision,content:form.get("content"),tier:"core"})))),
-      h("a",{href:"#persona"},"修改固定核心人设 →"))]:[]),
-    ...(mood?[h("details",{class:"panel mood-panel"},
-      h("summary",{},h("span",{},"当前心情"),h("div",{class:"mood-summary-pills"},
+  const moodView = mood ? panel(
+      h("div",{class:"panel-heading"},h("h2",{},"当前心情"),h("div",{class:"mood-summary-pills"},
         h("span",{class:"metric-pill"},"方向",h("strong",{},mood.valence.toFixed(2))),
         h("span",{class:"metric-pill"},"强度",h("strong",{},`${Math.round(mood.intensity*100)}%`)),
         h("span",{class:"metric-pill"},"半衰期",h("strong",{},`${mood.half_life_minutes} 分钟`)))),
@@ -741,14 +732,27 @@ async function loadMemories() {
       h("div",{class:"metric-meta-row"},
         h("span",{},`具体感受：${describeEmotions(mood.emotions)}`),
         h("span",{},`最近变化：${date(mood.updated_at)}`)),
-      h("details",{class:"metrics-details"},h("summary",{},"最近变化依据"),...(mood.changes?.length?mood.changes.map(change=>
+      h("details",{class:"metrics-details",open:true},h("summary",{},"最近变化依据"),...(mood.changes?.length?mood.changes.map(change=>
         h("div",{},h("p",{class:"item-text"},`${change.kind==="explicit_recall"?"主动回想：":""}${change.reason}`),
           h("p",{class:"hint"},`${date(change.time)}${change.memory_id?` · 关联记忆（版本 ${change.memory_revision}）`:""}`))):[h("p",{class:"hint"},"暂无近期变化依据")])),
       h("div",{class:"item-actions"},
         button("调整当前心情",()=>showEditor("调整当前心情",[fractionField("valence","方向（-1至1）",mood.valence,-1,1),fractionField("intensity","强度（0至1）",mood.intensity),...profileFields(mood.emotions,mood.arousal)],
           form=>api("mood","POST",{revision:config.revision,operation_id:crypto.randomUUID(),valence:Number(form.get("valence")),intensity:Number(form.get("intensity")),...readProfile(form)}))),
-        button("恢复平静",async()=>{await api("mood","POST",{revision:config.revision,operation_id:crypto.randomUUID(),reset:true});await loadMemories();})))]:[]),
-    h("div",{class:"memory-list"},items.length?items:empty("尚无符合条件的记忆")),pager(result.total,loadMemories));
+        button("恢复平静",async()=>{await api("mood","POST",{revision:config.revision,operation_id:crypto.randomUUID(),reset:true});await loadMemories();}))) : null;
+  $("#content").replaceChildren(
+    h("div",{class:"bar-split"},h("div",{class:"memory-toolbar"},search,
+      button("记忆设置",()=>{location.hash="#memory-settings";}),
+      button(!showMood && memoryTier==="core"?"查看全部记忆":"核心记忆",()=>{showMood=false;memoryTier=memoryTier==="core"?"":"core";offset=0;run(loadMemories);}),
+      ...(mood?[button("当前心情",()=>{showMood=!showMood;run(loadMemories);},showMood?"primary":"")]:[])),
+      showMood ? null : pager(result.total,loadMemories)),
+    ...(showMood && moodView ? [moodView] : [
+      ...(memoryTier==="core"?[panel(h("div",{class:"panel-heading"},h("h2",{},"核心记忆"),
+        button("新增核心记忆",()=>showEditor("新增核心记忆",[editorField("content","记忆内容","","textarea")],
+          form=>api("memories","POST",{config_revision:config.revision,content:form.get("content"),tier:"core"})))),
+        h("a",{href:"#persona"},"修改固定核心人设 →"))]:[]),
+      h("div",{class:"memory-list"},items.length?items:empty("尚无符合条件的记忆")),
+      pager(result.total,loadMemories),
+    ]));
 }
 async function loadStickers() {
   const params = new URLSearchParams({offset,limit:50}); if(stickerCategory)params.set("category",stickerCategory);
@@ -809,7 +813,7 @@ async function loadRecords() {
   const totalCount = result.total ?? result.items.length;
   const topPager = pager(totalCount, loadRecords);
   const recordScope = ["messages", "members"].includes(recordType) ? h("div", {class:"scope-inline"}, scopeSelect(false, loadRecords)) : null;
-  const topBar = h("div", {class:"bar-split"}, tabs, h("div", {class:"header-actions"}, recordScope, ...jobControls, topPager));
+  const topBar = h("div", {class:"bar-split bar-center"}, tabs, h("div", {class:"header-actions"}, recordScope, ...jobControls, topPager));
   $("#content").replaceChildren(topBar, table(headings, rows), pager(totalCount, loadRecords));
 }
 async function refresh() {
