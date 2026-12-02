@@ -143,6 +143,7 @@ async def test_repeated_failed_tool_gets_primary_failure_reply_without_reinvocat
 async def test_routine_pause_between_tools_keeps_completed_source(tmp_path):
     calls = []
     store, engine, qq = setup(tmp_path,calls)
+    engine.settings = engine.settings.model_copy(update={'routine_enabled': True})
     try:
         jid = enqueue(engine)
         await engine.process(engine.queue.get(jid))

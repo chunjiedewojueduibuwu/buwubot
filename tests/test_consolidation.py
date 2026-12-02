@@ -268,6 +268,7 @@ async def test_bounded_focus_progresses_past_first_batch(tmp_path):
 
 async def test_schedule_pause_cancels_idle_model_without_completing_job(tmp_path):
     store, engine, _, models, _ = await engine_pair(tmp_path)
+    engine.settings = engine.settings.model_copy(update={'routine_enabled': True})
     entered = asyncio.Event()
     async def call(*args, **kwargs):
         entered.set()

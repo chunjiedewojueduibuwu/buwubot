@@ -137,19 +137,20 @@ class MemoryConsolidation:
                     records.setdefault(record['id'], record)
         barrier = self.store.rows('SELECT COALESCE(MAX(epoch),0) epoch FROM memory_manual_guards WHERE group_id=?',
                                   (cfg.group_id,))[0]['epoch']
+        full_records = {mid: self.memory.get(mid) for mid in records}
         snapshot = {'group_id': cfg.group_id, 'persona_id': cfg.persona_id,
                     'focus_ids': [item['id'] for item in focus], 'records': list(records.values()),
-                    'memory_epoch': max(barrier, *(self.memory.get(mid)['epoch'] for mid in records)),
+                    'memory_epoch': max(barrier, *(full_records[mid]['epoch'] for mid in records)),
                     'mutation_since': mutation_since,
                     'mergeable_ids': [item['id'] for item in records.values()
                         if mutation_since is not None and item['tier'] in {'recent', 'secondary', 'important','long_term'}
                         and not any(tag.startswith('persona_growth:') for tag in item['tags'])
-                        and self.memory.get(item['id'])['created_at'] >= mutation_since
-                        and not self.memory.lifecycle.state(self.memory.get(item['id']))['protected']],
+                        and full_records[item['id']]['created_at'] >= mutation_since
+                        and not self.memory.lifecycle.state(full_records[item['id']])['protected']],
                     'mutable_ids': [item['id'] for item in records.values()
                         if mutation_since is not None and item['tier'] == 'recent'
-                        and self.memory.get(item['id'])['created_at'] >= mutation_since
-                        and not self.memory.lifecycle.state(self.memory.get(item['id']))['protected']]}
+                        and full_records[item['id']]['created_at'] >= mutation_since
+                        and not self.memory.lifecycle.state(full_records[item['id']])['protected']]}
         if self.memory.schema_version()==2:
             snapshot['memory_schema_version']=2
         snapshot['existing_entity_edges'] = MemoryGraph(self.memory).context(list(records.values()))

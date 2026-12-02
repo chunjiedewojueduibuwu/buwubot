@@ -56,6 +56,7 @@ async def test_core_routine_stops_heartbeat_and_work_then_resumes_without_greeti
 
     now=datetime(2026,10,22,23,tzinfo=ZoneInfo("Asia/Shanghai"))
     store,engine,qq,models=build(tmp_path,lambda:now)
+    engine.settings=engine.settings.model_copy(update={"routine_enabled":True})
     engine._last_heartbeat=now.timestamp()-3600
     previous_heartbeat=engine._last_heartbeat
     engine._qq_attention=True
@@ -89,6 +90,7 @@ async def test_reply_finishing_after_qq_bedtime_waits_until_channel_reopens(tmp_
 
     now=datetime(2026,10,22,22,29,tzinfo=ZoneInfo("Asia/Shanghai"))
     store,engine,qq,_=build(tmp_path,lambda:now)
+    engine.settings=engine.settings.model_copy(update={"routine_enabled":True})
     class Delayed(ModelsFixture):
         async def call(self,role,payload,**kwargs):
             nonlocal now

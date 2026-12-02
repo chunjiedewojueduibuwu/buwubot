@@ -52,6 +52,7 @@ from .store import Conflict
 TOOL_STEP_FIELDS = ('tool_name','tool_args','tool_result','tool_evidence','operation_id',
                     'next_tool_args','tool_sequence','sequence_stamp','sequence_notes',
                     'sequence_sources','sequence_seen','sequence_step_noted')
+CONSOLIDATION_CHECK_SECONDS = 900
 
 
 class BotEngine:
@@ -89,6 +90,7 @@ class BotEngine:
         self._last_heartbeat = 0.0
         self._last_reconcile = 0.0
         self._last_emotion_cleanup = 0.0
+        self._last_ordinary_cleanup = 0.0
         self._last_context_organize = 0.0
         self._last_consolidate = 0.0
         self._consolidation_phase = None
@@ -693,7 +695,16 @@ class BotEngine:
         if not self.consolidation_allowed():
             return
         since = self.store.get_state('memory_consolidation_mutation_since')
+        active_scopes = set()
+        for row in self.store.rows(
+            "SELECT payload FROM jobs WHERE kind='consolidate' "
+            "AND state IN ('pending','running','retry_wait','needs_attention')"
+        ):
+            payload = json.loads(row['payload'])
+            active_scopes.add((payload.get('group_id'), payload.get('persona_id')))
         for key in self.settings.conversation_keys:
+            if (key, self.settings.persona_id) in active_scopes:
+                continue
             memory, _ = self.services_for(key)
             snapshot = MemoryConsolidation(memory).snapshot(mutation_since=since)
             if snapshot:
@@ -1998,15 +2009,17 @@ class BotEngine:
                     if self.clock().timestamp() - self._last_context_organize >= 30:
                         self.enqueue_context_summaries()
                         self._last_context_organize = self.clock().timestamp()
-                    if self.clock().timestamp() - self._last_consolidate >= 60:
+                    if self.consolidation_allowed() and self.clock().timestamp() - self._last_consolidate >= CONSOLIDATION_CHECK_SECONDS:
                         self.enqueue_consolidations()
                         self._last_consolidate = self.clock().timestamp()
                     if self.clock().timestamp() - self._last_emotion_cleanup >= 60:
                         await self.coordinator.commit(lambda:self.memory.expire_feelings(
                             now=self.clock().timestamp()),background=True)
+                        self._last_emotion_cleanup = self.clock().timestamp()
+                    if self.clock().timestamp() - self._last_ordinary_cleanup >= CONSOLIDATION_CHECK_SECONDS:
                         await self.coordinator.commit(lambda:self.memory.expire_ordinary(
                             now=self.clock().timestamp()),background=True)
-                        self._last_emotion_cleanup = self.clock().timestamp()
+                        self._last_ordinary_cleanup = self.clock().timestamp()
                     day = str(self.clock().date())
                     if self.store.get_state("maintenance_day") != day:
                         await self.coordinator.commit(lambda:self.memory.purge_deleted(
@@ -2014,7 +2027,7 @@ class BotEngine:
                         self.memory.cleanup(now=self.clock().timestamp())
                         self.learning.cleanup(now=self.clock().timestamp())
                         self.media.cleanup(now=self.clock().timestamp(),retention_days=self.settings.retention_days)
-                        self.store.backup(self.directory / "backups")
+                        await asyncio.to_thread(self.store.backup, self.directory / "backups")
                         await asyncio.to_thread(self.store.compact_if_needed)
                         self.store.set_state("maintenance_day", day)
                 elif self._reader:

@@ -220,6 +220,7 @@ async def test_long_tool_read_can_be_interrupted_without_losing_task(tmp_path, r
                 'user_id':10001, 'message_id':2, 'time':now.timestamp(),
                 'sender':{'nickname':'owner'}, 'message':[{'type':'text','data':{'text':'助手在吗'}}]})
         elif reason == 'routine':
+            engine.settings = engine.settings.model_copy(update={'routine_enabled': True})
             now = now.replace(hour=23)
             supervisor = asyncio.create_task(engine._supervise())
         else:

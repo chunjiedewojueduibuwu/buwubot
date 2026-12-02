@@ -192,7 +192,8 @@ class MemoryService:
         return dict(row) | {"tags": json.loads(row["tags"]), "source_message_ids": json.loads(row["source_ids"])}
 
     def get(self, mid: str, *, include_deleted: bool = False) -> dict | None:
-        row = self.store.connection.execute("SELECT * FROM memories WHERE id=?", (mid,)).fetchone()
+        rows = self.store.rows("SELECT * FROM memories WHERE id=?", (mid,))
+        row = rows[0] if rows else None
         if row and row["tier"] == "feeling" and row["persona_id"] != self.settings.persona_id:
             return None
         return self.decode(row) if row and (include_deleted or not row["deleted"]) else None
@@ -438,11 +439,11 @@ class MemoryService:
         # Persist with the canonical write: replay after a crash must not write twice,
         # even if the source expired or an administrator later edited/deleted the fact.
         proposal_key = self.proposal_key(p)
-        applied = self.store.connection.execute(
+        applied = self.store.rows(
             "SELECT memory_id FROM memory_applied WHERE proposal_key=?", (proposal_key,)
-        ).fetchone()
+        )
         if applied:
-            return applied[0]
+            return applied[0][0]
         if self.schema_version()==2 and manual and p.tier in {'secondary','important'}:
             p=p.model_copy(update={'tier':'long_term','significance':.9 if p.tier=='important' else .5})
         if self.schema_version()==2 and not manual:
@@ -512,20 +513,20 @@ class MemoryService:
         if p.confidence < 0.75 and not manual:
             raise ReviewRequired("uncertain fact must remain a candidate")
         key = content_key(p.group_id, p.subject_id, p.content, p.persona_id)
-        duplicate = self.store.connection.execute(
+        duplicate = self.store.rows(
             "SELECT id FROM memories WHERE content_key=? AND deleted=0", (key,)
-        ).fetchone()
-        if duplicate and duplicate[0] != p.memory_id:
+        )
+        if duplicate and duplicate[0][0] != p.memory_id:
             if p.distilled_from:
                 raise Conflict('distillation target already exists; re-evaluate its revision')
             if manual and p.memory_id:
                 raise Conflict("another memory already contains this content")
-            return duplicate[0]
-        deleted = self.store.connection.execute(
+            return duplicate[0][0]
+        deleted = self.store.rows(
             "SELECT epoch FROM memories WHERE content_key=? AND deleted=1 ORDER BY epoch DESC LIMIT 1",
             (key,),
-        ).fetchone()
-        if deleted and deleted[0] > p.snapshot_epoch and not manual:
+        )
+        if deleted and deleted[0][0] > p.snapshot_epoch and not manual:
             raise Conflict("candidate predates a manual deletion")
         now, mid = time.time(), p.memory_id or uuid.uuid4().hex
         revision = existing["revision"] + 1 if existing else 1
@@ -633,9 +634,13 @@ class MemoryService:
 
     def expire_feelings(self, *, now: float | None = None) -> int:
         require_coordinator()
-        expired = [self.decode(row) for row in self.store.rows(
-            "SELECT * FROM memories WHERE tier='feeling' AND persona_id=? AND deleted=0",
-            (self.settings.persona_id,)) if self.with_reading_policy(self.decode(row),now=now)["memory_remaining"] <= 0]
+        expired = []
+        for row in self.store.rows(
+                "SELECT * FROM memories WHERE tier='feeling' AND persona_id=? AND deleted=0",
+                (self.settings.persona_id,)):
+            item = self.decode(row)
+            if self.with_reading_policy(item, now=now)["memory_remaining"] <= 0:
+                expired.append(item)
         with self.store.transaction() as db:
             for item in expired:
                 epoch = self.epoch()+1
@@ -651,6 +656,9 @@ class MemoryService:
 
     def expire_ordinary(self, *, now: float | None = None) -> int:
         require_coordinator()
+        if not any(getattr(self.settings.memory_policies, tier).forget_threshold
+                   for tier in ('recent', 'secondary', 'important', 'long_term')):
+            return 0
         expired = []
         for row in self.store.rows("SELECT * FROM memories WHERE tier IN ('recent','secondary','important','long_term') "
                                    'AND deleted=0 AND (persona_id IS NULL OR persona_id=?)',
@@ -725,31 +733,31 @@ class MemoryService:
         for term in terms:
             if len(term) >= 3:
                 phrase = '"' + term.replace('"', '""') + '"'
-                rows = self.store.connection.execute(
+                rows = self.store.rows(
                     "SELECT m.* FROM memories m JOIN memory_fts f ON m.rowid=f.rowid "
                     "WHERE memory_fts MATCH ? AND m.group_id=? AND m.deleted=0 "
                     "AND (m.persona_id IS NULL OR m.persona_id=?) "
                     "ORDER BY bm25(memory_fts) LIMIT ?", (phrase, group_id, self.settings.persona_id, limit),
-                ).fetchall()
+                )
             else:
                 literal = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-                rows = self.store.connection.execute(
+                rows = self.store.rows(
                     "SELECT * FROM memories WHERE group_id=? AND deleted=0 AND "
                     "(persona_id IS NULL OR persona_id=?) AND (content LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\') "
                     "ORDER BY updated_at DESC LIMIT ?",
                     (group_id, self.settings.persona_id, f"%{literal}%", f"%{literal}%", limit),
-                ).fetchall()
+                )
             streams.append(rows)
         if subjects:
             placeholders = ",".join("?" for _ in subjects)
-            rows = self.store.connection.execute(
+            rows = self.store.rows(
                 f"SELECT * FROM memories WHERE group_id=? AND deleted=0 AND "
                 "(persona_id IS NULL OR persona_id=?) AND "
                 f"(subject_id='' OR subject_id IN ({placeholders})) "
                 "ORDER BY CASE WHEN subject_id='' THEN 1 ELSE 0 END,"
                 "CASE tier WHEN 'important' THEN 0 ELSE 1 END,updated_at DESC,epoch DESC LIMIT ?",
                 [group_id, self.settings.persona_id, *subjects, limit],
-            ).fetchall()
+            )
             streams.append(rows)
         # Share the bounded candidate budget across terms and people; DS ranks the union.
         for batch in zip_longest(*streams):

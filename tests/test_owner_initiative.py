@@ -129,6 +129,7 @@ async def test_final_coordinator_rechecks_optional_message_before_sending(tmp_pa
 
 def test_no_initiative_during_routine_pause_or_foreground_work(tmp_path):
     store, engine, _, now, _ = prepared(tmp_path)
+    engine.settings = engine.settings.model_copy(update={'routine_enabled': True})
     try:
         engine.enqueue_owner_initiative()
         now[0] += timedelta(hours=13)

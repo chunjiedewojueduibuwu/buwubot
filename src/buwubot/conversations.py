@@ -293,14 +293,12 @@ class MessageArchive:
         return old['id']
 
     def canonical_id(self, message_key: str) -> str:
-        row = self.store.connection.execute("SELECT canonical_id FROM message_aliases WHERE alias_id=?",
-                                            (message_key,)).fetchone()
-        return row[0] if row else message_key
+        rows = self.store.rows("SELECT canonical_id FROM message_aliases WHERE alias_id=?", (message_key,))
+        return rows[0][0] if rows else message_key
 
     def get(self, message_key: str) -> Message | None:
-        row = self.store.connection.execute("SELECT * FROM messages WHERE id=?",
-                                            (self.canonical_id(message_key),)).fetchone()
-        return self._decode(row) if row else None
+        rows = self.store.rows("SELECT * FROM messages WHERE id=?", (self.canonical_id(message_key),))
+        return self._decode(rows[0]) if rows else None
 
     def quoted(self, messages: list[Message], *, limit: int = 12,
                settings: Settings | None = None) -> list[Message]:
@@ -354,22 +352,22 @@ class MessageArchive:
         return Message(**payload)
 
     def recent(self, group_id: str, *, limit: int = 50, after_order: int = 0) -> list[Message]:
-        rows = self.store.connection.execute(
+        rows = self.store.rows(
             "SELECT * FROM messages WHERE group_id=? AND received_order>? "
             "AND id NOT IN (SELECT alias_id FROM message_aliases) "
             "ORDER BY time DESC,COALESCE(json_extract(payload,'$.source_order'),received_order) DESC,"
             "received_order DESC LIMIT ?", (group_id, after_order, min(limit, 200))
-        ).fetchall()
+        )
         return [self._decode(row) for row in reversed(rows)]
 
     def incoming_order(self, group_id: str, self_id: str) -> int:
-        row = self.store.connection.execute('SELECT max(received_order) FROM messages '
+        rows = self.store.rows('SELECT max(received_order) FROM messages '
             'WHERE group_id=? AND user_id<>? AND id NOT IN (SELECT alias_id FROM message_aliases)',
-            (group_id, self_id)).fetchone()
-        return row[0] or 0
+            (group_id, self_id))
+        return rows[0][0] or 0 if rows else 0
 
     def members(self, group_id: str) -> list[dict]:
-        rows = self.store.connection.execute("SELECT * FROM members WHERE group_id=?", (group_id,))
+        rows = self.store.rows("SELECT * FROM members WHERE group_id=?", (group_id,))
         return [dict(row) | {"aliases": json.loads(row["aliases"])} for row in rows]
 
     def tag_self_replies(self, settings: Settings):

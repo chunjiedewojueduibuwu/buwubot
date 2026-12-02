@@ -53,6 +53,15 @@ class Store:
                 ON jobs(json_extract(payload,'$.batch_id'),json_extract(payload,'$.group_id'),
                         json_extract(payload,'$.persona_id'))
                 WHERE kind IN ('reply','tool','delivery');
+            CREATE INDEX IF NOT EXISTS jobs_memory_pending
+                ON jobs(json_extract(payload,'$.group_id'),priority,next_attempt,created_at)
+                WHERE kind='memory' AND state='pending';
+            CREATE INDEX IF NOT EXISTS jobs_consolidate_active
+                ON jobs(json_extract(payload,'$.persona_id'),json_extract(payload,'$.group_id'))
+                WHERE kind='consolidate' AND state IN ('pending','retry_wait','running','needs_attention');
+            CREATE INDEX IF NOT EXISTS jobs_delivery_parent
+                ON jobs(json_extract(payload,'$.delivery_parent'))
+                WHERE kind='delivery';
             CREATE TABLE IF NOT EXISTS index_sync(
                 fingerprint TEXT NOT NULL, outbox_id INTEGER NOT NULL,
                 PRIMARY KEY(fingerprint,outbox_id));

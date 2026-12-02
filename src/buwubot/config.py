@@ -141,7 +141,7 @@ class Settings(BaseModel):
     inactive_after_seconds: int = Field(default=300, ge=30, le=86400)
     sleeping_poll_seconds: int = Field(default=900, ge=30, le=86400)
     qq_ambient_reply_delay_seconds: int = Field(default=15, ge=0, le=300)
-    routine_enabled: bool = True
+    routine_enabled: bool = False
     bedtime: str = "22:30"
     reboot_wakeup: str = "06:30"
     continuous_wakeup: str = "07:30"
@@ -259,7 +259,7 @@ class Settings(BaseModel):
             raise ValueError("aliases must contain 1–40 characters")
         return list(dict.fromkeys(value.strip() for value in values))
 
-    @field_validator("qq_url", "workbuddy_url", "embedding_url")
+    @field_validator("qq_url", "workbuddy_url", "chat_gateway_url", "embedding_url")
     @classmethod
     def valid_http_url(cls, value: str) -> str:
         if value and not value.startswith(("http://", "https://")):

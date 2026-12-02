@@ -497,6 +497,8 @@ def register_admin(app: FastAPI):
                 return count
 
         count = await state.coordinator.commit(retry)
+        if count and state.bot and state.bot.models:
+            state.bot.models.reset()
         return {"requeued": count}
 
     @app.post('/api/memory-maintenance/preview')

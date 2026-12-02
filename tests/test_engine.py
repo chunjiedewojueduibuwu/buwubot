@@ -303,6 +303,7 @@ async def test_learning_yields_to_owner_call_and_resumes_only_when_idle(tmp_path
 async def test_night_pause_rejects_reads_even_when_called_and_no_late_morning(tmp_path):
     now = datetime(2026, 10, 21, 23, tzinfo=ZoneInfo("Asia/Shanghai"))
     store, engine, qq, models = build(tmp_path, lambda: now)
+    engine.settings = engine.settings.model_copy(update={"routine_enabled": True})
     engine.ingest({"post_type": "message", "message_type": "group", "group_id": 123,
                    "self_id": 11, "user_id": 22, "message_id": 1, "time": now.timestamp(),
                    "message": [{"type": "at", "data": {"qq": "11"}}]})
@@ -334,6 +335,7 @@ async def test_model_ignoring_called_message_cannot_silently_drop_it(tmp_path):
 async def test_core_memory_crossing_bedtime_keeps_proposal_until_wakeup(tmp_path):
     now = datetime(2026, 10, 21, 22, 29, tzinfo=ZoneInfo("Asia/Shanghai"))
     store, engine, _qq, _models = build(tmp_path, lambda: now)
+    engine.settings = engine.settings.model_copy(update={"routine_enabled": True})
     source = engine.ingest({"post_type": "message", "message_type": "group", "group_id": 123,
         "self_id": 11, "user_id": 22, "message_id": 1, "time": now.timestamp(),
         "sender": {"nickname": "甲"}, "message": [{"type": "text", "data": {"text": "我爱喝茶"}}]})

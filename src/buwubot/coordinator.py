@@ -41,8 +41,8 @@ class JobQueue:
             return db.execute("SELECT id FROM jobs WHERE dedupe_key=?", (dedupe_key,)).fetchone()[0]
 
     def get(self, jid: str) -> dict | None:
-        row = self.store.connection.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
-        return dict(row) | {"payload": json.loads(row["payload"])} if row else None
+        rows = self.store.rows("SELECT * FROM jobs WHERE id=?", (jid,))
+        return dict(rows[0]) | {"payload": json.loads(rows[0]["payload"])} if rows else None
 
     def claim(self, now: float, *, kinds: list[str] | None = None) -> dict | None:
         with self.store.transaction() as db:

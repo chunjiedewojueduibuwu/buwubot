@@ -23,7 +23,7 @@ def dt(value):
     ("2026-10-21T23:00", "2026-10-21T23:00", False, False),
 ])
 def test_wakeup_depends_on_system_boot_not_process_restart(now, boot, allowed, morning):
-    decision = Schedule(Settings(runtime_enabled=True, qq_enabled=True, owner_private_enabled=True, owner_id='10001', persona_name='助手', aliases=['助手'])).evaluate(dt(now), dt(boot))
+    decision = Schedule(Settings(runtime_enabled=True, qq_enabled=True, owner_private_enabled=True, owner_id='10001', persona_name='助手', aliases=['助手'], routine_enabled=True)).evaluate(dt(now), dt(boot))
     assert decision.allowed is allowed
     assert decision.morning_eligible is False
 
