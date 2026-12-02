@@ -548,7 +548,10 @@ async function loadConfig(mode = "config") {
   } else {
     const embBadge = config.settings.embedding_provider === "none" ? "关闭" : textLabel(status.embedding?.state || "disabled");
     setHeaderActions(
-      button("重新同步索引", async()=>{await api("embedding/reindex","POST",{});notify("已安排重新同步索引。");}),
+      button("重新同步索引", async()=>{
+        if(!confirm("确定要重新同步全部记忆的向量索引？记忆较多时会占用数分钟资源（外部向量服务会重新计费）。")) return;
+        await api("embedding/reindex","POST",{});notify("已安排重新同步索引。");
+      }),
       h("button", {type:"submit", form:"page-form", class:"primary"}, "保存配置"));
     form.append(
       configSection("语义检索", status.embedding?.error ? formatEmbeddingError(status.embedding.error) : "", [
