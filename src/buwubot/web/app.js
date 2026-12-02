@@ -743,7 +743,7 @@ async function loadMemories() {
       h("div",{class:"item-actions"},
         button("调整当前心情",()=>showEditor("调整当前心情",[fractionField("valence","方向（-1至1）",mood.valence,-1,1),fractionField("intensity","强度（0至1）",mood.intensity),...profileFields(mood.emotions,mood.arousal)],
           form=>api("mood","POST",{revision:config.revision,operation_id:crypto.randomUUID(),valence:Number(form.get("valence")),intensity:Number(form.get("intensity")),...readProfile(form)}))),
-        button("恢复平静",async()=>{await api("mood","POST",{revision:config.revision,operation_id:crypto.randomUUID(),reset:true});await loadMemories();}))) : null;
+        button("恢复平静",async()=>{if(!confirm("确定重置当前心情并恢复平静？"))return;await api("mood","POST",{revision:config.revision,operation_id:crypto.randomUUID(),reset:true});await loadMemories();}))) : null;
   $("#content").replaceChildren(
     h("div",{class:"bar-split"},h("div",{class:"memory-toolbar"},search,
       button("记忆设置",()=>{location.hash="#memory-settings";}),
@@ -810,6 +810,7 @@ async function loadRecords() {
     h("div",{class:"scope-inline"},h("select",{"aria-label":"任务状态",onChange:event=>{jobState=event.target.value;offset=0;run(loadRecords);}},["","pending","running","retry_wait","needs_attention","succeeded","skipped_uncertain","skipped_ineligible"].map(value=>
       h("option",{value,selected:value===jobState},value?textLabel(value):"全部状态")))),
     button("全部重试",async()=>{
+      if(!confirm("确定将全部待重试与需要检查的任务重新排队？")) return;
       const {requeued}=await api("jobs/retry-all","POST",{});
       if(recordType==="jobs" && page==="records"){offset=0;await loadRecords();}
       notify(requeued ? `已将 ${requeued} 项任务重新排队` : "暂无可重试的任务");
