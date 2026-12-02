@@ -542,8 +542,8 @@ async function loadConfig(mode = "config") {
           dirty=false;await refresh();notify("当前人格已切换。");
         }),
         button("新建人格",()=>showEditor("新建人格",[
-          editorField("id","档案标识（小写字母、数字、下划线或连字符）",""),editorField("name","角色名称",""),
-          editorField("persona","核心人设","","textarea"),editorField("aliases","唤醒称呼（逗号分隔）","")
+          editorField("id","档案标识",""),editorField("name","角色名称",""),
+          editorField("persona","核心人设","","textarea"),editorField("aliases","唤醒称呼","")
         ],async data=>{await api("personas","POST",{id:data.get("id"),name:data.get("name"),persona:data.get("persona"),
           aliases:data.get("aliases").split(/[,，\n]/).map(x=>x.trim()).filter(Boolean)});}))),
       h("button", {type:"submit", class:"primary"}, "保存人格"));
@@ -574,7 +574,7 @@ async function loadConfig(mode = "config") {
     const embBadge = config.settings.embedding_provider === "none" ? "关闭" : textLabel(status.embedding?.state || "disabled");
     setHeaderActions(
       button("重新同步索引", async()=>{
-        if(!await confirmDialog("重新同步索引", "确定要重新同步全部记忆的向量索引？记忆较多时会占用数分钟资源（外部向量服务会重新计费）。", "确认同步")) return;
+        if(!await confirmDialog("重新同步索引", "确定要重新同步全部记忆的向量索引？记忆较多时会占用数分钟，使用外部向量服务将重新计费。", "确认同步")) return;
         await api("embedding/reindex","POST",{});notify("已安排重新同步索引。");
       }),
       h("button", {type:"submit", form:"page-form", class:"primary"}, "保存配置"));
@@ -615,9 +615,9 @@ async function loadMemories() {
   const mood=v2 && !settingsOnly?await api("mood"):null;
   const emotionLabels=mood?.emotion_labels || {};
   const profileFields=(values={},arousal=null)=>[
-    h("details",{},h("summary",{},"具体情绪分量（0至1，可同时存在）"),
+    h("details",{},h("summary",{},"具体情绪分量"),
       h("div",{class:"filter-bar"},Object.entries(emotionLabels).map(([key,label])=>fractionField(`emotion_${key}`,label,values[key]??0)))),
-    h("label",{class:"field"},"平静／激动程度（0至1，留空未记录）",h("input",{name:"arousal",type:"number",min:0,max:1,step:"any",value:arousal??""}))];
+    h("label",{class:"field"},"平静／激动程度",h("input",{name:"arousal",type:"number",min:0,max:1,step:"any",value:arousal??""}))];
   const readProfile=form=>({emotions:Object.fromEntries(Object.keys(emotionLabels).map(key=>[key,Number(form.get(`emotion_${key}`))]).filter(([,value])=>value>0)),
     arousal:form.get("arousal")===""?null:Number(form.get("arousal"))});
   const describeEmotions=values=>Object.entries(values||{}).filter(([,value])=>value>=.005)
@@ -671,7 +671,7 @@ async function loadMemories() {
           ["reinforce","新强调增强比例（%）","reinforcement_gain",100],
           ["merge","重复合并增强比例（%）","merge_recall_gain",100]].map(([name,label,key,max])=>
         h("label",{class:"field"},label,h("input",{name:`${name}_${layer}`,type:"number",min:0,max,step:"any",value:policies[layer][key]*100}))),
-      ...(v2?[h("label",{class:"field"},"遗忘曲线",h("select",{name:`curve_${layer}`},[["exponential","单指数衰减"],["dual","双阶段衰减（快降与长尾）"]].map(([key,label])=>h("option",{value:key,selected:key===(policies[layer].curve_shape||"exponential")},label)))),
+      ...(v2?[h("label",{class:"field"},"遗忘曲线",h("select",{name:`curve_${layer}`},[["exponential","单指数衰减"],["dual","双阶段衰减"]].map(([key,label])=>h("option",{value:key,selected:key===(policies[layer].curve_shape||"exponential")},label)))),
         h("label",{class:"field"},"确认间隔尺度（分钟）",h("input",{name:`spacing_${layer}`,type:"number",min:1,max:10080,step:"any",value:policies[layer].spacing_half_life_minutes}))]:[]),
       ...(layer==="recent"?[["distilled_secondary_days",v2?"提炼后原近期半衰期下界（天）":"提炼为次要后，原近期半衰期（天）"],
         ["distilled_important_days",v2?"提炼后原近期半衰期上界（天）":"提炼为重要后，原近期半衰期（天）"]].map(([name,label])=>
@@ -740,7 +740,7 @@ async function loadMemories() {
         h("p",{class:"item-text"},`关联原文：${link.source_id===item.id?link.target_content:link.source_content}`),
         h("p",{class:"hint"},`关联时版本：${link.source_revision} / ${link.target_revision}；原记忆修改后自动失效`)))):null,
     h("div",{class:"item-actions"},button("编辑",()=>showEditor("编辑记忆",[
-      editorField("content","记忆内容",item.content,"textarea"), editorField("tags","标签（逗号分隔）",item.tags.join("，")),
+      editorField("content","记忆内容",item.content,"textarea"), editorField("tags","标签",item.tags.join("，")),
       h("label",{class:"field"},"层级",h("select",{name:"tier"},(item.tier==="core"?["core"]:factualLayers).map(value=>h("option",{value,selected:value===item.tier},textLabel(value))))),
       ...(item.dynamics_version===2?[fractionField("significance","初始意义强度（0至1）",item.initial_meaning_strength)]:[])],
       form=>{
@@ -764,7 +764,7 @@ async function loadMemories() {
         h("span",{},`最近变化：${date(mood.updated_at)}`)),
       h("details",{class:"metrics-details",open:true},h("summary",{},"最近变化依据"),...(mood.changes?.length?mood.changes.map(change=>
         h("div",{},h("p",{class:"item-text"},`${change.kind==="explicit_recall"?"主动回想：":""}${change.reason}`),
-          h("p",{class:"hint"},`${date(change.time)}${change.memory_id?` · 关联记忆（版本 ${change.memory_revision}）`:""}`))):[h("p",{class:"hint"},"暂无近期变化依据")])),
+          h("p",{class:"hint"},`${date(change.time)}${change.memory_id?` · 关联记忆 · 版本 ${change.memory_revision}`:""}`))):[h("p",{class:"hint"},"暂无近期变化依据")])),
       h("div",{class:"item-actions"},
         button("调整当前心情",()=>showEditor("调整当前心情",[fractionField("valence","方向（-1至1）",mood.valence,-1,1),fractionField("intensity","强度（0至1）",mood.intensity),...profileFields(mood.emotions,mood.arousal)],
           form=>api("mood","POST",{revision:config.revision,operation_id:crypto.randomUUID(),valence:Number(form.get("valence")),intensity:Number(form.get("intensity")),...readProfile(form)}))),
@@ -792,7 +792,7 @@ async function loadStickers() {
   const items = result.items.map(item=>h("article",{class:"panel sticker"},h("img",{src:"/api/media/"+item.id,alt:item.meaning,loading:"lazy"}),
     h("h3",{},item.category),h("p",{},item.meaning),h("p",{},date(item.collected_at)),
     h("div",{class:"item-actions"},button("编辑",()=>showEditor("编辑表情包",[
-      editorField("category","类别",item.category),editorField("meaning","明确含义",item.meaning,"textarea"),editorField("tags","标签（逗号分隔）",item.tags.join("，"))],
+      editorField("category","类别",item.category),editorField("meaning","明确含义",item.meaning,"textarea"),editorField("tags","标签",item.tags.join("，"))],
       form=>api("stickers/"+item.id,"PATCH",{revision:item.revision,category:form.get("category"),meaning:form.get("meaning"),tags:String(form.get("tags")).split(/[,，]/).map(x=>x.trim()).filter(Boolean)}))),
       button("删除",async()=>{if(await confirmDialog("移除表情包", "确定移除这张表情包？", "确认移除")){await api(`stickers/${item.id}?revision=${item.revision}`,"DELETE");await loadStickers();}},"danger"))));
   const limitsButton = button("容量设置", () => showEditor("表情包容量设置", [
