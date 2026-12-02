@@ -256,10 +256,35 @@ function switchControl(name, checked, onChange, enabledText = "已开启", disab
   }});
   return h("label", {class:"switch"}, input, h("span", {class:"switch-track", "aria-hidden":"true"}), stateText);
 }
+function confirmDialog(title, message, confirmLabel = "确认") {
+  return new Promise((resolve) => {
+    const dialog = $("#editor");
+    if (dialog.open) dialog.close();
+    $("#edit-title").textContent = title;
+    $("#edit-error").textContent = "";
+    $("#edit-form").querySelector('[type="submit"]').textContent = confirmLabel;
+    $("#edit-fields").replaceChildren(h("p", {}, message));
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      dialog.removeEventListener("close", onClose);
+      resolve(ok);
+    };
+    const onClose = () => finish(false);
+    dialog.addEventListener("close", onClose, {once: true});
+    $("#edit-form").onsubmit = (event) => {
+      event.preventDefault();
+      finish(true);
+      dialog.close();
+    };
+    dialog.showModal();
+  });
+}
 async function saveConfig(changes, revision = config.revision, confirmEvictions = false, evictionPreview = null, path = "config") {
   try { config = await api(path, "PATCH", {revision, changes, confirm_evictions:confirmEvictions, eviction_preview:evictionPreview}); }
   catch (error) {
-    if (error.detail?.eviction_count && !confirmEvictions && confirm(`此修改将删除 ${error.detail.eviction_count} 张旧表情包，确定保存？`))
+    if (error.detail?.eviction_count && !confirmEvictions && await confirmDialog("确认淘汰旧表情包", `此修改将删除 ${error.detail.eviction_count} 张旧表情包，确定保存？`, "确认保存"))
       return saveConfig(changes, revision, true, error.detail.eviction_preview, path);
     throw error;
   }
@@ -362,7 +387,7 @@ async function loadChannels(plugin) {
   const rows=groups.map(id=>["QQ 群聊",h("div",{},h("strong",{},id),h("small",{class:"row-note"},"群号")),h("span",{class:"badge"},"已授权"),
     button("移除",async()=>{
       if(dirty)throw new Error("请先保存 QQ 设置，再修改会话授权。");
-      if(!confirm(`移除群 ${id} 的授权？已保存的记忆仍会保留。`))return;
+      if(!await confirmDialog("移除群聊授权", `移除群 ${id} 的授权？已保存的记忆仍会保留。`, "确认移除"))return;
       const remaining=groups.filter(x=>x!==id);
       await save({group_id:remaining[0]||"",group_ids:remaining.slice(1)});await refresh();notify("已移除群聊授权。");
     },"danger")]);
@@ -370,7 +395,7 @@ async function loadChannels(plugin) {
     button(cfg.owner_private_enabled?"关闭":"允许",async()=>{if(dirty)throw new Error("请先保存 QQ 设置，再修改会话授权。");await save({owner_private_enabled:!cfg.owner_private_enabled});await refresh();})]);
   for(const id of cfg.private_ids.filter(x=>x!==cfg.owner_id)) rows.push(["QQ 私聊",id,h("span",{class:"badge"},"已授权"),button("移除",async()=>{
     if(dirty)throw new Error("请先保存 QQ 设置，再修改会话授权。");
-    if(!confirm(`移除与 ${id} 私聊的授权？`))return;
+    if(!await confirmDialog("移除私聊授权", `移除与 ${id} 私聊的授权？`, "确认移除"))return;
     await save({private_ids:cfg.private_ids.filter(x=>x!==id)});await refresh();notify("已移除私聊授权。");
   },"danger")]);
   const target=h("input",{name:"target",inputMode:"numeric",pattern:"[0-9]{1,20}",maxLength:20,required:true,placeholder:"输入群号",autocomplete:"off"});
@@ -395,7 +420,7 @@ async function loadChannels(plugin) {
   }},h("label",{class:"field"},"类型",type),h("label",{class:"field"},targetLabel,target),h("button",{type:"submit",class:"primary"},"添加会话"));
   const tabs = h("div", {class:"record-tabs"}, [["sessions", "会话授权"], ["settings", "内部设置"]].map(([key, title]) =>
     button(title, async () => {
-      if (dirty && qqTab !== key && !confirm("设置尚未保存，切换将放弃修改。是否继续？")) return;
+      if (dirty && qqTab !== key && !await confirmDialog("放弃未保存的修改", "设置尚未保存，切换将放弃修改。是否继续？", "确认切换")) return;
       dirty = false; qqTab = key; await loadChannels(plugin);
     }, qqTab === key ? "active" : "")));
   const summary = h("section", {class:"channel-summary"},
@@ -510,9 +535,9 @@ async function loadConfig(mode = "config") {
       h("div", {class:"header-actions"},
         h("div", {class:"scope-inline"}, select),
         button("切换人格",async()=>{
-          if(dirty && !window.confirm("有未保存的配置，切换将放弃这些修改。是否继续？"))return;
+          if(dirty && !await confirmDialog("放弃未保存的配置", "有未保存的配置，切换将放弃这些修改。是否继续？", "确认继续"))return;
           const profile=profiles.items.find(p=>p.id===select.value);
-          if(!window.confirm(`将所有会话的当前角色切换为「${profile.name}」？`))return;
+          if(!await confirmDialog("切换人格", `将所有会话的当前角色切换为「${profile.name}」？`, "确认切换"))return;
           await api(`personas/${encodeURIComponent(profile.id)}/switch`,"POST",{revision:config.revision,persona_revision:profile.revision});
           dirty=false;await refresh();notify("当前人格已切换。");
         }),
@@ -549,7 +574,7 @@ async function loadConfig(mode = "config") {
     const embBadge = config.settings.embedding_provider === "none" ? "关闭" : textLabel(status.embedding?.state || "disabled");
     setHeaderActions(
       button("重新同步索引", async()=>{
-        if(!confirm("确定要重新同步全部记忆的向量索引？记忆较多时会占用数分钟资源（外部向量服务会重新计费）。")) return;
+        if(!await confirmDialog("重新同步索引", "确定要重新同步全部记忆的向量索引？记忆较多时会占用数分钟资源（外部向量服务会重新计费）。", "确认同步")) return;
         await api("embedding/reindex","POST",{});notify("已安排重新同步索引。");
       }),
       h("button", {type:"submit", form:"page-form", class:"primary"}, "保存配置"));
@@ -723,7 +748,7 @@ async function loadMemories() {
         if(form.has("significance") && Number(form.get("significance"))!==item.initial_meaning_strength)changes.significance=Number(form.get("significance"));
         return api("memories/"+item.id,"PATCH",changes);
       })),
-      button("删除",async()=>{if(confirm("删除这条记忆？已删除内容不会被旧的后台结果恢复。")){await api(`memories/${item.id}?revision=${item.revision}`,"DELETE");await loadMemories();}},"danger"))));
+      button("删除",async()=>{if(await confirmDialog("删除记忆", "删除这条记忆？已删除内容不会被旧的后台结果恢复。", "确认删除")){await api(`memories/${item.id}?revision=${item.revision}`,"DELETE");await loadMemories();}},"danger"))));
   const moodView = mood ? panel(
       h("div",{class:"panel-heading"},h("h2",{},"当前心情"),h("div",{class:"mood-summary-pills"},
         h("span",{class:"metric-pill"},"方向",h("strong",{},mood.valence.toFixed(2))),
@@ -743,7 +768,7 @@ async function loadMemories() {
       h("div",{class:"item-actions"},
         button("调整当前心情",()=>showEditor("调整当前心情",[fractionField("valence","方向（-1至1）",mood.valence,-1,1),fractionField("intensity","强度（0至1）",mood.intensity),...profileFields(mood.emotions,mood.arousal)],
           form=>api("mood","POST",{revision:config.revision,operation_id:crypto.randomUUID(),valence:Number(form.get("valence")),intensity:Number(form.get("intensity")),...readProfile(form)}))),
-        button("恢复平静",async()=>{if(!confirm("确定重置当前心情并恢复平静？"))return;await api("mood","POST",{revision:config.revision,operation_id:crypto.randomUUID(),reset:true});await loadMemories();}))) : null;
+        button("恢复平静",async()=>{if(!await confirmDialog("恢复平静", "确定重置当前心情并恢复平静？", "确认重置"))return;await api("mood","POST",{revision:config.revision,operation_id:crypto.randomUUID(),reset:true});await loadMemories();}))) : null;
   $("#content").replaceChildren(
     h("div",{class:"bar-split"},h("div",{class:"memory-toolbar"},search,
       button("记忆设置",()=>{location.hash="#memory-settings";}),
@@ -769,7 +794,7 @@ async function loadStickers() {
     h("div",{class:"item-actions"},button("编辑",()=>showEditor("编辑表情包",[
       editorField("category","类别",item.category),editorField("meaning","明确含义",item.meaning,"textarea"),editorField("tags","标签（逗号分隔）",item.tags.join("，"))],
       form=>api("stickers/"+item.id,"PATCH",{revision:item.revision,category:form.get("category"),meaning:form.get("meaning"),tags:String(form.get("tags")).split(/[,，]/).map(x=>x.trim()).filter(Boolean)}))),
-      button("删除",async()=>{if(confirm("确定移除这张表情包？")){await api(`stickers/${item.id}?revision=${item.revision}`,"DELETE");await loadStickers();}},"danger"))));
+      button("删除",async()=>{if(await confirmDialog("移除表情包", "确定移除这张表情包？", "确认移除")){await api(`stickers/${item.id}?revision=${item.revision}`,"DELETE");await loadStickers();}},"danger"))));
   const limitsButton = button("容量设置", () => showEditor("表情包容量设置", [
     h("label", {class:"field"}, "每类表情包上限", h("input", {name:"sticker_per_category", type:"number", min:1, max:2000, required:true, value:config.settings.sticker_per_category})),
     h("label", {class:"field"}, "表情包总量上限", h("input", {name:"sticker_total", type:"number", min:1, max:10000, required:true, value:config.settings.sticker_total})),
@@ -810,7 +835,7 @@ async function loadRecords() {
     h("div",{class:"scope-inline"},h("select",{"aria-label":"任务状态",onChange:event=>{jobState=event.target.value;offset=0;run(loadRecords);}},["","pending","running","retry_wait","needs_attention","succeeded","skipped_uncertain","skipped_ineligible"].map(value=>
       h("option",{value,selected:value===jobState},value?textLabel(value):"全部状态")))),
     button("全部重试",async()=>{
-      if(!confirm("确定将全部待重试与需要检查的任务重新排队？")) return;
+      if(!await confirmDialog("全部重试", "确定将全部待重试与需要检查的任务重新排队？", "确认重试")) return;
       const {requeued}=await api("jobs/retry-all","POST",{});
       if(recordType==="jobs" && page==="records"){offset=0;await loadRecords();}
       notify(requeued ? `已将 ${requeued} 项任务重新排队` : "暂无可重试的任务");
@@ -851,7 +876,7 @@ async function navigate() {
   if (!activityNavLoaded) await loadActivityNavigation();
   if(location.hash==="#channels")history.replaceState(null,"","#activity-qq");
   const next = location.hash.slice(1) in pages ? location.hash.slice(1) : "overview";
-  if(dirty && next!==page && !confirm("配置尚未保存，确定离开？")){history.replaceState(null,"","#"+page);return;}
+  if(dirty && next!==page && !await confirmDialog("离开当前页面", "配置尚未保存，确定离开？", "确认离开")){history.replaceState(null,"","#"+page);return;}
   dirty=false;page=next;offset=0;$("#notice").hidden=true;
   $("#page-title").textContent=pages[page][0];
   document.title=pages[page][0]+" · BuwuBot";
@@ -864,7 +889,7 @@ async function navigate() {
   await refresh({force: false});
 }
 $("#refresh").addEventListener("click",event=>run(async()=>{
-  if(dirty && !confirm("配置尚未保存，刷新会放弃修改。确定刷新？"))return;
+  if(dirty && !await confirmDialog("放弃未保存的修改", "配置尚未保存，刷新会放弃修改。确定刷新？", "确认刷新"))return;
   dirty=false;$("#notice").hidden=true;await refresh();
 },event.currentTarget));
 $("#close-editor").addEventListener("click",()=>$("#editor").close());
