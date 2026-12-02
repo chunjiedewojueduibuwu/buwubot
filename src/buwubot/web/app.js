@@ -168,7 +168,7 @@ function h(tag, attrs = {}, ...children) {
   for (const [key, value] of Object.entries(attrs)) {
     if (key.startsWith("on")) node.addEventListener(key.slice(2).toLowerCase(), value);
     else if (key === "class") node.className = value;
-    else if (key in node && !key.startsWith("aria")) node[key] = value;
+    else if (key in node && !key.startsWith("aria") && key !== "form") node[key] = value;
     else node.setAttribute(key, value);
   }
   for (const child of children.flat(Infinity)) {
@@ -582,6 +582,16 @@ async function loadMemories() {
   const query = new URLSearchParams({query:memoryQuery, offset, limit:50}); if (memoryTier) query.set("tier",memoryTier);
   const settingsOnly=page==="memory-settings";
   const result = settingsOnly?{items:[],total:0}:await api("memories?"+query);
+  const mood=v2 && !settingsOnly?await api("mood"):null;
+  const emotionLabels=mood?.emotion_labels || {};
+  const profileFields=(values={},arousal=null)=>[
+    h("details",{},h("summary",{},"具体情绪分量（0至1，可同时存在）"),
+      h("div",{class:"filter-bar"},Object.entries(emotionLabels).map(([key,label])=>fractionField(`emotion_${key}`,label,values[key]??0)))),
+    h("label",{class:"field"},"平静／激动程度（0至1，留空未记录）",h("input",{name:"arousal",type:"number",min:0,max:1,step:"any",value:arousal??""}))];
+  const readProfile=form=>({emotions:Object.fromEntries(Object.keys(emotionLabels).map(key=>[key,Number(form.get(`emotion_${key}`))]).filter(([,value])=>value>0)),
+    arousal:form.get("arousal")===""?null:Number(form.get("arousal"))});
+  const describeEmotions=values=>Object.entries(values||{}).filter(([,value])=>value>=.005)
+    .map(([key,value])=>`${emotionLabels[key]||key} ${Math.round(value*100)}%`).join(" · ")||"未记录具体类别";
   const search = h("form", {class:"filter-bar", onSubmit:event=>{event.preventDefault();memoryQuery=search.elements.query.value;memoryTier=search.elements.tier.value;offset=0;run(loadMemories);}},
     h("label",{class:"field"},"会话",scopeSelect(true, loadMemories)),
     h("label",{class:"field"},"检索内容",h("input",{name:"query",value:memoryQuery,placeholder:"关键词或群友记忆"})),
@@ -718,6 +728,26 @@ async function loadMemories() {
       button("新增核心记忆",()=>showEditor("新增核心记忆",[editorField("content","记忆内容","","textarea")],
         form=>api("memories","POST",{config_revision:config.revision,content:form.get("content"),tier:"core"})))),
       h("a",{href:"#persona"},"修改固定核心人设 →"))]:[]),
+    ...(mood?[h("details",{class:"panel mood-panel"},
+      h("summary",{},h("span",{},"当前心情"),h("div",{class:"mood-summary-pills"},
+        h("span",{class:"metric-pill"},"方向",h("strong",{},mood.valence.toFixed(2))),
+        h("span",{class:"metric-pill"},"强度",h("strong",{},`${Math.round(mood.intensity*100)}%`)),
+        h("span",{class:"metric-pill"},"半衰期",h("strong",{},`${mood.half_life_minutes} 分钟`)))),
+      h("div",{class:"metric-grid"},
+        metricCard("正向情绪", mood.positive),
+        metricCard("负向情绪", mood.negative, mood.negative > 0.4 ? "low" : "calm"),
+        metricCard("整体强度", mood.intensity, "calm"),
+        ...(mood.arousal!=null ? [metricCard("激动程度", mood.arousal, "mid")] : [])),
+      h("div",{class:"metric-meta-row"},
+        h("span",{},`具体感受：${describeEmotions(mood.emotions)}`),
+        h("span",{},`最近变化：${date(mood.updated_at)}`)),
+      h("details",{class:"metrics-details"},h("summary",{},"最近变化依据"),...(mood.changes?.length?mood.changes.map(change=>
+        h("div",{},h("p",{class:"item-text"},`${change.kind==="explicit_recall"?"主动回想：":""}${change.reason}`),
+          h("p",{class:"hint"},`${date(change.time)}${change.memory_id?` · 关联记忆（版本 ${change.memory_revision}）`:""}`))):[h("p",{class:"hint"},"暂无近期变化依据")])),
+      h("div",{class:"item-actions"},
+        button("调整当前心情",()=>showEditor("调整当前心情",[fractionField("valence","方向（-1至1）",mood.valence,-1,1),fractionField("intensity","强度（0至1）",mood.intensity),...profileFields(mood.emotions,mood.arousal)],
+          form=>api("mood","POST",{revision:config.revision,operation_id:crypto.randomUUID(),valence:Number(form.get("valence")),intensity:Number(form.get("intensity")),...readProfile(form)}))),
+        button("恢复平静",async()=>{await api("mood","POST",{revision:config.revision,operation_id:crypto.randomUUID(),reset:true});await loadMemories();})))]:[]),
     h("div",{class:"memory-list"},items.length?items:empty("尚无符合条件的记忆")),pager(result.total,loadMemories));
 }
 async function loadStickers() {
@@ -747,7 +777,7 @@ async function loadStickers() {
 async function loadRecords() {
   const params = new URLSearchParams({offset,limit:50}); if(recordType==="jobs" && jobState)params.set("state",jobState);
   const result = await api(recordType+"?"+params);
-  const tabs = h("div",{class:"record-tabs"},[["events","决定与操作"],["messages","聊天记录"],["jobs","后台任务"],["members","成员资料"]].map(([key,title])=>
+  const tabs = h("div",{class:"record-tabs"},[["events","决定与操作"],["jobs","后台任务"],["messages","聊天记录"],["members","成员资料"]].map(([key,title])=>
     button(title,async()=>{recordType=key;offset=0;await loadRecords();},recordType===key?"active":"")));
   let headings, rows;
   if (recordType==="events") {
@@ -767,21 +797,20 @@ async function loadRecords() {
       h("div",{},formatError(item.last_error),h("p",{class:"hint"},`已尝试 ${item.attempts} 次`)),
       ["needs_attention","retry_wait"].includes(item.state)?button("重试",async()=>{await api(`jobs/${item.id}/retry`,"POST",{});await loadRecords();}):"—"]);
   }
-  const filter = recordType==="jobs" ? h("div",{class:"filter-bar"},h("label",{class:"field"},"任务状态",
-    h("select",{onChange:event=>{jobState=event.target.value;offset=0;run(loadRecords);}},["","pending","running","retry_wait","needs_attention","succeeded","skipped_uncertain","skipped_ineligible"].map(value=>
+  const jobControls = recordType==="jobs" ? [
+    h("div",{class:"scope-inline"},h("select",{"aria-label":"任务状态",onChange:event=>{jobState=event.target.value;offset=0;run(loadRecords);}},["","pending","running","retry_wait","needs_attention","succeeded","skipped_uncertain","skipped_ineligible"].map(value=>
       h("option",{value,selected:value===jobState},value?textLabel(value):"全部状态")))),
     button("全部重试",async()=>{
       const {requeued}=await api("jobs/retry-all","POST",{});
       if(recordType==="jobs" && page==="records"){offset=0;await loadRecords();}
       notify(requeued ? `已将 ${requeued} 项任务重新排队` : "暂无可重试的任务");
-    })) : null;
+    }),
+  ] : [];
   const totalCount = result.total ?? result.items.length;
   const topPager = pager(totalCount, loadRecords);
   const recordScope = ["messages", "members"].includes(recordType) ? h("div", {class:"scope-inline"}, scopeSelect(false, loadRecords)) : null;
-  const topControls = filter
-    ? [tabs, h("div", {class:"bar-split"}, filter, topPager)]
-    : [h("div", {class:"bar-split"}, h("div", {class:"header-actions"}, tabs, recordScope), topPager)];
-  $("#content").replaceChildren(...topControls, table(headings, rows), pager(totalCount, loadRecords));
+  const topBar = h("div", {class:"bar-split"}, tabs, h("div", {class:"header-actions"}, recordScope, ...jobControls, topPager));
+  $("#content").replaceChildren(topBar, table(headings, rows), pager(totalCount, loadRecords));
 }
 async function refresh() {
   $("#content").setAttribute("aria-busy","true");
