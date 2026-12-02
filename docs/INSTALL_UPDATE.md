@@ -1,148 +1,154 @@
 # 安装、更新与回退
 
-本文面向部署和维护 BuwuBot 的使用者。首次配置角色、模型和 QQ 的步骤见 [README](../README.md)；上传代码仓库见[维护者发布指南](PUBLISHING.md)。
+本文面向部署和维护 BuwuBot 的用户，涵盖环境安装、多目录运行、Windows 自启动、技能依赖准备、备份升级与回退流程。首次功能配置见 [README](../README.md)。
 
-## 安装环境与锁定依赖
+## 环境安装与可选依赖
 
-本体要求 Python `>=3.12,<3.13`。在 Windows 安装 Python 3.12 与 Python 启动器后，打开源码根目录的 PowerShell：
+本体运行要求 Windows 10/11、PowerShell 与 Python **`>=3.12,<3.13`**。在系统安装 Python 3.12（保留 Python Launcher）后，于项目根目录执行：
 
 ```powershell
 py -3.12 --version
 .\Install.cmd
 ```
 
-`Install.cmd` 调用 `scripts/Manage-BuwuBot.ps1 -Action Install`，在项目内创建：
+`Install.cmd` 会调用 `scripts/Manage-BuwuBot.ps1 -Action Install`，在源码目录内创建独立的运行与工具目录：
 
-| 目录 | 内容 |
+| 目录 | 用途 |
 |---|---|
-| `.bootstrap` | 安装器环境和固定版本 `uv==0.13.4` |
-| `.venv` | 按 `uv.lock` 安装的本体运行环境 |
-| `.tools` | uv 缓存及按需下载的 Python |
+| `.bootstrap` | 引导虚拟环境与固定版本 `uv==0.13.4` |
+| `.venv` | 按 `uv.lock` 同步的本体运行环境 |
+| `.tools` | uv 下载缓存与受管 Python 3.12 运行时 |
 
-依赖同步使用 `uv sync --locked --python 3.12`。系统需要有可创建安装器虚拟环境的 Python，uv 再为本体选择 Python 3.12；缺失时可能需要联网下载。安装失败后可修复网络或代理再重试，保留报错以便定位。源码 ZIP 不提供离线运行环境。
+同步过程执行 `uv sync --locked --python 3.12`，不会向系统共享 Python 环境安装依赖。
 
-可选依赖：
+按需追加可选依赖组：
 
 ```powershell
-# 开发检查所需的 pytest、Ruff 等
+# 开发测试依赖（pytest、ruff 等）
 .\Install.cmd -Development
 
-# 本地 CPU embedding
+# 本地 CPU 向量检索依赖（sentence-transformers）
 .\Install.cmd -LocalEmbedding
 
-# 同时保留两组可选依赖
+# 同时安装两组可选依赖
 .\Install.cmd -Development -LocalEmbedding
 ```
 
-后续重新执行安装/更新时，继续传入所需选项；同步会按当次选择调整环境。本地 embedding 还需要在管理页选择本地模式、模型及下载权限；安装依赖本身不会开启向量检索。选择外部 embedding API 时填写自己的接口、模型与密钥。
+此后每次重装或升级执行同步时，请继续带上所需参数，否则未指定的 extras 会被移出 `.venv`。仅安装 `-LocalEmbedding` 不会开启向量检索，还需在管理页 **`记忆检索`** 选择 `本地轻量化模型`、配置模型并决定是否允许首次下载；如改用外部向量接口，则直接在管理页填入服务地址、模型与密钥。
 
-## 选择数据目录并启动
+## 数据目录、端口与启停管理
 
-推荐把长期使用的数据放在源码目录之外。例如 `C:\BotPrivate\data`，这是使用者自行选择的目录，不需要预先放入配置文件：
-
-```powershell
-.\Start.cmd -DataDir "C:\BotPrivate\data"
-.\Status.cmd -DataDir "C:\BotPrivate\data"
-```
-
-打开 [http://127.0.0.1:8765/](http://127.0.0.1:8765/)，按 README 配置模型、角色和会话授权。没有 `-DataDir` 时，默认使用当前源码目录下的 `data`。所有启停和自启动命令始终使用同一绝对路径；双击入口不会记住之前手工指定的目录。
-
-换用其他端口：
+推荐将长期运行的数据保存在源码目录之外的独立位置（例如 `C:\BuwuBotData\data`），无需预先创建配置文件，首次启动时会自动初始化数据库：
 
 ```powershell
-.\Start.cmd -DataDir "C:\BotPrivate\data" -Port 8766
+.\Start.cmd -DataDir "C:\BuwuBotData\data"
+.\Status.cmd -DataDir "C:\BuwuBotData\data"
 ```
 
-管理页地址相应变为 `http://127.0.0.1:8766/`。同一数据目录只运行一个实例，不同数据目录使用不同端口。
+启动后在浏览器访问 `http://127.0.0.1:8765/`。若省略 `-DataDir`，默认使用当前源码目录下的 `data`。所有日常命令与自启动任务都应传入相同的 `-DataDir` 绝对路径；直接双击 `.cmd` 文件只使用默认 `data` 目录。
 
-停止与查看状态：
+更换监听端口（不同数据目录应使用不同端口，同一数据目录不可并发启动多实例）：
 
 ```powershell
-.\Stop.cmd -DataDir "C:\BotPrivate\data"
-.\Status.cmd -DataDir "C:\BotPrivate\data"
+.\Start.cmd -DataDir "C:\BuwuBotData\data" -Port 8766
 ```
 
-`Status` 报告运行、进程、端口及管理服务可达状态。停止失败时先检查该目录的 `logs\service.log`；确需强制结束时可显式使用 `Stop.cmd -Force -DataDir "C:\BotPrivate\data"`，强制结束可能打断正在处理的任务，应在再次启动后核对记录。
-
-管理页的本体暂停、QQ 停用与整个服务停止是不同操作。已有设置会持久保留，重新启动不自动清除本体或 QQ 的启用状态。
-
-## 自启动与移动代码目录
-
-为 Windows 当前用户登录后启动注册任务：
+停止服务与检查状态：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Manage-BuwuBot.ps1 -Action EnableAutostart -DataDir "C:\BotPrivate\data" -Port 8765
+.\Stop.cmd -DataDir "C:\BuwuBotData\data"
+.\Status.cmd -DataDir "C:\BuwuBotData\data"
 ```
 
-取消任务：
+`Status.cmd` 会输出进程运行状态、PID、端口与管理接口可达性。若常规停止失败，先排查对应数据目录下的 `logs\service.log`；仅在确认进程挂起时使用强制结束（可能中断正在写入的任务，重启后请在 **`运行记录`** 核对任务状态）：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Manage-BuwuBot.ps1 -Action DisableAutostart -DataDir "C:\BotPrivate\data"
+.\Stop.cmd -Force -DataDir "C:\BuwuBotData\data"
 ```
 
-任务名 `BuwuBot-<目录哈希>` 根据数据目录计算，操作指向当前源码目录。移动源码目录后，在新位置以相同数据目录重新执行 `EnableAutostart`，并在任务计划程序核对脚本路径、端口和数据路径。若更换数据目录，先用旧路径取消旧任务，避免两个任务分别启动。
+在管理页关闭 `允许运行` 或 `启用 QQ 聊天` 与执行 `Stop.cmd` 不同：前者只暂停对应工作，管理页服务仍保持可访问；后者终止整个服务进程。所有配置都会持久保存在 `bot.db` 中，重启服务不会自动清除。
 
-这是登录后启动，不设置 Windows 自动登录。取消任务会保留当前运行服务和数据；仍需执行 `Stop` 才会停止服务。外部 QQ 客户端、接入程序和模型网关按各自方式启动；可选 SnowLuma 自动恢复由管理页单独配置。
+## 安全提醒
 
-## 构建和安装技能
+- **严禁公网暴露**：管理服务固定监听 `127.0.0.1:<Port>` 并校验 `Host` 与同源 `Origin`，**没有账号密码登录鉴权**。不要通过端口转发或反向代理将管理端口暴露给局域网/公网，也不要在不信任的多用户主机环境下运行。
+- **保护数据目录权限**：`data/` 内包含 `bot.db`、API 密钥、OneBot 令牌、聊天记录、记忆、媒体及运行日志。配置页对密钥做留空脱敏，但数据库本身以本机可读形式存储凭据，请依赖操作系统目录权限做好隔离，并确保该目录位于仓库之外（仓库 `.gitignore` 已排除 `data/` 与 `.env`）。
+
+## Windows 登录后自启动
+
+注册当前 Windows 用户的登录自启动计划任务：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Manage-BuwuBot.ps1 -Action EnableAutostart -DataDir "C:\BuwuBotData\data" -Port 8765
+```
+
+取消计划任务：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Manage-BuwuBot.ps1 -Action DisableAutostart -DataDir "C:\BuwuBotData\data"
+```
+
+计划任务名称 `BuwuBot-<目录哈希>` 根据 `-DataDir` 路径生成，并指向执行命令时所在的源码目录。若移动了源码目录，请在新目录以同一 `-DataDir` 重新执行 `EnableAutostart`，并在 Windows“任务计划程序”核对脚本路径与参数；若更换 `-DataDir`，先用旧路径执行 `DisableAutostart` 以免重复拉起多个实例。
+
+该机制仅在当前用户登录后启动管理服务，不修改 Windows 自动登录，不会删除数据，取消任务也不会终止当前正在运行的服务，也不负责启动外部 QQ 客户端或模型网关（SnowLuma 自动恢复可在管理页 **`活动范围 → QQ 聊天 → 内部设置`** 单独开启）。
+
+## 技能打包与视频语音环境准备
+
+在项目根目录打包内置技能插件：
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\package_skills.py
 ```
 
-当前生成：
+命令生成以下两个安装包（单包大小须小于 8 MiB）：
 
-- `dist/web_search-1.0.1.zip`
+- `dist/web_search-1.0.2.zip`
 - `dist/bilibili_video-1.2.2.zip`
 
-在“技能插件”上传 ZIP，填写设置后启用。ZIP 是安装插件用的包，不能用整个项目源码 ZIP 代替。安装后默认停用；已安装技能保存在所选数据目录中，更新源码不会自动把它们替换为新的技能版本。
+在管理页 **`技能插件`** 上传对应 `.zip` 文件（请勿上传整个项目源码压缩包），安装后默认停用。已安装的插件代码与配置保存在数据目录中，更新主程序源码不会自动替换已安装的技能版本。升级技能插件前请先备份数据并记录现有配置，覆盖安装新包后核对设置与启停状态。插件作为可信本机代码运行，只安装来自可信源的压缩包。
 
-视频画面需要 FFmpeg。自行安装后在启动服务所用的 PowerShell 中运行 `ffmpeg -version` 和 `ffprobe -version` 确认可用；修改 PATH 后需让后续启动的服务继承新环境。音轨语音转写需要额外执行：
+使用 `bilibili_video` 技能前需自行安装 FFmpeg，并确保启动 BuwuBot 的 PowerShell 环境可执行 `ffmpeg -version` 与 `ffprobe -version`（修改系统 `PATH` 后需重启终端与服务使环境变量生效）。若需开启音轨语音转写，请先运行准备脚本：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Prepare-VideoAudio.ps1
 ```
 
-脚本创建 `runtime\video-asr` 独立环境，安装固定版本 faster-whisper，并下载固定修订的 tiny 模型。将输出的 Python 路径和模型目录填到视频插件设置。运行时读取本地权重，不自动下载。声音默认开启；未准备语音环境时先关闭声音选项。细节见[视频技能说明](../skill_packages/bilibili_video/README.md)。
+脚本会在源码目录下建立 `runtime\video-asr` 独立环境、安装固定版本 `faster-whisper==1.2.1` 并下载 `Systran/faster-whisper-tiny` 模型，完成后输出 Python 路径与模型目录。将两项路径填入视频插件设置即可启用语音转写；插件运行时只加载本地权重，不会在聊天过程中自动联网下载模型。若未准备语音环境，请先在插件设置中关闭 `读取音轨语音`。详细参数见[视频插件说明](../skill_packages/bilibili_video/README.md)。
 
-升级插件前备份数据并记录旧插件版本与设置，安装新 ZIP 后核对设置和启用状态。插件能执行本机代码，只安装可信来源。
+## 升级、数据迁移与回退
 
-## 更新与备份
+### 规范升级流程
 
-更新使用同一个数据目录，并为源码和数据保留成套回退点。
-
-1. 在管理页暂停本体、停用 QQ，等待正在处理的工作结束，记录版本、源码位置、数据目录及自启动任务。保存后的停用状态也会进入备份。
-2. 执行同一数据目录的 `Stop`，通过 `Status` 确认已经停止。
-3. 备份**完整数据目录**，同时保存对应源码版本、已用技能 ZIP 和本机可选工具配置。备份放在仓库外的私密位置；SQLite 数据库要与同目录相关文件一起保存。
-4. 获取新版本源码。Git 安装先检查 `git status --short`，妥善处理自有修改后再更新；ZIP 安装可解压到新代码目录，继续使用原来的绝对数据目录。不要从旧目录复制 `.git` 或虚拟环境到新版本。
-5. 在新源码目录运行 `Install.cmd`，按需附上 `-Development` / `-LocalEmbedding`。如用视频转写且更换代码目录，也应重新准备独立环境并更新插件里的绝对路径。
-6. 使用原 `-DataDir` 启动，保持本体和 QQ 停用，核对角色、核心、记忆、凭证设置状态、会话授权、插件和任务记录。启动可能自动执行数据库迁移，保留更新前的完整备份。
-7. 核对模型与 QQ 连接后人工恢复聊天。代码目录有变化时，用相同数据目录更新自启动任务路径。
-
-示例备份命令在**完成暂停和停止后**执行。将示例路径替换为自己的路径；备份目标应是新目录：
+1. **暂停并停机**：在管理页关闭 `允许运行` 与 `启用 QQ 聊天` 并等待当前任务收尾；随后对目标数据目录执行 `Stop.cmd`，并用 `Status.cmd` 确认进程已完全退出。
+2. **完整备份**：在停机状态下备份**整个数据目录**（SQLite WAL 模式依赖同目录下的 `-wal`/`-shm` 配套文件，严禁在服务运行时热复制数据库），同时记录当前源码版本号与已用技能包版本。示例（将路径替换为实际位置）：
 
 ```powershell
-Copy-Item -LiteralPath "C:\BotPrivate\data" -Destination "C:\BotPrivate\backup-before-update" -Recurse
+Copy-Item -LiteralPath "C:\BuwuBotData\data" -Destination "C:\BuwuBotData\backup-before-upgrade" -Recurse
 ```
 
-不要在服务写数据库时直接复制或覆盖数据库。备份包含密钥、聊天和媒体，按私密数据保管。
+3. **更新源码与依赖**：
+   - 使用 Git 更新时先用 `git status --short` 确认无意外改动，拉取新版本源码。
+   - 使用源码压缩包更新时请解压到新的代码目录，切勿将旧目录中的 `.git` 或 `.venv` 直接拷入新目录。
+   - 在新代码目录重新执行 `.\Install.cmd`（按需携带 `-Development`、`-LocalEmbedding`）。若变更了源码目录且使用视频语音转写，需在新目录重新执行 `Prepare-VideoAudio.ps1` 并更新插件设置中的路径。
+4. **验证启动**：用原 `-DataDir` 启动新版本（保持停用状态），启动时会自动完成必要的库表兼容初始化；核对人格、核心记忆、密钥设置状态、会话授权、技能插件与任务记录无误后，再人工开启 QQ 与允许运行。如源码目录已迁移，同步重新注册自启动任务。
 
-记忆更新保留旧曲线选择；新配置同样默认 `exponential`。可在管理页按层选择 `dual` 双阶段，切换时保持当前剩余程度。旧 `max_idle_days` 字段兼容读取后丢弃，不再按固定闲置天数截断；阈值、正文清理和备份副本的含义见[记忆曲线说明](MEMORY_CURVES.md)。
+> 记忆策略说明：原有设置会跨升级保留；新建数据库默认使用 Schema v1（单指数衰减），已移除旧版固定 `max_idle_days` 截断。若需启用 Schema v2 的统一 `long_term` 层、双阶段衰减曲线及 `当前心情` 面板，可在停机状态下通过 `/api/memory-migration/preview` 与 `/api/memory-migration/apply` 完成显式迁移（迁移过程会自动备份数据库），详见[记忆曲线说明](MEMORY_CURVES.md)。
 
-## 回退
+### 迁移到新目录或新设备
 
-暂停本体、停用 QQ 并停止新版本，先保留一份当前数据供排查。恢复更新前的源码和完整数据备份，包括插件、媒体及索引，再用对应锁文件重建依赖。不要让旧代码直接打开已被新版本迁移的数据；不要把新旧数据目录合并覆盖。数据目录中的派生索引也应来自配套版本，或按该版本的工具重建。
+需要将已有数据迁移到新位置或另一台机器时：
 
-用恢复后的数据目录启动，核对管理页、设置和记录，人工恢复聊天。更新自启动任务指向恢复后的代码入口。回退会丢失备份之后的新记录；需要保留时先单独导出并人工核对。
+1. 先停用并停止旧实例，制作完整的数据目录备份。
+2. 在新位置部署源码与依赖，建议先用不同端口将服务指向**备份副本**做试跑验证（确认内部密钥状态、授权名单与任务列表完整）。
+3. 停止试跑实例后再指向正式数据目录（确保同一份数据目录始终只有一个实例运行），随后核对并更新计划任务路径。
 
-## 维护者：从已有私密安装迁移
+### 回退到旧版本
 
-迁移代码入口与发布源码是两件事。通用源码仓库只保存程序、测试与说明；已有私密数据继续留在本机，不能把旧项目整体目录或 Git 历史复制到通用仓库。
+若新版本运行异常需回退：
 
-1. 按“更新与备份”暂停本体、停用 QQ、停止旧服务并保存完整回退点。
-2. 新代码先指向**备份副本**，使用不同端口，确认副本中本体和 QQ 已在备份前停用，再检查迁移与旧设置保留情况。
-3. 停止副本实例，再让新代码指向正式数据目录；不能让两个实例同时使用同一份数据。
-4. 核对角色、记忆、凭证、插件及会话授权；更新原自启动任务，使数据目录与代码入口保持唯一对应，再人工启用。
-5. 稳定后归档旧源码和环境，保留迁移前检查点。之后通用功能在一个代码源维护，私密设置通过管理页维护。
+1. 暂停本体与 QQ 后停止新版本服务，另行保留一份当前数据副本供后续排查。
+2. 切回升级前的源码版本与对应锁定依赖，并**整套恢复升级前备份的数据目录**（包括插件、媒体与向量索引）。切勿使用旧版源码直接打开已被新版迁移修改过的数据，也不要合并新旧数据目录。
+3. 使用恢复后的数据目录启动服务，核对管理页数据与日志后重新启用聊天，并同步更新自启动任务指向旧代码入口。
 
-高级用法：`Start`、`Run`、`Stop`、`Status` 和自启动可传 `-PythonPath` 指向已具备兼容依赖的解释器。脚本始终从当前源码的 `src` 加载程序；`Install` 仅管理项目自身环境，不能与 `-PythonPath` 混用。
+## 高级用法：自定义 Python 解释器
+
+`Start`、`Run`、`Stop`、`Status` 与自启动命令均支持通过 `-PythonPath` 指定已预先配置好兼容依赖的 Python 3.12 解释器路径；脚本运行时始终优先将当前源码目录的 `src` 加入 `PYTHONPATH` 加载程序。注意 `Install` 动作仅管理项目自建的 `.venv`，不可与 `-PythonPath` 同时使用。

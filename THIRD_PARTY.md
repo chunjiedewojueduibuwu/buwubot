@@ -1,33 +1,44 @@
-# 第三方组件与素材
+# 第三方组件与外部依赖
 
-安装版本由uv.lock锁定；下表依据本机已安装分发元数据，不表示将这些代码或环境打包发布。更换版本后应重新核对许可证。传递依赖也保留各自许可证，不能被项目整体许可证覆盖。
+本项目使用 `uv.lock` 锁定 Python 依赖版本；下表记录当前锁文件中的版本与对应分发包元数据中的许可证（仓库源码本身不打包或分发这些依赖代码）。如升级依赖版本或引入新包，请同步重新核对许可证，传递依赖仍受其各自协议约束。
 
-| 依赖 | 检查版本 | 许可元数据 |
-|---|---|---|
-| [fastapi](https://pypi.org/project/fastapi/) | 0.156.4 | MIT |
-| [uvicorn](https://pypi.org/project/uvicorn/) | 0.54.0 | BSD-3-Clause |
-| [httpx](https://pypi.org/project/httpx/) | 0.28.1 | BSD-3-Clause |
-| [websockets](https://pypi.org/project/websockets/) | 16.1.1 | BSD-3-Clause |
-| [pydantic](https://pypi.org/project/pydantic/) | 2.14.1 | MIT |
-| [mem0ai](https://pypi.org/project/mem0ai/) | 1.0.11 | Apache-2.0 |
-| [qdrant-client](https://pypi.org/project/qdrant-client/) | 1.19.1 | Apache-2.0 |
-| [tzdata](https://pypi.org/project/tzdata/) | 2026.5 | Apache-2.0 |
-| [pillow](https://pypi.org/project/pillow/) | 12.3.0 | MIT-CMU |
-| [psutil](https://pypi.org/project/psutil/) | 7.2.2 | BSD-3-Clause |
-| [sentence-transformers](https://pypi.org/project/sentence-transformers/) | 5.7.0 | Apache-2.0 |
-| [pytest](https://pypi.org/project/pytest/) | 9.1.1 | MIT |
-| [pytest-asyncio](https://pypi.org/project/pytest-asyncio/) | 1.4.0 | Apache-2.0 |
-| [ruff](https://pypi.org/project/ruff/) | 0.17.1 | MIT |
+## Python 依赖清单
 
-## 外部程序和可选模型
+### 核心与传递运行时依赖
 
-- QQ客户端、SnowLuma/NapCat、Agent2API：外部配置组件，未捆绑程序、账号、登录态或许可文件；按各自条款安装使用。
-- FFmpeg：可选外部解码器，不随包提供；不同构建的LGPL/GPL条件需要按实际发行版核对。
-- faster-whisper/CTranslate2及tiny语音模型：可选独立安装；模型仓库、权重和代码的许可分别核对，包内没有权重。
-- sentence-transformers/BGE：可选下载，库与模型分别核对许可；默认不加载。
+| 包名 | 锁定版本 | 许可元数据 | 说明 |
+|---|---:|---|---|
+| [fastapi](https://pypi.org/project/fastapi/) | `0.156.4` | MIT | Web 管理后端框架 |
+| [uvicorn](https://pypi.org/project/uvicorn/) | `0.54.0` | BSD-3-Clause | ASGI 服务运行器 |
+| [httpx](https://pypi.org/project/httpx/) | `0.28.1` | BSD-3-Clause | HTTP 异步/同步客户端 |
+| [websockets](https://pypi.org/project/websockets/) | `16.1.1` | BSD-3-Clause | OneBot WebSocket 客户端 |
+| [pydantic](https://pypi.org/project/pydantic/) | `2.14.1` | MIT | 配置与模型数据校验 |
+| [mem0ai](https://pypi.org/project/mem0ai/) | `1.0.11` | Apache-2.0 | 向量检索集成支持 |
+| [qdrant-client](https://pypi.org/project/qdrant-client/) | `1.19.1` | Apache-2.0 | 随 `mem0ai` 引入的传递依赖 |
+| [tzdata](https://pypi.org/project/tzdata/) | `2026.5` | Apache-2.0 | 时区数据库 |
+| [pillow](https://pypi.org/project/pillow/) | `12.3.0` | MIT-CMU | 图像与视频拼图处理 |
+| [psutil](https://pypi.org/project/psutil/) | `7.2.2` | BSD-3-Clause | 进程识别与启停管理 |
 
-## 本包资源
+### 可选依赖（按需安装）
 
-包内网页使用原生HTML/CSS/JavaScript和简单SVG字母图标，没有打包上游人物图片、B站/抖音截图、表情库或字体文件。测试为合成数据，不提供原群聊媒体。参考来源见[REFERENCES.md](REFERENCES.md)。
+| 包名 | 锁定版本 | 许可元数据 | 所属 Extra |
+|---|---:|---|---|
+| [sentence-transformers](https://pypi.org/project/sentence-transformers/) | `5.7.0` | Apache-2.0 | `local-embedding`（`-LocalEmbedding`） |
+| [pytest](https://pypi.org/project/pytest/) | `9.1.1` | MIT | `dev`（`-Development`） |
+| [pytest-asyncio](https://pypi.org/project/pytest-asyncio/) | `1.4.0` | Apache-2.0 | `dev`（`-Development`） |
+| [ruff](https://pypi.org/project/ruff/) | `0.17.1` | MIT | `dev`（`-Development`） |
 
-项目整体采用AGPL-3.0-or-later。实体/关系分类与检索组织的白守来源适配、fishtalk部分反例集合的使用范围见[NOTICE](NOTICE)，固定版本完整许可及版权文本保存在licenses目录。安装依赖保留各自许可，不能被项目整体许可覆盖。具体来源边界见[源码归属核对](docs/SOURCE_ATTRIBUTION.md)。
+## 外部程序与可选模型
+
+以下程序或模型由部署者自行安装与配置，不随本仓库提供，使用前请分别遵守其对应许可与条款：
+
+- **QQ 客户端 / NapCat / SnowLuma / 模型网关**：外部接入与模型推理服务，需独立安装、登录并配置。
+- **FFmpeg / FFprobe**：B 站视频读取插件的画面解码与抽帧依赖，不随仓库分发；不同发行构建可能涉及 LGPL 或 GPL 条款，请按所用版本自行核对。
+- **`faster-whisper` 与 `Systran/faster-whisper-tiny`**：可选本地语音转写组件（通过 `scripts/Prepare-VideoAudio.ps1` 单独准备），代码与模型权重的许可需分别遵守。
+- **`sentence-transformers` 与 BGE 本地模型（默认 `BAAI/bge-small-zh-v1.5`）**：默认关闭且不加载；启用本地向量检索并允许首次下载前，请自行核对模型仓库与底层库许可。
+
+## 仓库内置前端资源
+
+管理页前端（`src/buwubot/web/`）仅使用原生 HTML、CSS、JavaScript 与内置简易 SVG 图标，不捆绑任何第三方图标库、字体文件、人物立绘、视频截图或表情包素材。测试套件仅包含合成夹具数据。
+
+关于项目整体 `AGPL-3.0-or-later` 许可及 `BaiShou-Next`、`fishtalk` 的来源保留声明，见 [NOTICE](NOTICE) 与 [源码归属与适配范围](docs/SOURCE_ATTRIBUTION.md)。

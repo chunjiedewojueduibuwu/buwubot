@@ -1,16 +1,25 @@
-# 维护者发布指南
+# 发布与分发指南
 
-本文供维护者在准备上传 GitHub 或公开源码时使用。使用者安装、更新和回退见 [INSTALL_UPDATE.md](INSTALL_UPDATE.md)。上传仓库可以直接使用源码文件，无需另做 Release 附件。
+本文面向 BuwuBot 维护者以及准备打包、公开分发修改版仓库的贡献者。常规部署与升级步骤见 [INSTALL_UPDATE.md](INSTALL_UPDATE.md)。
 
-## 发布前核对
+## 发布前检查清单
 
-- **整体许可**：本项目采用AGPL-3.0-or-later。保持 [LICENSE](../LICENSE)、[NOTICE](../NOTICE)、licenses目录及项目元数据一致；分发改版和运营改版服务时履行对应源码提供与通知要求，见 [许可说明](../LICENSE_OPTIONS.md)。
-- **第三方来源**：按实际使用的文件与版本复核 [REFERENCES.md](../REFERENCES.md) 和 [THIRD_PARTY.md](../THIRD_PARTY.md)。确认的复制或实质改编需要保留相应版权、完整许可和必要 NOTICE；设计启发与运行依赖分别说明。
-- **文件与历史**：检查当前跟踪文件以及全部准备上传的提交，确认不包含密钥、私人角色、QQ 号、聊天、记忆、媒体、截图、旧研究缓存、环境或模型权重。`.gitignore` 只能防止新文件误入，不会清除已有提交中的内容。
-- **提交身份**：确认提交者姓名与邮箱符合公开意愿，必要时使用 GitHub 提供的隐私邮箱。身份以维护者实际选择为准。
-- **可使用性**：核对默认首次启动数据为空、本体与 QQ 默认关闭，安装命令与版本保持一致；区分合成测试、隔离启动验证和真实联网接入的结果，不把其中一项当作所有环境的端到端验收。
+### 1. 许可证与上游归属
 
-可在源码根目录查看：
+- 确认项目整体许可为 **AGPL-3.0-or-later**，保持根目录 [LICENSE](../LICENSE)、[NOTICE](../NOTICE)、`licenses/` 目录与 `pyproject.toml` 元数据一致。
+- 如新增或调整了依赖库、第三方代码或表达/提示词素材，同步更新 [REFERENCES.md](../REFERENCES.md)、[THIRD_PARTY.md](../THIRD_PARTY.md) 与 [SOURCE_ATTRIBUTION.md](SOURCE_ATTRIBUTION.md)。
+- 依据 [LICENSE_OPTIONS.md](../LICENSE_OPTIONS.md)，对外分发修改版或面向用户运营修改版网络服务时，须保留声明并提供对应版本的完整源码入口。
+
+### 2. 仓库清洁与隐私检查
+
+发布或推送公开分支前，检查当前工作区与**全部待推送提交历史**，确保没有任何私密信息或本地环境文件：
+
+- 不包含 API 密钥、OneBot 访问令牌、控制台密码、真实个人邮箱或私有服务地址；
+- 不包含私人角色设定、真实 QQ 号/群号、聊天记录、记忆、表情图片或本地路径；
+- 不包含运行产物与本地目录：`data/`、`.venv/`、`.bootstrap/`、`.tools/`、`runtime/`、`dist/`、`*.log` 与测试缓存。
+- 确认本地 Git 提交者姓名与邮箱符合公开预期（如需隐藏真实邮箱，使用代码托管平台提供的 noreply 地址）。
+
+> 注意：`.gitignore` 仅阻止未跟踪文件被 `git add` 纳入，不会清理已经写入历史提交的文件或凭据。若任何敏感信息曾进入提交历史，必须立即撤销或轮换对应密钥并重写清理历史后再推送。
 
 ```powershell
 git status --short
@@ -18,41 +27,41 @@ git ls-files
 git log --all --format=fuller
 ```
 
-另检查被忽略但可能在手工上传时误选的目录：`data`、`.venv`、`.bootstrap`、`.tools`、`runtime`、`dist`、缓存与日志。备份留在私密位置。若任何密钥曾进入准备公开的历史，应先撤销或轮换密钥并处理历史，再发布。
+### 3. 构建与功能验证
 
-## 使用 GitHub Desktop
+- 核对 `pyproject.toml` 中的项目版本号与技能 `plugin.json` 版本号；
+- 确认仓库默认配置为空（`runtime_enabled`、`qq_enabled`、`routine_enabled`、`learning_enabled` 均为关闭，人设与密钥为空）；
+- 重新打包技能并运行全套自动化检查：
 
-1. 用 **File → Add local repository** 选择通用源码仓库。
-2. 查看 **Changes** 和 **History**，核对文件、所有提交及提交身份。
-3. 选择 **Publish repository**，填写维护者自己的仓库名与描述；可先选择 **Keep this code private** 进行远端复核。
-4. 在远端核对文件、历史、许可与来源说明。准备公开时，再由维护者调整可见性。
+```powershell
+.\.venv\Scripts\python.exe scripts\package_skills.py
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m ruff check src tests
+node --check src/buwubot/web/app.js
+```
 
-如果使用源码 ZIP、目录中没有 `.git`，可先用 Desktop 的 **Create a New Repository** 创建仓库，再把审核过的源码放入该仓库。不要把已有私密安装的 `.git` 复制进去。
+## 推送到 GitHub
 
-## 使用命令行
+### 使用命令行
 
-先在 GitHub 创建空仓库；已有本地提交时，避免在网页初始化 README、许可证或 `.gitignore`，以免产生两套独立历史。将下面地址中的账号和仓库名替换为实际值：
+若远端新建了空仓库（避免在网页端提前生成 README 或 LICENSE 产生分叉历史），确认本地主分支后推送：
 
 ```powershell
 git remote -v
 git branch --show-current
-```
-
-确认本地分支为 `main`、尚无 `origin` 时：
-
-```powershell
 git remote add origin https://github.com/YOUR-ACCOUNT/YOUR-REPOSITORY.git
 git push -u origin main
 ```
 
-如果已存在 `origin`，先确认它指向目标仓库；实际分支不是 `main` 时，推送实际分支。需要修改远端或处理两套历史时，先核对差异，避免用强推覆盖现有提交。
+若 `origin` 已存在，先核对目标地址与分支差异，避免使用强推覆盖他人或现有分支记录。
 
-## 使用 GitHub 网页上传
+### 使用 GitHub Desktop 或网页上传
 
-在 GitHub 新建仓库后，上传核对过的通用源码与说明。按本地跟踪清单挑选文件，避免直接拖入含私密数据的整个工作目录。网页上传不上传 `.git`，会建立远端提交；后续在本机继续维护时，优先克隆该仓库并迁入审核后的源码改动。
+- **GitHub Desktop**：通过 **File → Add local repository** 打开项目目录，在 **Changes** 与 **History** 复核全部变更与提交记录后使用 **Publish repository**；可先设为 Private 复核远端展示，确认无误再调整为 Public。
+- **网页端上传**：若直接通过浏览器上传文件，只挑选 `git ls-files` 清单中的源码与文档，切勿拖入包含 `data/` 或 `.venv/` 的整个工作目录。
 
-## 上传后维护
+## 发布后核对
 
-确认 README、安装指南、来源与许可文件在网页中可读，相对链接有效；仓库地址确定后可再补充准确的克隆示例和问题反馈入口。仓库名无需提前写死在通用安装指南中。
-
-源码版本号与 `pyproject.toml` 保持一致。技能包由 `scripts/package_skills.py` 构建，安装过程见 README；GitHub Release 附件可在需要时单独规划。涉及用户数据格式、插件或记忆策略的更新，说明迁移和回退要求，并保持配套锁文件。
+- 在仓库网页确认 `README.md` 与 `docs/` 下的相对链接全部可正常跳转；
+- 若发布包含技能变更的版本，可按需将 `scripts/package_skills.py` 生成的 `dist/*.zip` 作为 Release 附件提供，或指引用户本地构建；
+- 涉及数据库结构、记忆 Schema 或插件清单变更的版本，在发布说明中明确标注备份、迁移和回退注意事项，并保持 `uv.lock` 与 `pyproject.toml` 同步。
