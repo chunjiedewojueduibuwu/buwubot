@@ -120,7 +120,7 @@ function formatEventDetails(details) {
   if (!lines.length) return null;
   return h("details", {}, h("summary", {}, "查看详情"), h("ul", {}, lines));
 }
-let page = "overview", config = null, status = null, offset = 0, recordType = "events", qqTab = "sessions", dirty = false;
+let page = "overview", config = null, status = null, offset = 0, recordType = "events", qqTab = "sessions", pluginTab = "skills", dirty = false;
 let selectedConversation = "all";
 let activityPlugins = {};
 let activityNavLoaded = false, coreLoadedAt = 0, navSeq = 0;
@@ -397,13 +397,19 @@ async function loadPlugins() {
           await loadActivityNavigation(true);
         }, "确认移除"), "danger"))));
 
-  $("#content").replaceChildren(
-    h("div", {class:"section-heading"}, h("h2", {}, "技能插件")),
-    panel(skillUpload),
-    ...(skillCards.length ? skillCards : [empty("暂无已安装的技能插件。")]),
-    h("div", {class:"section-heading"}, h("h2", {}, "活动插件")),
-    panel(activityUpload),
-    ...(activityCards.length ? activityCards : [empty("暂无已安装的活动插件。")]));
+  const tabs = h("div", {class:"record-tabs"}, [
+    ["skills", `技能插件 (${installedSkills.length})`],
+    ["activities", `活动插件 (${installedActivities.length})`],
+  ].map(([key, title]) => button(title, () => {
+    pluginTab = key;
+    loadPlugins();
+  }, pluginTab === key ? "active" : "")));
+
+  const body = pluginTab === "activities"
+    ? [panel(activityUpload), ...(activityCards.length ? activityCards : [empty("暂无已安装的活动插件。")])]
+    : [panel(skillUpload), ...(skillCards.length ? skillCards : [empty("暂无已安装的技能插件。")])];
+
+  $("#content").replaceChildren(tabs, ...body);
 }
 function skillSettingsEditor(item) {
   const configured=new Set(item.secret_fields_set);
