@@ -1,0 +1,1081 @@
+"use strict";
+
+const $ = (selector) => document.querySelector(selector);
+let siteConfig = { site_title: "BuwuBot", brand_name: "BuwuBot", footer_note: "" };
+let siteConfigLoaded = false;
+async function loadSiteConfig() {
+  if (siteConfigLoaded) return;
+  siteConfigLoaded = true;
+  try {
+    const res = await fetch("/api/site-config");
+    if (res.ok) {
+      const data = await res.json();
+      if (data && typeof data === "object") {
+        siteConfig = { ...siteConfig, ...data };
+        const brand = $("#brand-name");
+        if (brand && siteConfig.brand_name) brand.textContent = siteConfig.brand_name;
+        if (pages[page]) document.title = pages[page][0] + " · " + (siteConfig.site_title || "BuwuBot");
+      }
+    }
+  } catch {}
+}
+const pages = {
+  overview: ["运行概览", ""],
+  persona: ["人格", ""],
+  config: ["设置", ""],
+  memories: ["记忆", ""],
+  "memory-settings": ["记忆设置", ""],
+  stickers: ["表情包", ""],
+  plugins: ["技能插件", ""],
+  "activity-qq": ["QQ 聊天", ""],
+  retrieval: ["记忆检索", ""],
+  records: ["运行记录", ""],
+};
+const labels = {setup:"等待配置", paused:"人工暂停", active:"活跃中", sleeping:"低频查看", night_pause:"夜间暂停", not_started:"尚未启动",
+  unchecked:"待检查", available:"可用", unavailable:"等待恢复", needs_attention:"需要检查", disabled:"关闭",
+  loading:"正在加载", ready:"已就绪", error:"需要检查", pending:"待处理", running:"处理中", retry_wait:"等待重试",
+  succeeded:"已完成", skipped_uncertain:"发送结果不明，已跳过", skipped_recalled:"原消息已撤回", skipped_expired:"任务已过期或取消",
+  skipped_ineligible:"已结项，未达到采纳条件", failed_review:"已停止，待排查",
+  skipped_duplicate:"同一消息已有回复，已跳过", skipped_merged:"已并入其他批次",
+  skipped_silent:"保持沉默",
+  core:"核心记忆", feeling:"情绪感受", context:"动态上下文", recent_batches:"最近批次", long_term:"长期记忆", important:"重要长期", secondary:"次要长期", recent:"近期记忆", greeting:"问候", scan:"话题判断", reply:"回复",
+  tool:"工具任务", "uncertain fact must remain a candidate":"依据不足，暂存为候选记忆",
+  scene:"场景分析", memory:"记忆整理", consolidate:"闲时记忆整理", initiative:"主动私聊", delivery:"回复", image:"图片理解", forward:"转发读取", "forward-images":"转发图片分批读取", config:"配置", decision:"处理判断", sticker:"表情包", qq:"QQ 接入",
+  draft:"回复草稿", index:"检索索引", job:"任务调度", memory_recollection:"记忆回忆", persona:"人格管理", runtime:"运行检查", send_uncertain:"发送待核对", skip:"跳过处理"};
+Object.assign(labels,{learning:"闲时学习",queued:"待学习",reading:"读取材料",thinking:"整理笔记",held:"手动暂停",abandoned:"已放弃",completed:"已学完",needs_source:"缺少可读资料"});
+Object.assign(labels,{planning:"话题判断模型",planning_validation:"话题判断校验",retrieval:"记忆检索模型",
+  auxiliary:"辅助模型",vision:"识图模型",chat:"聊天模型",review:"审核模型",expression:"表达审核",
+  retrieval_expansion:"检索词扩写",retrieval_ranking:"记忆候选筛选",retrieval_reconstruction:"回忆重建",
+  health:"网关健康检查",memory_review:"记忆审核",memory_confidence:"记忆置信度",
+  chat_mood:"聊天情绪校验",memory_output_validation:"记忆输出校验",
+  memory_content:"记忆候选修正",consolidation_structure:"整理结构校验",
+  consolidation_semantic:"整理内容审核",qq_image_download:"QQ 图片下载",dependency_http:"外部服务请求",
+  dependency_transport:"连接与传输"});
+const detailFieldLabels = {
+  fields:"变更项", items:"条目数", count:"数量", persona_id:"目标人格", reason:"说明",
+  stage:"阶段", category:"分类", kept:"保留", requeued:"重新排队", state:"状态",
+  skipped:"已跳过", updated:"已更新", deleted:"已删除", created:"已新增",
+};
+const hiddenDetailKeys = new Set([
+  "job_id", "qq_message_id", "source_message_id", "asset_hash", "fingerprint",
+  "error_type", "origin", "error", "memory_id", "target_id", "source_id", "batch_id",
+]);
+function formatError(raw) {
+  if (!raw) return "—";
+  const text = String(raw).trim();
+  if (!text) return "—";
+  if (labels[text]) return labels[text];
+  const parts = text.split(/\s*;\s*/).filter(Boolean).map(part => {
+    if (labels[part]) return labels[part];
+    if (part === "no independent reviewer configured") return "尚未配置独立复核模型";
+    if (part === "gateway response deadline exceeded") return "模型服务响应超时";
+    if (part === "gateway transport unavailable") return "模型服务连接中断";
+    if (part === "invalid or truncated model response") return "模型返回内容不完整或格式异常";
+    if (part === "memory was edited or deleted") return "目标记忆已修改或删除";
+    if (part === "re-evaluate the candidate") return "需要重新评估候选";
+    if (part === "memory identity cannot be changed by a proposal") return "候选与原记忆的归属冲突";
+    const http = part.match(/^gateway HTTP (\d{3})/);
+    if (http) {
+      const code = Number(http[1]);
+      if (code === 401 || code === 403) return "模型服务鉴权失败，请检查密钥";
+      if (code === 404) return "模型服务地址或模型名称无效";
+      if (code === 408) return "模型服务请求超时";
+      if (code === 429) return "模型服务请求过于频繁，等待重试";
+      if (code >= 500) return "模型服务暂时不可用，等待恢复";
+      return "模型服务返回异常";
+    }
+    if (/^[A-Za-z0-9_ :;()./-]+$/.test(part) || /\b(?:Error|Exception|Traceback|HTTP)\b/.test(part)) {
+      return "服务暂时异常，请稍后重试或查看运行日志";
+    }
+    return part;
+  });
+  return [...new Set(parts)].join("；") || "—";
+}
+function formatEmbeddingError(raw) {
+  if (!raw) return "";
+  const text = String(raw).trim();
+  if (!text) return "";
+  if (/embedding HTTP/i.test(text)) return "外部向量服务返回异常，请检查接口配置。";
+  if (/dimensions/i.test(text)) return "向量维度与当前索引不一致，请核对配置后重建索引。";
+  if (/omitted/i.test(text)) return "外部向量服务返回结果不完整。";
+  if (/^[A-Za-z0-9_ :;()./-]+$/.test(text) || /\b(?:Error|Exception|Traceback|HTTP|embedding)\b/i.test(text)) {
+    return "向量检索初始化异常，已自动回退为文本检索。";
+  }
+  return text.endsWith("。") ? text : text + "。";
+}
+function formatEventDetails(details) {
+  if (!details || typeof details !== "object" || Array.isArray(details)) return null;
+  const entries = Object.entries(details).filter(([key, value]) => !hiddenDetailKeys.has(key) && value !== null && value !== undefined && value !== "");
+  if (!entries.length) return null;
+  const lines = entries.map(([key, value]) => {
+    const label = detailFieldLabels[key] || (/[A-Za-z_]/.test(key) ? null : key);
+    if (!label) return null;
+    const text = Array.isArray(value)
+      ? value.map(item => (typeof item === "string" ? (detailFieldLabels[item] || textLabel(item)) : String(item))).join("、")
+      : typeof value === "boolean" ? (value ? "是" : "否")
+      : typeof value === "string" ? (labels[value] || (/^[a-z0-9_:-]{1,40}$/i.test(value) ? value : formatError(value)))
+      : typeof value === "number" ? String(value) : "已记录";
+    return h("li", {}, `${label}：${text}`);
+  }).filter(Boolean);
+  if (!lines.length) return null;
+  return h("details", {}, h("summary", {}, "查看详情"), h("ul", {}, lines));
+}
+let page = "overview", config = null, status = null, offset = 0, recordType = "events", qqTab = "sessions", dirty = false;
+let selectedConversation = "all";
+let activityPlugins = {};
+let activityNavLoaded = false, coreLoadedAt = 0, navSeq = 0;
+let memoryQuery = "", memoryTier = "", showMood = false, stickerCollection = "curated", stickerCategory = "", jobState = "";
+const textLabel = (value) => labels[value] || value || "—";
+const date = (timestamp) => timestamp ? new Date(timestamp * 1000).toLocaleString("zh-CN", {hour12:false}) : "—";
+function conversationChoices(includePublic = false) {
+  const cfg = config.settings;
+  const groups = [...new Set([cfg.group_id, ...cfg.group_ids].filter(Boolean))];
+  const choices = [["all", "全部会话"], ...groups.map(id => ["group:" + id, "群 " + id])];
+  if (cfg.owner_private_enabled && cfg.owner_id) choices.push(["private:" + cfg.owner_id, "主号私聊 " + cfg.owner_id]);
+  for (const id of cfg.private_ids || []) if (!choices.some(([key]) => key === "private:" + id)) choices.push(["private:" + id, "私聊 " + id]);
+  if (includePublic) choices.push(["knowledge:public", "公开学习知识"]);
+  if (!choices.some(([id]) => id === selectedConversation)) selectedConversation = "all";
+  return choices;
+}
+function scopeSelect(includePublic = false, onReload = refresh) {
+  const choices = conversationChoices(includePublic);
+  return h("select", {"aria-label":"切换会话", onChange: event => {
+    selectedConversation = event.target.value; offset = 0; run(onReload);
+  }}, choices.map(([value, label]) => h("option", {value, selected: value === selectedConversation}, label)));
+}
+function formatScope(groupId) {
+  if (!groupId) return "";
+  if (groupId === "knowledge:public") return "公开知识";
+  if (groupId.startsWith("persona:core:") || groupId.startsWith("core:")) return "角色共用";
+  if (groupId.startsWith("private:")) return "私聊 " + groupId.slice(8);
+  return "群 " + groupId.replace(/^group:/, "");
+}
+const tagLabels = {
+  "persona_growth:habit": "表达习惯",
+  "persona_growth:interest": "角色兴趣",
+  "persona_growth:opinion": "角色观点",
+  "persona_growth:view": "角色观点",
+  "owner_teaching:owner": "主号教导",
+};
+function formatTag(tag) {
+  if (!tag) return "";
+  if (tagLabels[tag]) return tagLabels[tag];
+  if (tag.startsWith("persona_growth:")) return "角色成长";
+  if (tag.startsWith("owner_teaching:")) return "主号教导";
+  if (tag.startsWith("teaching:")) return "教导记录";
+  if (tag.startsWith("expression:")) return "表达偏好";
+  if (/^[a-z0-9_]+:[a-z0-9_:-]+$/i.test(tag)) return "";
+  return tag;
+}
+function kvStrip(items) {
+  return h("div", {class:"kv-strip"}, items.map(([label, value]) =>
+    h("div", {class:"kv-item"}, h("small", {}, label), h("strong", {}, value))));
+}
+function statusDot(tone) {
+  return h("span", {class:"status-dot" + (tone ? " " + tone : ""), "aria-hidden":"true"});
+}
+
+function icon(name) {
+  const paths = {
+    home:["M3 10 12 3l9 7v11h-6v-7H9v7H3Z"], file:["M14 3H5v18h14V8Z","M14 3v5h5M8 12h8M8 16h6"],
+    memory:["M4 6c0-4 16-4 16 0s-16 4-16 0Z","M4 6v6c0 4 16 4 16 0V6M4 12v6c0 4 16 4 16 0v-6"],
+    smile:["M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z","M8 14c2 3 6 3 8 0M8 9h.01M16 9h.01"],
+    tool:["m14 7 3 3 4-4a6 6 0 0 1-7 8L6 22l-4-4 8-8a6 6 0 0 1 8-7Z"],
+    cube:["m12 2 9 5v10l-9 5-9-5V7Z","m3 7 9 5 9-5M12 12v10M7 4.5l9 5"],
+    pulse:["M2 12h5l3-8 4 16 3-8h5"],image:["M3 3h18v18H3Z","m3 17 6-7 6 7 3-4 3 4M15 7h.01"],
+    refresh:["M20 8a8 8 0 0 0-14-3L3 8M3 3v5h5M4 16a8 8 0 0 0 14 3l3-3M21 21v-5h-5"],
+    connect:["M7 3v5M17 3v5M5 8h14v3a7 7 0 0 1-14 0ZM12 18v4"]
+  };
+  const svg=document.createElementNS("http://www.w3.org/2000/svg","svg");
+  for(const [key,value]of Object.entries({viewBox:"0 0 24 24",width:"24",height:"24",fill:"none",stroke:"currentColor","stroke-width":"1.8","stroke-linecap":"round","stroke-linejoin":"round","aria-hidden":"true"}))svg.setAttribute(key,value);
+  for(const d of paths[name] || paths.file){const path=document.createElementNS(svg.namespaceURI,"path");path.setAttribute("d",d);svg.append(path);}
+  return svg;
+}
+
+function h(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (key.startsWith("on")) node.addEventListener(key.slice(2).toLowerCase(), value);
+    else if (key === "class") node.className = value;
+    else if (key in node && !key.startsWith("aria") && key !== "form") node[key] = value;
+    else node.setAttribute(key, value);
+  }
+  for (const child of children.flat(Infinity)) {
+    if (child !== null && child !== undefined && child !== false) node.append(child instanceof Node ? child : String(child));
+  }
+  return node;
+}
+function notify(message, error = false) {
+  const node = $("#notice"); node.textContent = message; node.hidden = false;
+  node.setAttribute("role", error ? "alert" : "status");
+}
+async function api(path, method = "GET", body) {
+  if (selectedConversation && ["memories","stickers","sticker-categories","members","messages"].includes(path.split(/[?\/]/)[0])) {
+    path += (path.includes("?") ? "&" : "?") + "conversation_id=" + encodeURIComponent(selectedConversation);
+  }
+  const response = await fetch("/api/" + path, {method, credentials:"same-origin",
+    headers: method === "GET" ? {} : {"Content-Type":"application/json"},
+    body: body === undefined ? undefined : JSON.stringify(body)});
+  let result;
+  try { result = await response.json(); } catch { throw new Error("本机服务返回异常，请查看运行日志。"); }
+  if (!response.ok) {
+    const error = new Error(typeof result.detail === "string" ? result.detail :
+      Array.isArray(result.detail) ? "输入内容不符合要求，请检查填写格式和数值范围。" :
+      result.detail?.message || `操作失败（${response.status}），请刷新后重试。`);
+    error.detail = result.detail; error.status = response.status; throw error;
+  }
+  return result;
+}
+async function run(action, button) {
+  if (button) button.disabled = true;
+  try { return await action(); }
+  catch (error) { notify(error.message || "本机服务连接失败，请确认服务已启动。", true); }
+  finally { if (button) button.disabled = false; }
+}
+const button = (title, action, className = "") => h("button", {type:"button", class:className,
+  onClick: event => run(action, event.currentTarget)}, title);
+const panel = (...children) => h("section", {class:"panel"}, ...children);
+const empty = (message) => h("div", {class:"empty"}, h("span", {class:"symbol", "aria-hidden":"true"}, icon("file")), message);
+function meterEl(ratio, tone = "") {
+  const clamped = Math.max(0, Math.min(1, Number(ratio) || 0));
+  const autoTone = tone || (clamped < 0.15 ? "low" : clamped < 0.45 ? "mid" : "");
+  return h("progress", {class: "meter" + (autoTone ? " " + autoTone : ""), value: clamped, max: 1});
+}
+function metricCard(label, ratio, tone = "") {
+  const pct = `${(Math.max(0, Math.min(1, Number(ratio) || 0)) * 100).toFixed(1)}%`;
+  return h("div", {class:"metric-card"},
+    h("div", {class:"metric-card-top"}, h("span", {}, label), h("strong", {}, pct)),
+    meterEl(ratio, tone));
+}
+function metricSummary(label, ratio, pills = []) {
+  const pct = `${(Math.max(0, Math.min(1, Number(ratio) || 0)) * 100).toFixed(1)}%`;
+  return h("div", {class:"metric-summary"},
+    h("div", {class:"metric-bar-group"},
+      h("span", {class:"metric-label"}, label),
+      meterEl(ratio),
+      h("span", {class:"metric-val"}, pct)),
+    pills.length ? h("div", {class:"metric-pills"}, pills.map(([k, v]) =>
+      h("span", {class:"metric-pill"}, k ? [k, h("strong", {}, v)] : h("strong", {}, v)))) : null);
+}
+function tagChips(tags) {
+  const cleaned = [...new Set((tags || []).map(formatTag).filter(Boolean))];
+  if (!cleaned.length) return null;
+  return h("div", {class:"tag-list"}, cleaned.map(tag => h("span", {class:"tag"}, tag)));
+}
+function table(headings, rows, emptyText = "暂无记录") {
+  return h("div", {class:"table-wrap"}, h("table", {},
+    h("thead", {}, h("tr", {}, headings.map(title => h("th", {scope:"col"}, title)))),
+    h("tbody", {}, rows.length ? rows.map(cells => h("tr", {}, cells.map(cell => h("td", {}, cell)))) :
+      h("tr", {}, h("td", {colSpan:headings.length}, empty(emptyText))))));
+}
+function pager(total, reload) {
+  return h("div", {class:"pager"}, h("span", {}, `共 ${total} 条`),
+    h("button", {type:"button", disabled:offset === 0, onClick:()=>run(async()=>{offset=Math.max(0,offset-50);await reload();})}, "上一页"),
+    h("span", {}, `第 ${Math.floor(offset / 50) + 1} 页`),
+    h("button", {type:"button", disabled:offset+50>=total, onClick:()=>run(async()=>{offset+=50;await reload();})}, "下一页"));
+}
+function switchControl(name, checked, onChange, enabledText = "已开启", disabledText = "关闭") {
+  const stateText = h("span", {}, checked ? enabledText : disabledText);
+  const input = h("input", {type:"checkbox", checked, "aria-label":name, onChange: async(event) => {
+    input.disabled = true;
+    try { await onChange(input.checked); stateText.textContent = input.checked ? enabledText : disabledText; }
+    catch (error) { input.checked = !input.checked; notify(error.message, true); }
+    finally { input.disabled = false; }
+  }});
+  return h("label", {class:"switch"}, input, h("span", {class:"switch-track", "aria-hidden":"true"}), stateText);
+}
+function confirmDialog(title, message, confirmLabel = "确认") {
+  return new Promise((resolve) => {
+    const dialog = $("#editor");
+    if (dialog.open) dialog.close();
+    $("#edit-title").textContent = title;
+    $("#edit-error").textContent = "";
+    $("#edit-form").querySelector('[type="submit"]').textContent = confirmLabel;
+    $("#edit-fields").replaceChildren(h("p", {}, message));
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      dialog.removeEventListener("close", onClose);
+      resolve(ok);
+    };
+    const onClose = () => finish(false);
+    dialog.addEventListener("close", onClose, {once: true});
+    $("#edit-form").onsubmit = (event) => {
+      event.preventDefault();
+      finish(true);
+      dialog.close();
+    };
+    dialog.showModal();
+  });
+}
+async function saveConfig(changes, revision = config.revision, confirmEvictions = false, evictionPreview = null, path = "config") {
+  try { config = await api(path, "PATCH", {revision, changes, confirm_evictions:confirmEvictions, eviction_preview:evictionPreview}); }
+  catch (error) {
+    if (error.detail?.eviction_count && !confirmEvictions && await confirmDialog("确认淘汰旧表情包", `此修改将删除 ${error.detail.eviction_count} 张旧表情包，确定保存？`, "确认保存"))
+      return saveConfig(changes, revision, true, error.detail.eviction_preview, path);
+    throw error;
+  }
+  return config;
+}
+
+function channelNotice() {
+  if (status.preview_mode) return document.createDocumentFragment();
+  if (!status.qq_connected && config.settings.qq_enabled) return h("div",{class:"connection-notice"},h("strong",{},"QQ 未连接"),"请检查 QQ 接入程序的登录状态和连接设置。");
+  return document.createDocumentFragment();
+}
+async function loadPlugins() {
+  const skills = await api("skill-plugins");
+  const installed = skills.items;
+  const file=h("input",{type:"file",name:"package",accept:".zip,application/zip",required:true});
+  const upload=h("form",{class:"filter-bar",onSubmit:event=>{
+    event.preventDefault(); run(async()=>{
+      const selected=file.files[0];
+      if(!selected)throw new Error("请先选择插件包。");
+      if(selected.size>8*1024*1024)throw new Error("插件包大小不能超过 8 兆。");
+      const response=await fetch("/api/skill-plugins/install",{method:"POST",credentials:"same-origin",
+        headers:{"Content-Type":"application/zip"},body:selected});
+      const result=await response.json();
+      if(!response.ok)throw new Error(typeof result.detail==="string"?result.detail:"插件包安装失败，请核对文件。");
+      await loadPlugins();notify("插件已安装，默认停用。确认设置后可启用。");
+    },event.submitter);
+  }},h("label",{class:"field"},"选择插件包",file),h("button",{type:"submit"},"安装"));
+  const cards=installed.map(item=>panel(
+    h("div",{class:"panel-heading"},h("h2",{},item.name),h("span",{class:"badge"},item.error?"载入异常":item.enabled?"已启用":"已停用")),
+    h("p",{class:"hint"},`版本 ${item.version}`),
+    item.error?h("p",{class:"hint"},formatError(item.error)):null,
+    h("div",{class:"item-actions"},button(item.enabled?"停用":"启用",async()=>{
+      await api(`skill-plugins/${encodeURIComponent(item.id)}/enabled`,"PATCH",{revision:item.revision,enabled:!item.enabled});
+      await loadPlugins();notify(item.enabled?"技能已停用。":"技能已启用。");
+    }),item.settings.length?button("设置",()=>skillSettingsEditor(item)):null,
+    button("移除",()=>showEditor("移除技能",[
+      h("p",{},`确定移除“${item.name}”？`)],
+      ()=>api(`skill-plugins/${encodeURIComponent(item.id)}?revision=${item.revision}`,"DELETE",{}),"确认移除"),"danger"))));
+  $("#content").replaceChildren(h("div",{class:"section-heading"},h("h2",{},"已安装技能")),
+    panel(upload),
+    ...(cards.length?cards:[empty("暂无已安装的技能插件。")]));
+}
+function skillSettingsEditor(item) {
+  const configured=new Set(item.secret_fields_set);
+  const fields=item.settings.map(setting=>h("div",{class:"field"},h("label",{},setting.label,
+    h("input",{name:setting.name,type:setting.secret?"password":setting.type==="boolean"?"checkbox":setting.type==="integer"?"number":"text",
+      ...(setting.type==="boolean"?{checked:item.config[setting.name]??setting.default}:
+        {value:setting.secret?"":item.config[setting.name]??setting.default}),
+      ...(setting.type==="integer"?{step:1,required:true}:{}),autocomplete:setting.secret?"new-password":"off"})),
+    setting.secret?h("span",{class:"hint"},configured.has(setting.name)?"已设置，留空保持现有值":"尚未设置"):null,
+    setting.secret&&configured.has(setting.name)?h("label",{},h("input",{type:"checkbox",name:"__clear_"+setting.name}),"清除此凭证"):null));
+  showEditor(item.name+"设置",fields,form=>{
+    const changes={};
+    for(const setting of item.settings) {
+      const value=form.get(setting.name);
+      if(setting.secret) {
+        if(form.has("__clear_"+setting.name))changes[setting.name]="";
+        else if(value)changes[setting.name]=String(value);
+      } else changes[setting.name]=setting.type==="boolean"?form.has(setting.name):setting.type==="integer"?Number(value):String(value??"");
+    }
+    return api(`skill-plugins/${encodeURIComponent(item.id)}/settings`,"PATCH",{revision:item.revision,changes});
+  });
+}
+function saveActivityConfig(plugin, changes, revision=config.revision) {
+  return saveConfig(changes,revision,false,null,`plugins/${encodeURIComponent(plugin.id)}/settings`);
+}
+function setHeaderActions(...nodes) {
+  $("#header-extra")?.replaceChildren(...nodes.filter(Boolean));
+}
+function activitySettingsForm(plugin) {
+  if(!plugin.settings_sections?.length)return empty("此活动范围没有可在此处修改的设置。");
+  const form=configForm((changes,revision)=>saveActivityConfig(plugin,changes,revision));
+  for(const section of plugin.settings_sections) form.append(configSection(section.title,section.description,
+    section.fields.map(item=>field(item.key,item.label,item.type || "text",item.hint || "",item.options || null))));
+  return form;
+}
+async function loadActivity() {
+  const plugin=activityPlugins[page];
+  if(!plugin) {$("#content").replaceChildren(empty("此活动范围尚未安装或已移除。"));return;}
+  if(plugin.id==="qq")return loadChannels(plugin);
+  $("#content").replaceChildren(activitySettingsForm(plugin));
+}
+async function loadActivityNavigation(force = false) {
+  if (!force && activityNavLoaded) return;
+  const data=await api("plugins");
+  const items=data.items.filter(item=>item.kind==="activity" && item.installed);
+  activityPlugins=Object.fromEntries(items.map(item=>["activity-"+item.page_id,item]));
+  activityNavLoaded = true;
+  $("#activity-nav").replaceChildren(h("p",{class:"nav-heading"},"活动范围"),...items.map(item=>{
+    const key="activity-"+item.page_id;
+    pages[key]=[item.name,item.description || `管理「${item.name}」的连接和授权。`];
+    return h("a",{href:"#"+key,"data-page":key},h("span",{"aria-hidden":"true"},icon("connect")),item.name);
+  }));
+}
+async function loadChannels(plugin) {
+  const cfg=config.settings;
+  const form=activitySettingsForm(plugin);
+  const save=changes=>saveActivityConfig(plugin,changes);
+  const groups=[...new Set([cfg.group_id,...cfg.group_ids].filter(Boolean))];
+  const rows=groups.map(id=>["QQ 群聊",h("div",{},h("strong",{},id),h("small",{class:"row-note"},"群号")),h("span",{class:"badge"},"已授权"),
+    button("移除",async()=>{
+      if(dirty)throw new Error("请先保存 QQ 设置，再修改会话授权。");
+      if(!await confirmDialog("移除群聊授权", `移除群 ${id} 的授权？已保存的记忆仍会保留。`, "确认移除"))return;
+      const remaining=groups.filter(x=>x!==id);
+      await save({group_id:remaining[0]||"",group_ids:remaining.slice(1)});await refresh();notify("已移除群聊授权。");
+    },"danger")]);
+  if(cfg.owner_id) rows.push(["QQ 私聊",h("div",{},h("strong",{},cfg.owner_id),h("small",{class:"row-note"},"主号")),h("span",{class:cfg.owner_private_enabled?"badge":"muted"},cfg.owner_private_enabled?"已授权":"未授权"),
+    button(cfg.owner_private_enabled?"关闭":"允许",async()=>{if(dirty)throw new Error("请先保存 QQ 设置，再修改会话授权。");await save({owner_private_enabled:!cfg.owner_private_enabled});await refresh();})]);
+  for(const id of cfg.private_ids.filter(x=>x!==cfg.owner_id)) rows.push(["QQ 私聊",id,h("span",{class:"badge"},"已授权"),button("移除",async()=>{
+    if(dirty)throw new Error("请先保存 QQ 设置，再修改会话授权。");
+    if(!await confirmDialog("移除私聊授权", `移除与 ${id} 私聊的授权？`, "确认移除"))return;
+    await save({private_ids:cfg.private_ids.filter(x=>x!==id)});await refresh();notify("已移除私聊授权。");
+  },"danger")]);
+  const target=h("input",{name:"target",inputMode:"numeric",pattern:"[0-9]{1,20}",maxLength:20,required:true,placeholder:"输入群号",autocomplete:"off"});
+  const targetLabel=h("span",{},"QQ 群号");
+  const type=h("select",{name:"kind",onChange:()=>{targetLabel.textContent=type.value==="group"?"QQ 群号":"QQ 号";target.placeholder=type.value==="group"?"输入群号":"输入 QQ 号";}},h("option",{value:"group"},"群聊"),h("option",{value:"private"},"私聊"));
+  const add=h("form",{class:"channel-add",onSubmit:event=>{
+    event.preventDefault();run(async()=>{
+      if(dirty)throw new Error("请先保存 QQ 设置，再修改会话授权。");
+      const id=target.value.trim();
+      if(!/^[0-9]{1,20}$/.test(id))throw new Error("请填写有效的数字号码。");
+      let changes;
+      if(type.value==="group") {
+        if(groups.includes(id))throw new Error("该群已在授权列表中。");
+        changes=cfg.group_id?{group_ids:[...cfg.group_ids,id]}:{group_id:id};
+      } else {
+        if(id===cfg.self_id)throw new Error("不能将机器人自己添加为私聊对象。");
+        if(id===cfg.owner_id)changes={owner_private_enabled:true};
+        else {if(cfg.private_ids.includes(id))throw new Error("该对象已在授权列表中。");changes={private_ids:[...cfg.private_ids,id]};}
+      }
+      await save(changes);await refresh();notify("会话授权已添加。");
+    },event.submitter);
+  }},h("label",{class:"field"},"类型",type),h("label",{class:"field"},targetLabel,target),h("button",{type:"submit",class:"primary"},"添加会话"));
+  const tabs = h("div", {class:"record-tabs"}, [["sessions", "会话授权"], ["settings", "内部设置"]].map(([key, title]) =>
+    button(title, async () => {
+      if (dirty && qqTab !== key && !await confirmDialog("放弃未保存的修改", "设置尚未保存，切换将放弃修改。是否继续？", "确认切换")) return;
+      dirty = false; qqTab = key; await loadChannels(plugin);
+    }, qqTab === key ? "active" : "")));
+  const summary = h("section", {class:"channel-summary"},
+    h("div", {class:"channel-identity"}, icon("connect"), h("strong", {}, "QQ 聊天"),
+      h("span", {}, cfg.qq_enabled ? "已启用" : "已停用"),
+      h("span", {}, status.qq_mode === "night_pause" ? "夜间暂停" : status.qq_connected ? "已连接" : "未连接")),
+    tabs);
+  const body = qqTab === "settings"
+    ? [form]
+    : [
+        !cfg.qq_enabled ? h("p", {class:"connection-notice"}, "QQ 聊天已停用，以下授权重新启用后生效。") : document.createDocumentFragment(),
+        table(["类型","会话","状态","操作"], rows, "尚未授权任何会话"),
+        add,
+      ];
+  setHeaderActions(qqTab === "settings" ? h("button", {type:"submit", form:"page-form", class:"primary"}, "保存设置") : null);
+  $("#content").replaceChildren(channelNotice(), summary, ...body);
+}
+
+async function loadOverview() {
+  const cfg = config.settings;
+  const jobs = await api("jobs?limit=6&pending_only=true");
+  const nodes = [];
+  if (!status.configured) nodes.push(h("section", {class:"setup-banner"}, h("span", {class:"symbol", "aria-hidden":"true"}, "ⓘ"),
+    h("div", {}, h("h3", {}, "尚未完成配置"), h("p", {}, "请先设置角色和模型连接，再添加会话授权。")), h("a", {href:"#config"}, "前往配置 →")));
+  const statusItem = (name, title, value, dotTone = "") => h("div", {class:"status-item"}, h("span", {class:"status-icon", "aria-hidden":"true"}, icon(name)),
+    h("div", {}, h("small", {}, title), h("strong", {}, dotTone ? statusDot(dotTone) : null, value)));
+  const modelTone = status.model_state === "available" ? "ok" : status.model_state === "unavailable" || status.model_state === "needs_attention" ? "err" : "warn";
+  const modeTone = status.mode === "active" ? "ok" : status.mode === "sleeping" ? "warn" : "";
+  nodes.push(h("section", {class:"status-strip", "aria-label":"本体运行状态"},
+    statusItem("file", "当前角色", cfg.persona_name),
+    statusItem("cube", "模型服务", textLabel(status.model_state || "unchecked"), modelTone),
+    statusItem("pulse", "运行状态", textLabel(status.mode), modeTone)));
+  const heartbeat = panel(
+    h("div", {class:"panel-heading"},
+      h("h2", {}, "本体心跳"),
+      h("div", {class:"mood-summary-pills"}, h("span", {class:"badge"}, textLabel(status.mode)), h("a", {href:"#config"}, "设置 →"))),
+    kvStrip([
+      ["活跃间隔", `${cfg.active_poll_seconds} 秒`],
+      ["空闲间隔", `${cfg.sleeping_poll_seconds} 秒`],
+      ["最近心跳", status.last_heartbeat ? new Date(status.last_heartbeat * 1000).toLocaleTimeString("zh-CN", {hour12:false}) : "等待中"],
+    ]));
+  const embState = cfg.embedding_provider === "none" ? "关闭" : textLabel(status.embedding?.state);
+  const retrieval = panel(
+    h("div", {class:"panel-heading"},
+      h("h2", {}, "记忆检索"),
+      h("div", {class:"mood-summary-pills"}, h("span", {class:"badge"}, embState), h("a", {href:"#retrieval"}, "设置 →"))),
+    kvStrip([
+      ["检索模式", cfg.embedding_provider === "none" ? "关键词 + 语言模型" : cfg.embedding_provider === "local" ? "本地向量模型" : "外部向量服务"],
+      ["索引状态", status.embedding?.error ? formatEmbeddingError(status.embedding.error) : embState],
+    ]));
+  const pending = jobs.items.filter(item=>["pending","running","retry_wait","needs_attention"].includes(item.state));
+  const tasks = panel(h("div", {class:"panel-heading"}, h("h2", {}, "待处理任务"), h("a", {href:"#records"}, `查看全部 · ${status.pending_jobs} →`)),
+    table(["类型", "状态", "时间"], pending.map(job=>[textLabel(job.kind),textLabel(job.state),date(job.created_at)]), "暂无待处理任务"));
+  const groupCount = [...new Set([cfg.group_id, ...(cfg.group_ids || [])].filter(Boolean))].length;
+  const privateCount = (cfg.private_ids || []).filter(x => x !== cfg.owner_id).length + (cfg.owner_private_enabled && cfg.owner_id ? 1 : 0);
+  const activity = panel(
+    h("div", {class:"panel-heading"},
+      h("h2", {}, "QQ 聊天"),
+      h("div", {class:"mood-summary-pills"},
+        h("span", {class:"badge" + (status.qq_connected ? "" : " subtle")}, status.qq_mode === "night_pause" ? "夜间暂停" : status.qq_connected ? "已连接" : "未连接"),
+        h("a", {href:"#activity-qq"}, "管理 →"))),
+    kvStrip([
+      ["通道状态", cfg.qq_enabled ? "已启用" : "已停用"],
+      ["授权群聊", `${groupCount} 个`],
+      ["授权私聊", `${privateCount} 个`],
+    ]));
+  nodes.push(h("div", {class:"overview-grid"}, heartbeat, retrieval, tasks, activity));
+  $("#content").replaceChildren(...nodes);
+}
+
+function field(name, title, type = "text", hint = "", options = null) {
+  let input;
+  if (options) input = h("select", {name}, options.map(([value,label])=>h("option", {value, selected:String(config.settings[name])===value}, label)));
+  else if (type === "textarea") input = h("textarea", {name, value:Array.isArray(config.settings[name]) ? config.settings[name].join("\n") : config.settings[name] || "", rows:name === "persona" ? 18 : 3});
+  else if (type === "checkbox") return h("div", {class:"field"}, h("label", {class:"check-field"}, h("input", {name, type, checked:config.settings[name], "aria-label":title}), title), hint && h("small",{},hint));
+  else input = h("input", {name, type, value:type==="password" ? "" : name === "aliases" ? config.settings.aliases.join("，") : config.settings[name] ?? "",
+    autocomplete:type === "password" ? "new-password" : "off", placeholder:type==="password" ?
+      (config.settings[name+"_set"] ? "已保存，留空保留" : "尚未设置") : ""});
+  if (type === "number") input.min = "1";
+  if (name === "group_id" || name === "self_id") { input.inputMode = "numeric"; input.pattern = "[0-9]*"; }
+  return h("label", {class:"field" + (type==="textarea" ? " full" : "")}, title, input, hint && h("small", {}, hint));
+}
+function configSection(title, description, fields, badgeText = "") {
+  return h("section", {class:"panel form-section"},
+    h("div", {class:"panel-heading"}, h("h2", {}, title), badgeText ? h("span", {class:"badge"}, badgeText) : null),
+    description ? h("p", {class:"hint"}, description) : null, h("div", {class:"form-grid"}, fields));
+}
+function configForm(saver=saveConfig) {
+  const initial = structuredClone(config);
+  const form = h("form", {id:"page-form", onInput:()=>{dirty=true;}, onSubmit:event=>{
+    event.preventDefault(); run(async()=>{
+      const changes = {};
+      for (const input of form.elements) {
+        if (!input.name) continue;
+        let value = input.type === "checkbox" ? input.checked : input.type === "number" ?
+          (input.value === "" && input.name === "drawing_daily_limit" ? null : Number(input.value)) : input.value;
+        if (input.type === "password" && value === "") continue;
+        if (["aliases","group_ids","private_ids","learning_topics","learning_sources"].includes(input.name)) value = value.split(/[,，\n]/).map(x=>x.trim()).filter(Boolean);
+        if (JSON.stringify(value) !== JSON.stringify(initial.settings[input.name])) changes[input.name] = value;
+      }
+      if (!Object.keys(changes).length) { notify("没有需要保存的修改。"); dirty=false; return; }
+      await saver(changes, initial.revision); dirty=false; await refresh(); notify(status.preview_mode ? "预览配置已保存。" : "配置已保存并将自动应用。密钥不会回显。");
+    }, event.submitter);
+  }});
+  return form;
+}
+async function loadConfig(mode = "config") {
+  const form=configForm();
+  if (mode === "persona") {
+    const profiles = await api("personas");
+    const select = h("select", {"aria-label":"选择已有的人格", onInput: e => e.stopPropagation()}, profiles.items.map(p=>h("option", {value:p.id,selected:p.id===profiles.active_id},p.name)));
+    const topBar = h("section", {class:"channel-summary"},
+      h("div", {class:"header-actions"},
+        h("div", {class:"scope-inline"}, select),
+        button("切换人格",async()=>{
+          if(dirty && !await confirmDialog("放弃未保存的配置", "有未保存的配置，切换将放弃这些修改。是否继续？", "确认继续"))return;
+          const profile=profiles.items.find(p=>p.id===select.value);
+          if(!await confirmDialog("切换人格", `将所有会话的当前角色切换为「${profile.name}」？`, "确认切换"))return;
+          await api(`personas/${encodeURIComponent(profile.id)}/switch`,"POST",{revision:config.revision,persona_revision:profile.revision});
+          dirty=false;await refresh();notify("当前人格已切换。");
+        }),
+        button("新建人格",()=>showEditor("新建人格",[
+          editorField("id","档案标识",""),editorField("name","角色名称",""),
+          editorField("persona","核心人设","","textarea"),editorField("aliases","唤醒称呼","")
+        ],async data=>{await api("personas","POST",{id:data.get("id"),name:data.get("name"),persona:data.get("persona"),
+          aliases:data.get("aliases").split(/[,，\n]/).map(x=>x.trim()).filter(Boolean)});}))),
+      h("button", {type:"submit", class:"primary"}, "保存人格"));
+    form.append(topBar, configSection("当前人格", "", [
+      field("persona_name","角色名称"),field("aliases","机器人称呼","text"),
+      field("persona","固定核心人设","textarea")]));
+    $("#content").replaceChildren(form);
+    return;
+  }
+  if (mode === "config") {
+    setHeaderActions(h("button", {type:"submit", form:"page-form", class:"primary"}, "保存配置"));
+    form.append(
+      configSection("模型连接", "", [
+        field("workbuddy_url","默认模型服务地址","url"),field("workbuddy_key","默认服务密钥","password"),
+        field("primary_model","默认主模型 / 聊天备用模型","text"),
+        field("chat_gateway_url","聊天首选服务地址","url"),
+        field("chat_gateway_key","聊天首选服务密钥","password"),
+        field("chat_gateway_model","通用聊天首选模型","text"),
+        field("casual_gateway_model","日常闲聊首选模型","text"),
+        field("auxiliary_model","后台辅助模型"),
+        field("scene_analysis_enabled","启用辅助对话核对","checkbox"),field("reviewer_model","独立复核模型"),
+        field("model_timeout_seconds","模型单次超时（秒）","number")]),
+      configSection("本体运行与心跳", "", [
+        field("runtime_enabled","允许运行","checkbox"),
+        field("active_poll_seconds","活跃时查看间隔（秒）","number"),field("inactive_after_seconds","转为空闲状态的等待时间（秒）","number"),
+        field("sleeping_poll_seconds","空闲时查看间隔（秒）","number"),field("background_concurrency","后台并发任务数","number"),
+        field("retention_days","原始聊天保留（天）","number")]) );
+  } else {
+    const embBadge = config.settings.embedding_provider === "none" ? "关闭" : textLabel(status.embedding?.state || "disabled");
+    setHeaderActions(
+      button("重新同步索引", async()=>{
+        if(!await confirmDialog("重新同步索引", "确定要重新同步全部记忆的向量索引？记忆较多时会占用数分钟，使用外部向量服务将重新计费。", "确认同步")) return;
+        await api("embedding/reindex","POST",{});notify("已安排重新同步索引。");
+      }),
+      h("button", {type:"submit", form:"page-form", class:"primary"}, "保存配置"));
+    form.append(
+      configSection("语义检索", status.embedding?.error ? formatEmbeddingError(status.embedding.error) : "", [
+        field("embedding_provider","语义检索方式","text","",[["none","关闭"],["local","本地轻量化模型"],["api","外部向量服务"]]),
+        field("local_embedding_model","本地向量模型"),field("embedding_download_allowed","允许首次下载本地模型","checkbox"),
+        field("local_threads","本地运算线程数","number"),field("local_batch_size","本地批量大小","number"),
+        field("embedding_url","外部向量服务地址","url"),field("embedding_model","外部向量模型名称"),
+        field("embedding_key","外部向量服务密钥","password"),field("embedding_dimensions","外部向量维度","number")], embBadge));
+  }
+  $("#content").replaceChildren(form);
+}
+
+async function learningPanel() {
+  const data=await api("learning");
+  const add=h("form",{class:"filter-bar",onSubmit:event=>{
+    event.preventDefault();run(async()=>{
+      await api("learning","POST",{url:add.elements.url.value.trim(),part:Number(add.elements.part.value)});
+      await refresh();notify("资料已加入学习队列；关闭学习或运行暂停时不会读取。");
+    },event.submitter);
+  }},h("label",{class:"field"},"视频地址",h("input",{name:"url",type:"url",required:true,placeholder:"https://www.bilibili.com/video/BV…/"})),
+    h("label",{class:"field"},"分 P",h("input",{name:"part",type:"number",value:1,min:1,max:10000,required:true})),
+    h("button",{type:"submit"},"加入队列"));
+  const control=(item,action,title)=>button(title,async()=>{
+    if(action==="abandon" && !await confirmDialog("放弃学习任务", "放弃这条学习任务？已保存的知识和笔记仍会保留。", "确认放弃"))return;
+    await api(`learning/${item.id}/${action}`,"POST",{});await refresh();
+  });
+  return panel(h("h2",{},"学习队列与检查点"),
+    h("p",{class:"hint"},"已读表示材料已保存，已学表示笔记已提交。字幕或少量抽帧不代表已完整理解声音与画面。"),add,
+    table(["资料","状态","进度","操作"],data.items.map(item=>[
+      h("a",{href:item.url+(item.part>1?`?p=${item.part}`:""),target:"_blank",rel:"noreferrer"},`${item.title || item.url} · P${item.part}`),
+      h("div",{},h("div",{style:"white-space:nowrap"},textLabel(item.state)),item.reason && h("p",{class:"hint"},item.reason)),
+      `已读 ${Math.floor(item.read_seconds)} 秒 / 已学 ${Math.floor(item.cursor_seconds)} 秒`,
+      ["completed","abandoned"].includes(item.state)?"—":h("div",{class:"item-actions"},
+        control(item,"pause","暂停"),control(item,"resume","继续"),control(item,"abandon","放弃"))
+    ]),"暂无学习资料"),
+    h("h3",{},"聊天中的视频候选"),
+    h("p",{class:"hint"},"这里只记录推荐出处，由当前角色在闲时选择；列入候选不表示已经观看。"),
+    table(["视频","推荐来源","收到时间"],(data.recommendations||[]).map(item=>[
+      h("a",{href:item.url+(item.part>1?`?p=${item.part}`:""),target:"_blank",rel:"noreferrer"},`${item.url} · P${item.part}`),
+      `${item.group_id.startsWith("private:")?"私聊":"群"} ${item.group_id.replace("private:","")} · QQ ${item.user_id} · 消息 ${item.source_id}`,
+      date(item.created_at)
+    ]),"暂无聊天推荐"),
+    h("h3",{},"最近学习笔记"),...data.notes.map(note=>h("article",{class:"memory-item"},
+      h("a",{href:note.url+(note.part>1?`?p=${note.part}`:""),target:"_blank",rel:"noreferrer"},`${note.title} · P${note.part} · ${Math.floor(note.start_seconds)}–${Math.floor(note.end_seconds)} 秒`),
+      h("p",{},note.summary),h("small",{},`UP 主：${note.uploader} · ${{sampled_frames:"抽样画面，未分析声音",timeline_frames:"分段时序画面，音轨范围见笔记"}[note.coverage]||"仅字幕"} · ${date(note.created_at)}`),
+      note.suggestions.length?h("p",{class:"hint"},`待审建议：${note.suggestions.join("；")}`):null)));
+}
+
+function showEditor(title, fields, save, submitLabel="保存") {
+  $("#edit-title").textContent = title; $("#edit-error").textContent = "";
+  $("#edit-form").querySelector('[type="submit"]').textContent=submitLabel;
+  $("#edit-fields").replaceChildren(...fields);
+  $("#edit-form").onsubmit = async(event)=>{
+    event.preventDefault(); event.submitter.disabled = true;
+    try { await save(new FormData(event.currentTarget)); $("#editor").close(); await refresh(); notify("修改已保存。"); }
+    catch(error) { $("#edit-error").textContent = error.message; }
+    finally { event.submitter.disabled=false; }
+  };
+  $("#editor").showModal();
+}
+const editorField = (name,title,value,type="text") => h("label", {class:"field"}, title,
+  h(type==="textarea" ? "textarea" : "input",{name,value,required:name!=="tags",...(type==="textarea"?{rows:5}:{type})}));
+async function loadMemories() {
+  const v2=config.memory_schema_version===2;
+  const factualLayers=v2?["recent","long_term"]:["recent","secondary","important"];
+  const layerOptions=["core","feeling","context","recent_batches",...factualLayers];
+  const fractionField=(name,label,value,min=0,max=1)=>h("label",{class:"field"},label,
+    h("input",{name,type:"number",min,max,step:"any",value,required:true}));
+  const query = new URLSearchParams({query:memoryQuery, offset, limit:50}); if (memoryTier) query.set("tier",memoryTier);
+  const settingsOnly=page==="memory-settings";
+  const result = settingsOnly?{items:[],total:0}:await api("memories?"+query);
+  const mood=v2 && !settingsOnly?await api("mood"):null;
+  const emotionLabels=mood?.emotion_labels || {};
+  const profileFields=(values={},arousal=null)=>[
+    h("details",{},h("summary",{},"具体情绪分量"),
+      h("div",{class:"filter-bar"},Object.entries(emotionLabels).map(([key,label])=>fractionField(`emotion_${key}`,label,values[key]??0)))),
+    h("label",{class:"field"},"平静／激动程度",h("input",{name:"arousal",type:"number",min:0,max:1,step:"any",value:arousal??""}))];
+  const readProfile=form=>({emotions:Object.fromEntries(Object.keys(emotionLabels).map(key=>[key,Number(form.get(`emotion_${key}`))]).filter(([,value])=>value>0)),
+    arousal:form.get("arousal")===""?null:Number(form.get("arousal"))});
+  const describeEmotions=values=>Object.entries(values||{}).filter(([,value])=>value>=.005)
+    .map(([key,value])=>`${emotionLabels[key]||key} ${Math.round(value*100)}%`).join(" · ")||"未记录具体类别";
+  const search = h("form", {class:"filter-bar", onSubmit:event=>{event.preventDefault();showMood=false;memoryQuery=search.elements.query.value;memoryTier=search.elements.tier.value;offset=0;run(loadMemories);}},
+    h("label",{class:"field"},"会话",scopeSelect(true, loadMemories)),
+    h("label",{class:"field"},"检索内容",h("input",{name:"query",value:memoryQuery,placeholder:"关键词或群友记忆"})),
+    h("label",{class:"field"},"记忆层级",h("select",{name:"tier"}, [["","全部层级"],...layerOptions.map(value=>[value,textLabel(value)])].map(([value,label])=>h("option",{value,selected:value===memoryTier},label)))),
+    h("button",{type:"submit"},"筛选"));
+  const policies = config.settings.memory_policies || {};
+  const visiblePolicyLayers = Object.entries(policies);
+  const policyForm = h("form",{onInput:()=>{dirty=true;},onSubmit:event=>{event.preventDefault();run(async()=>{
+    const next=structuredClone(policies);
+    for(const [layer] of visiblePolicyLayers){
+      if(!["core","context"].includes(layer)){
+        next[layer].strategy=policyForm.elements[`strategy_${layer}`].value;
+        const value=policyForm.elements[`half_${layer}`].value;
+        next[layer].half_life_minutes=value===""?null:Number(value);
+      }
+      if(layer==="context")next[layer].window_batches=Number(policyForm.elements.window_context.value);
+      if(factualLayers.includes(layer)){
+        if(v2){
+          next[layer].curve_shape=policyForm.elements[`curve_${layer}`].value;
+        }
+        next[layer].forget_threshold=Number(policyForm.elements[`forget_${layer}`].value)/100;
+        next[layer].reinforcement_gain=Number(policyForm.elements[`reinforce_${layer}`].value)/100;
+        next[layer].merge_recall_gain=Number(policyForm.elements[`merge_${layer}`].value)/100;
+        if(v2)next[layer].spacing_half_life_minutes=Number(policyForm.elements[`spacing_${layer}`].value);
+        if(layer==="recent")for(const key of ["distilled_secondary_days","distilled_important_days"])
+          next[layer][key]=Number(policyForm.elements[key].value);
+      }
+      if(v2 && !["core","context"].includes(layer)){
+        next[layer].dynamics={...next[layer].dynamics};
+        for(const input of policyForm.querySelectorAll(`[data-dynamics-layer="${layer}"]`))next[layer].dynamics[input.dataset.key]=Number(input.value);
+      }
+    }
+    await saveConfig({memory_policies:next,
+      memory_deleted_retention_days:Number(policyForm.elements.deleted_retention.value),
+      memory_relation_expansion:policyForm.elements.memory_relation_expansion.checked,
+      memory_relation_depth:Number(policyForm.elements.memory_relation_depth.value)});dirty=false;await loadMemories();
+    notify(status.preview_mode?"预览记忆策略已保存。":"记忆策略已保存。");
+  },event.submitter);}},
+    ...visiblePolicyLayers.map(([layer,value])=>h("div",{class:"filter-bar"},h("strong",{},textLabel(layer==="context"?"recent_batches":layer)),
+      ["core","context"].includes(layer)?h("span",{class:"hint"},layer==="core"?"全量读取，不衰减":"保留话题判断与发送记录"):
+        h("label",{class:"field"},"读取倾向",h("select",{name:`strategy_${layer}`},[["relevance","相关性优先"],["recency","时效优先"],["importance","重要性优先"]].map(([key,label])=>h("option",{value:key,selected:key===value.strategy},label)))),
+      ...(["core","context"].includes(layer)?[]:[h("label",{class:"field"},v2?"遗忘基准半衰期（分钟）":"半衰期（分钟）",h("input",{name:`half_${layer}`,type:"number",min:1,max:5256000,step:"any",value:value.half_life_minutes ?? ""}))]),
+      ...(layer==="context"?[h("label",{class:"field"},"保留批数",h("input",{name:"window_context",type:"number",min:1,max:50,value:value.window_batches}))]:[]))),
+    ...factualLayers.filter(layer=>policies[layer]).map(layer=>h("fieldset",{class:"panel"},
+      h("legend",{},`${textLabel(layer)} · 遗忘与增强`),h("div",{class:"filter-bar"},
+      ...[["forget","遗忘阈值（%，0 关闭）","forget_threshold",99.99],
+          ["reinforce","新强调增强比例（%）","reinforcement_gain",100],
+          ["merge","重复合并增强比例（%）","merge_recall_gain",100]].map(([name,label,key,max])=>
+        h("label",{class:"field"},label,h("input",{name:`${name}_${layer}`,type:"number",min:0,max,step:"any",value:policies[layer][key]*100}))),
+      ...(v2?[h("label",{class:"field"},"遗忘曲线",h("select",{name:`curve_${layer}`},[["exponential","单指数衰减"],["dual","双阶段衰减"]].map(([key,label])=>h("option",{value:key,selected:key===(policies[layer].curve_shape||"exponential")},label)))),
+        h("label",{class:"field"},"确认间隔尺度（分钟）",h("input",{name:`spacing_${layer}`,type:"number",min:1,max:10080,step:"any",value:policies[layer].spacing_half_life_minutes}))]:[]),
+      ...(layer==="recent"?[["distilled_secondary_days",v2?"提炼后原近期半衰期下界（天）":"提炼为次要后，原近期半衰期（天）"],
+        ["distilled_important_days",v2?"提炼后原近期半衰期上界（天）":"提炼为重要后，原近期半衰期（天）"]].map(([name,label])=>
+          h("label",{class:"field"},label,h("input",{name,type:"number",min:1,max:36500,step:"any",value:policies.recent[name]}))):[])))),
+    ...(v2?[...visiblePolicyLayers.filter(([layer])=>!["core","context"].includes(layer)).map(([layer,value])=>
+        h("details",{class:"panel"},h("summary",{},`${textLabel(layer)} · 曲线与检索参数`),
+          h("div",{class:"filter-bar"},Object.entries({minimum_half_life:"有效半衰期下界（秒）",maximum_half_life:"有效半衰期上界（秒）",emotion_half_life:"情绪残留基准半衰期（秒）",
+            emotion_minimum_half_life:"情绪平复半衰期下界（秒）",emotion_maximum_half_life:"情绪平复半衰期上界（秒）",
+            emotion_meaning_influence:"意义对情绪平复的影响",meaning_influence:"意义对半衰期的影响",consolidation_influence:"巩固对半衰期的影响",
+            emotional_influence:"情绪对半衰期的影响",interference_influence:"干扰对半衰期的影响",detail_ratio:"细节保留比例",
+            emotion_detail_protection:"情绪对细节的保护",consolidation_detail_protection:"巩固对细节的保护",interference_detail_influence:"干扰对细节的影响",
+            significance_weight:"检索意义权重",emotion_weight:"检索情绪权重",cue_weight:"检索线索权重",recency_weight:"检索时效权重",
+            recall_weight:"检索巩固权重",interference_weight:"检索干扰权重",recall_bias:"检索门槛偏移",recall_threshold:"检索触发门槛"}).map(([key,label])=>
+              h("label",{class:"field"},label,h("input",{type:"number",step:"any",required:true,
+                "data-dynamics-layer":layer,"data-key":key,value:value.dynamics?.[key]??config.memory_dynamics_defaults[key]}))))))]:[]),
+    h("label",{class:"field"},"删除后正文保留天数",h("input",{name:"deleted_retention",type:"number",min:1,max:365,required:true,value:config.settings.memory_deleted_retention_days??7})),
+    h("fieldset",{class:"panel"},h("legend",{},"关系与图谱检索"),
+      h("label",{class:"check-field"},h("input",{name:"memory_relation_expansion",type:"checkbox",checked:config.settings.memory_relation_expansion}),"启用关系与图谱召回"),
+      h("label",{class:"field"},"最大关联跳数",h("select",{name:"memory_relation_depth"},[1,2,3].map(value=>h("option",{value,selected:value===config.settings.memory_relation_depth},`${value} 跳`))))),
+    h("div",{class:"form-actions"},h("button",{type:"submit",class:"primary"},"保存分层策略")));
+  if(settingsOnly){
+    $("#content").replaceChildren(h("p",{},h("a",{href:"#memories"},"← 返回记忆")),
+      panel(h("h2",{},"分层记忆策略"),policyForm));return;
+  }
+  const items = result.items.map(item=>item.tier==="context"?h("article",{class:"panel memory-item"},
+    h("div",{class:"item-meta"},h("span",{class:"badge"},item.display_name||item.user_id),h("span",{},date(item.time)),
+      item.role==="assistant"?h("span",{},"已发送"):null),
+    h("p",{class:"item-text"},item.recalled?"[已撤回]":item.text||"[图片或其他消息]")):
+    item.tier==="recent_batches"?h("article",{class:"panel memory-item"},
+    h("div",{class:"item-meta"},h("span",{class:"badge"},"最近批次"),h("span",{},date(item.created_at)),h("span",{},textLabel(item.state))),
+    h("h3",{},"本批消息"),item.messages.map(message=>h("p",{class:"item-text"},
+      `${message.display_name || message.nickname || message.user_id}：${message.recalled?"[已撤回]":message.text || "[图片或其他消息]"}`)),
+    item.reason?h("p",{class:"hint"},item.reason):null,
+    h("h3",{},"回复情况"),item.replies.length?item.replies.map(reply=>h("div",{},
+      h("p",{class:"hint"},reply.send_status==="sent"?"已发送":textLabel(reply.state)),
+      reply.segments.map(segment=>h("p",{class:"item-text"},segment.type==="text"?segment.data.text:"[图片或其他内容]")))):
+      h("p",{class:"hint"},item.already_answered.length?"重复补问，已有回复":item.state==="succeeded"?"本批保持沉默":"等待判断")):
+    h("article",{class:"panel memory-item"},
+    h("div",{class:"item-meta"},
+      h("span",{class:"badge"},textLabel(item.tier)),
+      selectedConversation==="all" && item.tier!=="core" && item.group_id ? h("span",{class:"badge subtle"},formatScope(item.group_id)) : null,
+      h("span",{},item.tier==="core"?"角色共用":item.subject_id ? `QQ ${item.subject_id}` : "会话记忆"),
+      h("span",{},`版本 ${item.revision}`),
+      h("span",{},date(item.updated_at))),
+    h("p",{class:"item-text"},item.content), tagChips(item.tags),
+    factualLayers.includes(item.tier)&&item.memory_remaining!=null ? metricSummary("记忆剩余", item.memory_remaining, [
+      ["半衰期", item.memory_half_life_minutes==null?"不衰减":`${(item.memory_half_life_minutes/1440).toFixed(2)} 天`],
+      ["", item.memory_protected?"人工保护":"分层维护"],
+    ]) : null,
+    item.dynamics_version===2 ? h("details",{class:"metrics-details"},h("summary",{},"记忆指标"),
+      h("div",{class:"metric-grid"},
+        metricCard("意义", item.meaning_strength),
+        metricCard("细节", item.detail_integrity),
+        metricCard("情绪残留", item.emotional_residue, "calm"),
+        metricCard("巩固", item.consolidation),
+        metricCard("干扰", item.interference, item.interference > 0.4 ? "low" : "calm")),
+      h("div",{class:"metric-meta-row"},
+        item.memory_retention_status ? h("span",{},item.memory_retention_status==="active"?`预计达到阈值：${date(item.memory_threshold_at)}`:
+          ({protected:"人工保护，不自动遗忘",disabled:"未启用自动遗忘",no_decay:"当前不衰减",reached:"已达遗忘阈值",out_of_range:"超出日期范围",unavailable:"不参与读取"})[item.memory_retention_status]) : null,
+        item.memory_retention_status ? h("span",{},`最近增强：${item.memory_last_reinforced_at==null?"暂无":date(item.memory_last_reinforced_at)}`) : null)) : null,
+    ...[["distillation_sources","提炼来源"],["distillation_targets","已提炼的要点"]].map(([key,label])=>
+      item[key]?.length?h("details",{},h("summary",{},`${label}（${item[key].length}）`),
+        ...item[key].map(link=>h("div",{},h("p",{class:"hint"},`原版本 ${link.revision} · ${date(link.created_at)} · ${link.current?"版本一致":"记录已变化，保留原提炼关系"}`),
+          h("p",{class:"item-text"},link.content || "原版本内容不在此展示。")))):null),
+    item.relations?.length?h("details",{},h("summary",{},`记忆关联（${item.relations.length}）`),
+      ...item.relations.map(link=>h("div",{},
+        h("p",{class:"hint"},({duplicate:"内容重复",correction:"前后纠正",related:"相关经历"})[link.kind] || "记忆关联"),
+        h("p",{class:"item-text"},link.summary),
+        h("p",{class:"item-text"},`关联原文：${link.source_id===item.id?link.target_content:link.source_content}`),
+        h("p",{class:"hint"},`关联时版本：${link.source_revision} / ${link.target_revision}；原记忆修改后自动失效`)))):null,
+    h("div",{class:"item-actions"},button("编辑",()=>showEditor("编辑记忆",[
+      editorField("content","记忆内容",item.content,"textarea"), editorField("tags","标签",item.tags.join("，")),
+      h("label",{class:"field"},"层级",h("select",{name:"tier"},(item.tier==="core"?["core"]:factualLayers).map(value=>h("option",{value,selected:value===item.tier},textLabel(value))))),
+      ...(item.dynamics_version===2?[fractionField("significance","初始意义强度（0至1）",item.initial_meaning_strength)]:[])],
+      form=>{
+        const changes={revision:item.revision,content:form.get("content"),tier:form.get("tier"),tags:String(form.get("tags")).split(/[,，]/).map(x=>x.trim()).filter(Boolean)};
+        if(form.has("significance") && Number(form.get("significance"))!==item.initial_meaning_strength)changes.significance=Number(form.get("significance"));
+        return api("memories/"+item.id,"PATCH",changes);
+      })),
+      button("删除",async()=>{if(await confirmDialog("删除记忆", "删除这条记忆？已删除内容不会被旧的后台结果恢复。", "确认删除")){await api(`memories/${item.id}?revision=${item.revision}`,"DELETE");await loadMemories();}},"danger"))));
+  const moodView = mood ? panel(
+      h("div",{class:"panel-heading"},h("h2",{},"当前心情"),h("div",{class:"mood-summary-pills"},
+        h("span",{class:"metric-pill"},"方向",h("strong",{},mood.valence.toFixed(2))),
+        h("span",{class:"metric-pill"},"强度",h("strong",{},`${Math.round(mood.intensity*100)}%`)),
+        h("span",{class:"metric-pill"},"半衰期",h("strong",{},`${mood.half_life_minutes} 分钟`)))),
+      h("div",{class:"metric-grid"},
+        metricCard("正向情绪", mood.positive),
+        metricCard("负向情绪", mood.negative, mood.negative > 0.4 ? "low" : "calm"),
+        metricCard("整体强度", mood.intensity, "calm"),
+        ...(mood.arousal!=null ? [metricCard("激动程度", mood.arousal, "mid")] : [])),
+      h("div",{class:"metric-meta-row"},
+        h("span",{},`具体感受：${describeEmotions(mood.emotions)}`),
+        h("span",{},`最近变化：${date(mood.updated_at)}`)),
+      h("details",{class:"metrics-details",open:true},h("summary",{},"最近变化依据"),...(mood.changes?.length?mood.changes.map(change=>
+        h("div",{},h("p",{class:"item-text"},`${change.kind==="explicit_recall"?"主动回想：":change.kind==="chat"?"聊天互动：":""}${change.reason}`),
+          h("p",{class:"hint"},`${date(change.time)}${change.memory_id?` · 关联记忆 · 版本 ${change.memory_revision}`:""}`))):[h("p",{class:"hint"},"暂无近期变化依据")])),
+      h("div",{class:"item-actions"},
+        button("调整当前心情",()=>showEditor("调整当前心情",[fractionField("valence","方向（-1至1）",mood.valence,-1,1),fractionField("intensity","强度（0至1）",mood.intensity),...profileFields(mood.emotions,mood.arousal)],
+          form=>api("mood","POST",{revision:config.revision,operation_id:crypto.randomUUID(),valence:Number(form.get("valence")),intensity:Number(form.get("intensity")),...readProfile(form)}))),
+        button("恢复平静",async()=>{if(!await confirmDialog("恢复平静", "确定重置当前心情并恢复平静？", "确认重置"))return;await api("mood","POST",{revision:config.revision,operation_id:crypto.randomUUID(),reset:true});await loadMemories();}))) : null;
+  $("#content").replaceChildren(
+    h("div",{class:"bar-split"},h("div",{class:"memory-toolbar"},search,
+      button("记忆设置",()=>{location.hash="#memory-settings";}),
+      button(!showMood && memoryTier==="core"?"查看全部记忆":"核心记忆",()=>{showMood=false;memoryTier=memoryTier==="core"?"":"core";offset=0;run(loadMemories);}),
+      ...(mood?[button("当前心情",()=>{showMood=!showMood;run(loadMemories);},showMood?"primary":"")]:[])),
+      showMood ? null : pager(result.total,loadMemories)),
+    ...(showMood && moodView ? [moodView] : [
+      ...(memoryTier==="core"?[panel(h("div",{class:"panel-heading"},h("h2",{},"核心记忆"),
+        button("新增核心记忆",()=>showEditor("新增核心记忆",[editorField("content","记忆内容","","textarea")],
+          form=>api("memories","POST",{config_revision:config.revision,content:form.get("content"),tier:"core"})))),
+        h("a",{href:"#persona"},"修改固定核心人设 →"))]:[]),
+      h("div",{class:"memory-list"},items.length?items:empty("尚无符合条件的记忆")),
+      pager(result.total,loadMemories),
+    ]));
+}
+function readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(new Error("读取文件失败"));
+    reader.readAsDataURL(file);
+  });
+}
+async function importCuratedStickers(files) {
+  const list = [...files].filter(Boolean);
+  if (!list.length) return;
+  let imported = 0;
+  const failures = [];
+  for (let i = 0; i < list.length; i++) {
+    const file = list[i];
+    notice(`正在识别并导入第 ${i + 1}/${list.length} 张：${file.name}`);
+    try {
+      const content_base64 = await readFileAsBase64(file);
+      await api("stickers/import", "POST", {filename: file.name, content_base64});
+      imported++;
+    } catch (error) {
+      failures.push(`${file.name}：${formatError(error.message)}`);
+    }
+  }
+  stickerCollection = "curated";
+  stickerCategory = "";
+  offset = 0;
+  await loadStickers();
+  if (failures.length) {
+    notice(`已导入 ${imported} 张，失败 ${failures.length} 张（${failures[0]}）`, true);
+  } else {
+    notice(`已识别并导入 ${imported} 张精选表情包`);
+  }
+}
+async function loadStickers() {
+  const params = new URLSearchParams({offset, limit:50, collection:stickerCollection});
+  if (stickerCategory) params.set("category", stickerCategory);
+  const catParams = new URLSearchParams({collection:stickerCollection});
+  const [result, categories] = await Promise.all([
+    api("stickers?" + params),
+    api("sticker-categories?" + catParams),
+  ]);
+  const counts = result.counts || {curated: 0, auto: 0};
+  const tabs = h("div", {class:"record-tabs"}, [
+    ["curated", `精选库（${counts.curated}）`],
+    ["auto", `自动收集（${counts.auto}）`],
+  ].map(([key, title]) => button(title, async () => {
+    if (stickerCollection === key) return;
+    stickerCollection = key;
+    stickerCategory = "";
+    offset = 0;
+    await loadStickers();
+  }, stickerCollection === key ? "active" : "")));
+  const select = h("select", {"aria-label":"表情包类别", onChange:() => {stickerCategory = select.value; offset = 0; run(loadStickers);}},
+    h("option", {value:""}, "全部类别"),
+    categories.items.map(item => h("option", {value:item.name, selected:item.name === stickerCategory}, `${item.name}（${item.count}）`)));
+  const fileInput = h("input", {
+    type: "file",
+    accept: "image/png,image/jpeg,image/webp,image/gif",
+    multiple: true,
+    style: "display:none",
+    onChange: async () => {
+      const files = fileInput.files;
+      if (files && files.length) await importCuratedStickers(files);
+      fileInput.value = "";
+    },
+  });
+  const importButton = button("导入精选", () => fileInput.click(), "primary");
+  const limitsButton = button("容量设置", () => showEditor("自动收集容量设置", [
+    h("label", {class:"field"}, "每类表情包上限", h("input", {name:"sticker_per_category", type:"number", min:1, max:2000, required:true, value:config.settings.sticker_per_category})),
+    h("label", {class:"field"}, "表情包总量上限", h("input", {name:"sticker_total", type:"number", min:1, max:10000, required:true, value:config.settings.sticker_total})),
+  ], form => saveConfig({
+    sticker_per_category: Number(form.get("sticker_per_category")),
+    sticker_total: Number(form.get("sticker_total")),
+  })));
+  const items = result.items.map(item => {
+    const isCurated = item.collection === "curated";
+    const moveAction = isCurated
+      ? button("移至自动", async () => {
+          if (await confirmDialog("移至自动收集", "移出精选后将参与自动容量淘汰，确定继续？", "确认移出")) {
+            await api(`stickers/${item.id}/collection`, "POST", {revision: item.revision, collection: "auto"});
+            await loadStickers();
+          }
+        })
+      : button("加入精选", async () => {
+          await api(`stickers/${item.id}/collection`, "POST", {revision: item.revision, collection: "curated"});
+          notice("已加入精选库");
+          await loadStickers();
+        });
+    return h("article", {class:"panel sticker"},
+      h("img", {src:"/api/media/" + item.id, alt:item.meaning, loading:"lazy"}),
+      h("h3", {}, item.category),
+      h("p", {}, item.meaning),
+      h("p", {}, date(item.collected_at)),
+      h("div", {class:"item-actions"},
+        moveAction,
+        button("编辑", () => showEditor("编辑表情包", [
+          editorField("category", "类别", item.category),
+          editorField("meaning", "明确含义", item.meaning, "textarea"),
+          editorField("tags", "标签", item.tags.join("，")),
+        ], form => api("stickers/" + item.id, "PATCH", {
+          revision: item.revision,
+          category: form.get("category"),
+          meaning: form.get("meaning"),
+          tags: String(form.get("tags")).split(/[,，]/).map(x => x.trim()).filter(Boolean),
+        }))),
+        button("删除", async () => {
+          if (await confirmDialog("移除表情包", "确定移除这张表情包？", "确认移除")) {
+            await api(`stickers/${item.id}?revision=${item.revision}`, "DELETE");
+            await loadStickers();
+          }
+        }, "danger")));
+  });
+  $("#content").replaceChildren(
+    fileInput,
+    h("div", {class:"bar-split"},
+      h("div", {class:"filter-bar"},
+        tabs,
+        h("label", {class:"field"}, "类别", select),
+        stickerCollection === "curated" ? importButton : limitsButton),
+      pager(result.total, loadStickers)),
+    items.length ? h("div", {class:"sticker-grid"}, items) : panel(empty(stickerCollection === "curated" ? "精选库为空，点击「导入精选」添加" : "自动收集库为空")),
+    pager(result.total, loadStickers));
+}
+async function loadRecords() {
+  const params = new URLSearchParams({offset,limit:50}); if(recordType==="jobs" && jobState)params.set("state",jobState);
+  const [result, summary] = await Promise.all([api(recordType+"?"+params),
+    recordType==="jobs" ? api("jobs/summary") : null]);
+  const tabs = h("div",{class:"record-tabs"},[["events","决定与操作"],["jobs","后台任务"],["messages","聊天记录"],["members","成员资料"]].map(([key,title])=>
+    button(title,async()=>{recordType=key;offset=0;await loadRecords();},recordType===key?"active":"")));
+  let headings, rows;
+  if (recordType==="events") {
+    headings=["时间","类型","简短说明","详情"];
+    rows=result.items.map(item=>[date(item.time),textLabel(item.kind),formatError(item.summary || item.reason || item.message),
+      formatEventDetails(item.details) || "—"]);
+  } else if(recordType==="messages") {
+    headings=["时间","群友","内容"];
+    rows=result.items.map(item=>[date(item.time),`${item.message.display_name || item.user_id} · ${item.user_id}`,
+      h("div",{},h("p",{class:"item-text"},item.message.text || "[图片或其他消息]"), item.recalled ? h("span",{class:"badge"},"已撤回") : null)]);
+  } else if(recordType==="members") {
+    headings=["QQ 号","当前群昵称","昵称历史"];
+    rows=result.items.map(item=>[item.user_id,item.display_name || item.nickname || "—",(item.aliases || []).join("、") || "—"]);
+  } else {
+    headings=["时间 / 类型","状态","最近情况","操作"];
+    rows=result.items.map(item=>[h("div",{},textLabel(item.kind),h("p",{class:"hint"},date(item.created_at))),item.kind==="delivery"&&item.state==="held"?"等待发送":textLabel(item.state),
+      h("div",{},formatError(item.last_error),h("p",{class:"hint"},`已领取 ${item.attempts} 次 · 失败 ${item.failed_rounds} 轮`
+        + (item.content_corrections ? ` · 内容复核 ${item.content_corrections} 轮` : "")),
+        item.failure_history?.length ? h("details",{},h("summary",{},"查看处理明细"),
+          h("ul",{},item.failure_history.map(note=>h("li",{},`${date(note.time)} · ${textLabel(note.stage)} · ${formatError(note.reason)}`)))) : null),
+      ["needs_attention","retry_wait"].includes(item.state)?button("重试",async()=>{await api(`jobs/${item.id}/retry`,"POST",{});await loadRecords();}):"—"]);
+  }
+  const jobControls = recordType==="jobs" ? [
+    h("div",{class:"scope-inline"},h("select",{"aria-label":"任务状态",onChange:event=>{jobState=event.target.value;offset=0;run(loadRecords);}},["","pending","running","retry_wait","needs_attention","failed_review","succeeded","skipped_uncertain","skipped_ineligible","skipped_expired"].map(value=>
+      h("option",{value,selected:value===jobState},value?textLabel(value):"全部状态")))),
+    button("全部重试",async()=>{
+      if(!await confirmDialog("全部重试", "确定将全部待重试与需要检查的任务重新排队？", "确认重试")) return;
+      const {requeued}=await api("jobs/retry-all","POST",{});
+      if(recordType==="jobs" && page==="records"){offset=0;await loadRecords();}
+      notify(requeued ? `已将 ${requeued} 项任务重新排队` : "暂无可重试的任务");
+    }),
+  ] : [];
+  const counts = summary?.items.length ? h("details",{class:"popover-details"},
+    h("summary",{},`故障汇总（${summary.items.reduce((acc,x)=>acc+x.retrying+x.attention+x.stopped,0)}）`),
+    h("div",{class:"popover-panel"},table(["故障原因","等待重试","需要检查","已停止"],
+      summary.items.map(item=>[item.category,item.retrying,item.attention,item.stopped])))) : null;
+  const totalCount = result.total ?? result.items.length;
+  const topPager = pager(totalCount, loadRecords);
+  const recordScope = ["messages", "members"].includes(recordType) ? h("div", {class:"scope-inline"}, scopeSelect(false, loadRecords)) : null;
+  const topBar = h("div", {class:"bar-split bar-center"}, tabs, h("div", {class:"header-actions"}, recordScope, counts, ...jobControls, topPager));
+  $("#content").replaceChildren(topBar, table(headings, rows), pager(totalCount, loadRecords));
+}
+const instantPages = new Set(["config", "retrieval", "memory-settings"]);
+async function refresh({force = true} = {}) {
+  const seq = ++navSeq;
+  $("#content").setAttribute("aria-busy","true");
+  try {
+    const fresh = !force && config && status && (Date.now() - coreLoadedAt < 8000);
+    if (!fresh) {
+      if (force) await loadActivityNavigation(true);
+      [config,status] = await Promise.all([api("config"),api("status")]);
+      coreLoadedAt = Date.now();
+    }
+    if (seq !== navSeq) return;
+    const environment=$("#environment"); environment.hidden=!status.preview_mode;
+    environment.textContent=status.preview_mode?"独立预览：使用测试配置，不连接 QQ，也不会发送消息。":"";
+    const controls=$("#scope-controls");
+    controls.hidden=true;
+    controls.replaceChildren();
+    setHeaderActions();
+    if(page==="overview") await loadOverview(); else if(page==="persona")await loadConfig("persona"); else if(page==="config")await loadConfig("config");
+    else if(page==="retrieval")await loadConfig("retrieval"); else if(["memories","memory-settings"].includes(page))await loadMemories();
+    else if(page==="stickers")await loadStickers();else if(page==="plugins")await loadPlugins();else if(page.startsWith("activity-"))await loadActivity();else await loadRecords();
+    if (seq !== navSeq) return;
+    $("#updated").textContent = "最近刷新 "+new Date().toLocaleTimeString("zh-CN",{hour12:false});
+  } finally { if (seq === navSeq) $("#content").setAttribute("aria-busy","false"); }
+}
+async function navigate() {
+  if (!siteConfigLoaded) loadSiteConfig();
+  if (!activityNavLoaded) await loadActivityNavigation();
+  if(location.hash==="#channels")history.replaceState(null,"","#activity-qq");
+  const next = location.hash.slice(1) in pages ? location.hash.slice(1) : "overview";
+  if(dirty && next!==page && !await confirmDialog("离开当前页面", "配置尚未保存，确定离开？", "确认离开")){history.replaceState(null,"","#"+page);return;}
+  dirty=false;page=next;offset=0;$("#notice").hidden=true;
+  $("#page-title").textContent=pages[page][0];
+  document.title=pages[page][0]+" · "+(siteConfig.site_title || "BuwuBot");
+  for(const link of document.querySelectorAll("nav a")){if(link.dataset.page===(page==="memory-settings"?"memories":page))link.setAttribute("aria-current","page");else link.removeAttribute("aria-current");}
+  const canInstant = config && status && (instantPages.has(page) || page.startsWith("activity-"));
+  if (!canInstant) {
+    setHeaderActions();
+    $("#content").replaceChildren(h("p", {class:"hint"}, "正在加载…"));
+  }
+  await refresh({force: false});
+}
+$("#refresh").addEventListener("click",event=>run(async()=>{
+  if(dirty && !await confirmDialog("放弃未保存的修改", "配置尚未保存，刷新会放弃修改。确定刷新？", "确认刷新"))return;
+  dirty=false;$("#notice").hidden=true;await refresh();
+},event.currentTarget));
+$("#close-editor").addEventListener("click",()=>$("#editor").close());
+$("#cancel-editor").addEventListener("click",()=>$("#editor").close());
+window.addEventListener("hashchange",()=>run(navigate));
+window.addEventListener("beforeunload",event=>{if(dirty){event.preventDefault();event.returnValue="";}});
+run(navigate);
+for(const [key,name]of Object.entries({overview:"home",persona:"smile",config:"tool",memories:"memory",stickers:"image",plugins:"cube",retrieval:"memory",records:"file"})) {
+  document.querySelector(`a[data-page="${key}"] span`)?.replaceChildren(icon(name));
+}
+$("#refresh span").replaceChildren(icon("refresh"));

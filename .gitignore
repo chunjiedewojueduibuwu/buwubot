@@ -1,0 +1,39 @@
+# Runtime & private data
+data/
+/runtime/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.log
+*.bak
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+site-config.local.json
+
+# Models, indexes & caches
+*.onnx
+*.safetensors
+*.bin
+*.pt
+*.ckpt
+.bootstrap/
+.venv/
+.tools/
+.superpowers/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+.test-run-*/
