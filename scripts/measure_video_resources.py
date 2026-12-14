@@ -67,7 +67,7 @@ async def main(args):
     output.mkdir(parents=True, exist_ok=True)
     python = project / 'runtime/video-asr/Scripts/python.exe'
     model = project / 'runtime/video-asr/models/tiny'
-    worker = root / 'skill_packages/bilibili_video/asr_worker.py'
+    worker = root / 'plugins/skills/bilibili_video/asr_worker.py'
     fixture = project / '.tools/video-audio-sample-16k.wav'
     ffmpeg = shutil.which('ffmpeg')
     report = {'scope':'isolated local decode/ASR; no network, QQ or actual model API calls',

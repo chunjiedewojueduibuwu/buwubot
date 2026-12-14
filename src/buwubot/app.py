@@ -24,7 +24,7 @@ from .site_config import (
     public_site_config,
     resolve_data_dir,
 )
-from .skill_plugins import SkillPlugins
+from .skill_plugins import ActivityPlugins, SkillPlugins
 from .stickers import MediaStore, StickerService
 from .store import Store
 from .tools import ToolRegistry
@@ -55,11 +55,13 @@ def create_app(data_dir: Path | None = None, *, run_bot: bool = True, port: int 
             app.state.stickers = StickerService(store, settings, app.state.media)
             app.state.tools = ToolRegistry()
             app.state.skill_plugins = SkillPlugins(store,app.state.tools,directory / 'skills',media=app.state.media)
+            app.state.activity_plugins = ActivityPlugins(store, directory / 'activities')
             try:
                 if run_bot:
                     app.state.bot = BotEngine(store, app.state.coordinator, app.state.memory,
                                              app.state.media, app.state.stickers, app.state.tools,
-                                             directory)
+                                             directory, skill_plugins=app.state.skill_plugins,
+                                             activity_plugins=app.state.activity_plugins)
                     await app.state.bot.start()
                 yield
             finally:
@@ -79,7 +81,8 @@ def create_app(data_dir: Path | None = None, *, run_bot: bool = True, port: int 
             if origin and origin != str(request.base_url).rstrip("/"):
                 return JSONResponse({"detail": "不允许跨站写入请求"}, status_code=403)
             content_type = request.headers.get('content-type','').split(';')[0].strip()
-            package_upload = (request.method == 'POST' and request.url.path == '/api/skill-plugins/install'
+            package_upload = (request.method == 'POST'
+                              and request.url.path in {'/api/skill-plugins/install', '/api/activity-plugins/install'}
                               and content_type == 'application/zip')
             if content_type != 'application/json' and not package_upload:
                 return JSONResponse({"detail": "需要 JSON 格式的请求体"}, status_code=415)

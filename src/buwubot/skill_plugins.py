@@ -62,22 +62,43 @@ class SkillTool(BaseModel):
     continuation: bool = Field(default=False, strict=True)
 
 
+class SkillCommand(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    name: str = Field(pattern=r'^[a-z][a-z0-9_]{0,63}$')
+    prefixes: list[str] = Field(min_length=1, max_length=16)
+    description: str = Field(min_length=1, max_length=300)
+    direct_reply: bool = Field(default=True, strict=True)
+
+    @model_validator(mode='after')
+    def check_prefixes(self):
+        cleaned = []
+        for item in self.prefixes:
+            prefix = item.strip()
+            if not prefix or len(prefix) > 32 or any(ch.isspace() for ch in prefix):
+                raise ValueError('invalid command prefix')
+            cleaned.append(prefix)
+        self.prefixes = list(dict.fromkeys(cleaned))
+        return self
+
+
 class Manifest(BaseModel):
     model_config = ConfigDict(extra='forbid')
     format_version: Literal[1]
+    kind: Literal['skill'] = 'skill'
     id: str = Field(pattern=r'^[a-z][a-z0-9_-]{0,39}$')
     name: str = Field(min_length=1,max_length=80)
     version: str = Field(pattern=r'^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,63}$')
     description: str = Field(min_length=1,max_length=1000)
     entrypoint: str = Field(pattern=r'^[a-zA-Z_][a-zA-Z0-9_]*\.py$')
     tools: list[SkillTool] = Field(min_length=1,max_length=16)
+    commands: list[SkillCommand] = Field(default_factory=list, max_length=8)
     settings: list[Setting] = Field(default_factory=list,max_length=32)
 
     @model_validator(mode='after')
     def check_names(self):
         if self.id in RESERVED:
             raise ValueError('reserved plugin ID')
-        for values in (self.tools,self.settings):
+        for values in (self.tools,self.commands,self.settings):
             if len({item.name for item in values}) != len(values):
                 raise ValueError('duplicate plugin field name')
         # Validate tool declarations without executing supplied code.
@@ -86,6 +107,42 @@ class Manifest(BaseModel):
             probe.register(tool.name,lambda _:None,description=tool.description,input_schema=tool.input,
                            continuation=tool.continuation)
         return self
+
+
+class ActivityManifest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    format_version: Literal[1]
+    kind: Literal['activity']
+    id: str = Field(pattern=r'^[a-z][a-z0-9_-]{0,39}$')
+    name: str = Field(min_length=1, max_length=80)
+    version: str = Field(pattern=r'^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,63}$')
+    description: str = Field(min_length=1, max_length=1000)
+    channel_id: str = Field(pattern=r'^[a-z][a-z0-9_-]{0,39}$')
+
+    @model_validator(mode='after')
+    def check_id(self):
+        if self.id in RESERVED or self.channel_id in RESERVED:
+            raise ValueError('reserved plugin ID')
+        return self
+
+
+def _validate_archive_entries(archive: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
+    entries = archive.infolist()
+    if len(entries) > 128 or sum(entry.file_size for entry in entries) > 16 * 1024 * 1024:
+        raise ValueError('expanded plugin package exceeds limits')
+    seen = set()
+    for entry in entries:
+        name = entry.filename.rstrip('/')
+        parts = name.split('/')
+        if (not name or chr(92) in name or ':' in name or name.startswith('/') or
+                any(p in {'','.','..'} or p.endswith(('.',' ')) or p.split('.')[0].casefold() in RESERVED
+                    for p in parts) or name.casefold() in seen or
+                stat.S_IFMT(entry.external_attr >> 16) not in {0,stat.S_IFREG,stat.S_IFDIR}):
+            raise ValueError('unsafe or duplicate plugin archive path')
+        seen.add(name.casefold())
+    if 'plugin.json' not in archive.namelist() or archive.getinfo('plugin.json').file_size > 65536:
+        raise ValueError('missing or oversized plugin manifest')
+    return entries
 
 
 class SkillPlugins:
@@ -97,7 +154,7 @@ class SkillPlugins:
         self.objects.mkdir(parents=True,exist_ok=True)
         self.active_calls = {}
         self.call_timeout = 25
-        self._owned,self._errors,self._retired = {},{},set()
+        self._owned,self._commands,self._errors,self._retired = {},{},{},set()
         with store.transaction() as db:
             db.execute('CREATE TABLE IF NOT EXISTS skill_plugins('
                 'id TEXT PRIMARY KEY,manifest TEXT NOT NULL,digest TEXT NOT NULL,'
@@ -145,6 +202,7 @@ class SkillPlugins:
     def _detach(self,pid):
         for name in self._owned.pop(pid,[]):
             self.tools.unregister(name)
+        self._commands.pop(pid, None)
 
     def _attach(self,row):
         self._detach(row['id'])
@@ -165,9 +223,71 @@ class SkillPlugins:
                 self._owned[row['id']].append(tool.name)
                 if not row['enabled']:
                     self.tools.disable(tool.name)
+            if row['enabled'] and manifest.commands:
+                self._commands[row['id']] = [
+                    (row['digest'], manifest, config, cmd)
+                    for cmd in manifest.commands
+                ]
         except (ValueError,OSError,KeyError):
             self._detach(row['id'])
             self._errors[row['id']] = '插件文件或声明无法载入，请检查后重新安装'
+
+    def match_command(self, text: str):
+        raw = (text or '').lstrip()
+        if not raw:
+            return None
+        candidates = []
+        for pid, entries in self._commands.items():
+            for digest, manifest, config, cmd in entries:
+                if not cmd.direct_reply:
+                    continue
+                for prefix in cmd.prefixes:
+                    candidates.append((len(prefix), prefix, pid, digest, manifest, config, cmd))
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        lowered = raw.lower()
+        for length, prefix, pid, digest, manifest, config, cmd in candidates:
+            if not lowered.startswith(prefix.lower()):
+                continue
+            rest = raw[length:]
+            # Avoid matching ASCII words like ".readme" against ".r"
+            if rest and rest[0].isascii() and rest[0].isalpha():
+                continue
+            return {
+                'plugin_id': pid,
+                'digest': digest,
+                'manifest': manifest,
+                'config': config,
+                'command': cmd,
+                'prefix': raw[:length],
+                'args_text': rest.strip(),
+            }
+        return None
+
+    async def run_command(self, match: dict, *, text: str, sender_name: str = '',
+                          user_id: str = '', group_id: str = '', is_group: bool = True) -> dict:
+        cmd = match['command']
+        request_obj = {
+            'protocol_version': 1,
+            'command': cmd.name,
+            'prefix': match['prefix'],
+            'args_text': match['args_text'],
+            'raw_text': text,
+            'sender_name': sender_name,
+            'user_id': user_id,
+            'group_id': group_id,
+            'is_group': is_group,
+            'config': match['config'],
+        }
+        result = await self._exec_process(
+            match['digest'], match['manifest'], request_obj,
+            timeout=min(self.call_timeout, 8),
+        )
+        if not isinstance(result, dict):
+            raise TypeError('plugin command result must be an object')
+        handled = bool(result.get('handled'))
+        reply = str(result.get('reply') or '').strip()[:2000]
+        private_reply = str(result.get('private_reply') or '').strip()[:2000]
+        return {'handled': handled, 'reply': reply, 'private_reply': private_reply}
 
     def install(self,package: bytes):
         require_coordinator()
@@ -178,21 +298,7 @@ class SkillPlugins:
         except zipfile.BadZipFile:
             raise ValueError('invalid plugin ZIP package') from None
         with archive:
-            entries = archive.infolist()
-            if len(entries) > 128 or sum(entry.file_size for entry in entries) > 16 * 1024 * 1024:
-                raise ValueError('expanded plugin package exceeds limits')
-            seen = set()
-            for entry in entries:
-                name = entry.filename.rstrip('/')
-                parts = name.split('/')
-                if (not name or chr(92) in name or ':' in name or name.startswith('/') or
-                        any(p in {'','.','..'} or p.endswith(('.',' ')) or p.split('.')[0].casefold() in RESERVED
-                            for p in parts) or name.casefold() in seen or
-                        stat.S_IFMT(entry.external_attr >> 16) not in {0,stat.S_IFREG,stat.S_IFDIR}):
-                    raise ValueError('unsafe or duplicate plugin archive path')
-                seen.add(name.casefold())
-            if 'plugin.json' not in archive.namelist() or archive.getinfo('plugin.json').file_size > 65536:
-                raise ValueError('missing or oversized plugin manifest')
+            entries = _validate_archive_entries(archive)
             manifest = Manifest.model_validate_json(archive.read('plugin.json'))
             if any(tool.name == 'qq_operation' for tool in manifest.tools):
                 raise ValueError('tool name belongs to the QQ channel')
@@ -274,9 +380,8 @@ class SkillPlugins:
             self._safe_remove(self._package_path(row['digest']))
         # Per-plugin operation data is retained for reinstall/resume, never mixed with persona memory.
 
-    async def _run(self,digest,manifest,config,name,arguments):
-        request = json.dumps({'protocol_version':1,'tool':name,'arguments':arguments,'config':config},
-                             ensure_ascii=False,allow_nan=False).encode('utf-8')
+    async def _exec_process(self, digest, manifest, request_obj, *, timeout=None):
+        request = json.dumps(request_obj, ensure_ascii=False, allow_nan=False).encode('utf-8')
         if len(request) > 128 * 1024:
             raise ValueError('plugin request exceeds 128 KiB')
         folder = self._package_path(digest)
@@ -291,7 +396,7 @@ class SkillPlugins:
         close_tree = None
         self.active_calls[digest] = self.active_calls.get(digest,0) + 1
         try:
-            async with asyncio.timeout(self.call_timeout):
+            async with asyncio.timeout(self.call_timeout if timeout is None else timeout):
                 process = await asyncio.create_subprocess_exec(sys.executable,'-I','-X','utf8','-c',launcher,
                     str(folder),str(folder / manifest.entrypoint),str(Path(__file__).resolve().parent.parent),
                     cwd=work,env=env,
@@ -311,12 +416,7 @@ class SkillPlugins:
                 await process.wait()
                 if process.returncode:
                     raise ValueError('plugin process failed')
-                result = json.loads(output)
-                declaration = next(tool for tool in manifest.tools if tool.name == name)
-                if (isinstance(result,dict) and result.get('next_arguments') is not None
-                        and not declaration.continuation):
-                    raise ValueError('tool has no continuation permission')
-                return self._import_assets(result)
+                return json.loads(output)
         finally:
             if close_tree:
                 close_tree()
@@ -331,6 +431,17 @@ class SkillPlugins:
                     self._retired.remove(digest)
                     if not self.store.rows('SELECT id FROM skill_plugins WHERE digest=?',(digest,)):
                         self._safe_remove(folder)
+
+    async def _run(self,digest,manifest,config,name,arguments):
+        result = await self._exec_process(
+            digest, manifest,
+            {'protocol_version':1,'tool':name,'arguments':arguments,'config':config},
+        )
+        declaration = next(tool for tool in manifest.tools if tool.name == name)
+        if (isinstance(result,dict) and result.get('next_arguments') is not None
+                and not declaration.continuation):
+            raise ValueError('tool has no continuation permission')
+        return self._import_assets(result)
 
     def _import_assets(self, result):
         if not isinstance(result, dict):
@@ -366,3 +477,108 @@ class SkillPlugins:
         for content in decoded.values():
             self.media.save(content)
         return validated
+
+
+
+class ActivityPlugins:
+    def __init__(self, store, directory: Path):
+        self.store = store
+        self.directory = Path(directory).resolve()
+        self.objects = self.directory / 'objects'
+        self.objects.mkdir(parents=True, exist_ok=True)
+        with store.transaction() as db:
+            db.execute('CREATE TABLE IF NOT EXISTS activity_plugins('
+                'id TEXT PRIMARY KEY,manifest TEXT NOT NULL,digest TEXT NOT NULL,'
+                'revision INTEGER NOT NULL DEFAULT 1)')
+
+    def _record(self, pid, expected_revision=None):
+        rows = self.store.rows('SELECT * FROM activity_plugins WHERE id=?', (pid,))
+        if not rows:
+            raise KeyError(pid)
+        row = dict(rows[0])
+        if expected_revision is not None and row['revision'] != expected_revision:
+            raise Conflict('plugin configuration changed; refresh before editing')
+        return row
+
+    def _public(self, row):
+        manifest = ActivityManifest.model_validate_json(row['manifest'])
+        return manifest.model_dump() | {'installed': True, 'revision': row['revision']}
+
+    def list(self) -> list[dict]:
+        return [self._public(dict(row)) for row in self.store.rows('SELECT * FROM activity_plugins ORDER BY id')]
+
+    def installed_map(self) -> dict[str, dict]:
+        return {item['channel_id']: item for item in self.list()}
+
+    def is_installed(self, channel_id: str) -> bool:
+        return channel_id in self.installed_map()
+
+    def _package_path(self, digest: str) -> Path:
+        if not re.fullmatch(r'[0-9a-f]{64}', digest):
+            raise ValueError('invalid package digest')
+        path = (self.objects / digest).resolve()
+        if path.parent != self.objects.resolve():
+            raise ValueError('package path escapes the plugin directory')
+        return path
+
+    def _safe_remove(self, path: Path):
+        path = path.resolve()
+        if not ((path.parent == self.objects.resolve() and re.fullmatch(r'[0-9a-f]{64}', path.name)) or
+                (path.parent == self.directory and path.name.startswith('.stage-'))):
+            raise ValueError('refusing deletion outside the plugin workspace')
+        if path.exists():
+            shutil.rmtree(path)
+
+    def install(self, package: bytes, *, known_channels: tuple[str, ...] | set[str]) -> dict:
+        require_coordinator()
+        if len(package) > 8 * 1024 * 1024:
+            raise ValueError('plugin package exceeds 8 MiB')
+        try:
+            archive = zipfile.ZipFile(io.BytesIO(package))
+        except zipfile.BadZipFile:
+            raise ValueError('invalid plugin ZIP package') from None
+        with archive:
+            entries = _validate_archive_entries(archive)
+            manifest = ActivityManifest.model_validate_json(archive.read('plugin.json'))
+            if manifest.channel_id not in known_channels:
+                raise ValueError('unsupported activity channel plugin')
+            if self.store.rows('SELECT id FROM activity_plugins WHERE id=?', (manifest.id,)):
+                raise Conflict('activity plugin already installed; remove it before installing another version')
+            for existing in self.store.rows('SELECT manifest FROM activity_plugins'):
+                if ActivityManifest.model_validate_json(existing['manifest']).channel_id == manifest.channel_id:
+                    raise Conflict('activity channel already installed')
+            digest = hashlib.sha256(package).hexdigest()
+            folder = self._package_path(digest)
+            stage = Path(tempfile.mkdtemp(prefix='.stage-', dir=self.directory))
+            created = False
+            try:
+                for entry in entries:
+                    target = stage.joinpath(*entry.filename.rstrip('/').split('/'))
+                    if entry.is_dir():
+                        target.mkdir(parents=True, exist_ok=True)
+                    else:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_bytes(archive.read(entry))
+                if not folder.exists():
+                    stage.replace(folder)
+                    created = True
+                with self.store.transaction() as db:
+                    db.execute('INSERT INTO activity_plugins(id,manifest,digest) VALUES(?,?,?)',
+                        (manifest.id, manifest.model_dump_json(), digest))
+            except BaseException:
+                if created:
+                    self._safe_remove(folder)
+                raise
+            finally:
+                self._safe_remove(stage)
+        return self._public(self._record(manifest.id))
+
+    def uninstall(self, pid: str, *, expected_revision: int) -> dict:
+        require_coordinator()
+        row = self._record(pid, expected_revision)
+        removed = self._public(row)
+        with self.store.transaction() as db:
+            db.execute('DELETE FROM activity_plugins WHERE id=?', (pid,))
+        if not self.store.rows('SELECT id FROM activity_plugins WHERE digest=?', (row['digest'],)):
+            self._safe_remove(self._package_path(row['digest']))
+        return removed

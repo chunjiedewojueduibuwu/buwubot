@@ -40,7 +40,7 @@
 | `src/buwubot/web/` | 原生管理端前端（`index.html`、`app.js`、`app.css`、`icon.svg`） |
 | `scripts/Manage-BuwuBot.ps1` | Windows 安装、启动、停止、状态与自启管理脚本（配合根目录 `Install.cmd` / `Start.cmd` / `Stop.cmd` / `Status.cmd`） |
 | `mock/` | 无 `LOCAL_DATA_DIR` 时的中性默认配置占位 |
-| `skill_packages/` | 内置技能插件源码（`bilibili_video`、`web_search`） |
+| `plugins/` | 内置插件源码（`skills/` 技能插件：`bilibili_video`、`web_search`、`dice`；`activities/` 活动插件：`qq`） |
 | `tests/` | 完整单元与集成测试套件（含 `test_public_defaults.py`、`test_site_config.py`） |
 
 ## 4. 近期重要架构与功能基线

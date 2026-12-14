@@ -1,0 +1,68 @@
+{
+  "format_version": 1,
+  "kind": "skill",
+  "id": "dice",
+  "name": "群内骰娘",
+  "version": "1.0.0",
+  "description": "支持 .r / .rd / .ra / .rh 标准指令直接掷骰回复（断线不补回），同时保留自然语言聊天调用掷骰。",
+  "entrypoint": "main.py",
+  "tools": [
+    {
+      "name": "roll_dice",
+      "description": "当用户用自然语言请求投骰子、抽随机点数或做属性检定时调用，生成真随机掷骰结果。支持 NdM、加减修正（如 3d6+2）、多轮（如 3#1d20）、取高低（如 4d6k3）和百面检定（传入 target）。",
+      "input": {
+        "type": "object",
+        "properties": {
+          "expression": {
+            "type": "string",
+            "maxLength": 120
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 120
+          },
+          "target": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  ],
+  "commands": [
+    {
+      "name": "dice_command",
+      "prefixes": [".rd", "。rd", ".ra", "。ra", ".rh", "。rh", ".r", "。r"],
+      "description": "标准掷骰与检定指令（.r / .rd / .ra / .rh）",
+      "direct_reply": true
+    }
+  ],
+  "settings": [
+    {
+      "name": "default_sides",
+      "label": "默认骰面数（如 100 或 20）",
+      "type": "integer",
+      "default": 100
+    },
+    {
+      "name": "max_dice_count",
+      "label": "单次最多骰子数（1至500）",
+      "type": "integer",
+      "default": 100
+    },
+    {
+      "name": "max_dice_sides",
+      "label": "单颗骰子最大面数（2至100000）",
+      "type": "integer",
+      "default": 10000
+    },
+    {
+      "name": "max_rounds",
+      "label": "多轮掷骰上限（1至20）",
+      "type": "integer",
+      "default": 10
+    }
+  ]
+}

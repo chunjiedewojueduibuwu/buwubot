@@ -60,18 +60,24 @@ class ChannelRegistry:
         self._instances[name] = instance
         return instance
 
-    def manifests(self, settings: Settings) -> list[dict]:
+    def manifests(self, settings: Settings, *, installed: dict[str, dict] | None = None) -> list[dict]:
         items = []
         for name, factory in self._factories.items():
             manifest = getattr(factory, "management", {})
             instance = self._instances.get(name)
             enabled = getattr(settings, manifest.get("enabled_setting", ""), False)
-            items.append({"id": name, "name": manifest.get("name", name), "kind": "activity",
+            meta = installed.get(name) if installed is not None else None
+            is_installed = True if installed is None else (meta is not None)
+            entry = {"id": name, "name": manifest.get("name", name), "kind": "activity",
                 "page_id": name, "description": manifest.get("description", ""),
-                "installed": True, "enabled": enabled is True,
-                "connected": bool(instance and instance.connected),
+                "installed": is_installed, "enabled": (enabled is True) and is_installed,
+                "connected": bool(instance and instance.connected and is_installed),
                 "capabilities": sorted(getattr(factory, "capabilities", ())),
-                "settings_sections": deepcopy(manifest.get("settings_sections", []))})
+                "settings_sections": deepcopy(manifest.get("settings_sections", []))}
+            if meta is not None:
+                entry["version"] = meta["version"]
+                entry["revision"] = meta["revision"]
+            items.append(entry)
         return items
 
     def configuration_fields(self, name: str) -> frozenset[str]:

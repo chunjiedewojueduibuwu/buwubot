@@ -1,0 +1,141 @@
+import asyncio
+import importlib.util
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from fastapi.testclient import TestClient
+from test_engine import build
+
+from buwubot.app import create_app
+from buwubot.skill_plugins import SkillPlugins
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_packager():
+    spec = importlib.util.spec_from_file_location('package_skills', ROOT / 'scripts/package_skills.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _load_dice_module():
+    spec = importlib.util.spec_from_file_location('dice_plugin', ROOT / 'plugins/skills/dice/main.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_dice_commands_and_tool_outputs():
+    dice = _load_dice_module()
+    res = dice.handle_command({'prefix': '.r', 'args_text': '3d6+2 力量'})
+    assert res['handled'] and '掷骰（力量）3d6+2' in res['reply']
+
+    res_rd = dice.handle_command({'prefix': '.rd', 'args_text': '20'})
+    assert res_rd['handled'] and '1d20 =' in res_rd['reply']
+
+    res_multi = dice.handle_command({'prefix': '.r', 'args_text': '3#1d20'})
+    assert res_multi['handled'] and '第3次' in res_multi['reply']
+
+    res_ra = dice.handle_command({'prefix': '.ra', 'args_text': '侦查 60'})
+    assert res_ra['handled'] and '侦查检定 1d100 =' in res_ra['reply'] and '/60（' in res_ra['reply']
+
+    res_rh = dice.handle_command({'prefix': '.rh', 'args_text': '1d100', 'sender_name': '测试员', 'is_group': True})
+    assert res_rh['handled'] and '暗骰' in res_rh['reply'] and '1d100 =' in res_rh['private_reply']
+
+    tool_res = dice.handle_tool({'arguments': {'expression': '4d6k3', 'reason': '属性'}})
+    assert tool_res['state'] == 'succeeded' and '4d6k3' in tool_res['message']
+
+    check_res = dice.handle_tool({'arguments': {'target': 50, 'reason': '闪避'}})
+    assert check_res['state'] == 'succeeded' and '闪避检定' in check_res['message']
+
+
+async def test_dice_direct_reply_live_only_and_skips_offline_or_backfill(tmp_path):
+    packager = _load_packager()
+    dice_zip = next(p for p in packager.package_skills(ROOT, tmp_path / 'dist') if p.name.startswith('dice-'))
+    now = datetime(2026, 12, 14, 18, 0, tzinfo=ZoneInfo('Asia/Shanghai'))
+    store, engine, qq, _ = build(tmp_path, lambda: now)
+    plugins = SkillPlugins(store, engine.tools, tmp_path / 'skills', media=engine.media)
+    engine.skill_plugins = plugins
+    try:
+        installed = await engine.coordinator.commit(lambda: plugins.install(dice_zip.read_bytes()))
+        await engine.coordinator.commit(
+            lambda: plugins.set_enabled('dice', True, expected_revision=installed['revision'])
+        )
+        # Non-matching English extension should not trigger
+        assert plugins.match_command('.readme 1d100') is None
+        assert plugins.match_command('.r 1d100') is not None
+        assert plugins.match_command('。rd') is not None
+
+        # 1. Historical backfill message must NOT direct-reply and must NOT enqueue scan
+        engine.ingest({
+            'post_type': 'message', 'message_type': 'group', 'group_id': 123,
+            'self_id': 11, 'user_id': 22, 'message_id': 10, 'time': now.timestamp() - 10,
+            'message': [{'type': 'text', 'data': {'text': '.r 1d100'}}],
+        }, historical=True)
+        await asyncio.sleep(0.05)
+        assert not qq.sent
+        engine._enqueue_conversation('123')
+        assert not store.rows("SELECT id FROM jobs WHERE kind='scan'")
+
+        # 2. Disconnected live message must NOT reply or enqueue retry
+        qq.connected = False
+        engine.ingest({
+            'post_type': 'message', 'message_type': 'group', 'group_id': 123,
+            'self_id': 11, 'user_id': 22, 'message_id': 11, 'time': now.timestamp(),
+            'message': [{'type': 'text', 'data': {'text': '.r 1d20'}}],
+        })
+        await asyncio.sleep(0.05)
+        assert not qq.sent
+        assert not store.rows("SELECT id FROM jobs WHERE kind='scan'")
+
+        # 3. Connected live message replies immediately without creating a scan job
+        qq.connected = True
+        engine.ingest({
+            'post_type': 'message', 'message_type': 'group', 'group_id': 123,
+            'self_id': 11, 'user_id': 22, 'message_id': 12, 'time': now.timestamp(),
+            'message': [{'type': 'text', 'data': {'text': '.r 1d100 运气'}}],
+        })
+        if engine._direct_command_tasks:
+            await asyncio.gather(*list(engine._direct_command_tasks))
+        assert len(qq.sent) == 1
+        assert '🎲 掷骰（运气）1d100 =' in qq.sent[0][1][0]['data']['text']
+        engine._enqueue_conversation('123')
+        assert not store.rows("SELECT id FROM jobs WHERE kind='scan'")
+    finally:
+        await engine.close()
+        store.close()
+
+
+def test_activity_plugin_install_toggle_and_uninstall_lifecycle(tmp_path):
+    packager = _load_packager()
+    qq_zip = packager.package_activities(ROOT, tmp_path / 'dist')[0]
+    with TestClient(create_app(tmp_path, run_bot=False), base_url='http://127.0.0.1:8765') as client:
+        # Fresh install: no activity plugins installed yet
+        assert client.get('/api/activity-plugins').json()['items'] == []
+        qq_item = client.get('/api/plugins').json()['items'][0]
+        assert qq_item['id'] == 'qq' and not qq_item['installed']
+
+        # Install QQ activity plugin
+        resp = client.post('/api/activity-plugins/install', content=qq_zip.read_bytes(),
+                           headers={'Content-Type': 'application/zip'})
+        assert resp.status_code == 200
+        installed = resp.json()
+        assert installed['id'] == 'qq' and installed['revision'] == 1
+
+        # Now visible in /api/activity-plugins and installed=True in /api/plugins
+        listed = client.get('/api/activity-plugins').json()['items']
+        assert len(listed) == 1 and listed[0]['id'] == 'qq' and listed[0]['installed']
+        assert client.get('/api/plugins').json()['items'][0]['installed']
+
+        # Toggle enabled
+        toggled = client.patch('/api/activity-plugins/qq/enabled',
+                               json={'revision': 1, 'enabled': True})
+        assert toggled.status_code == 200 and toggled.json()['enabled']
+
+        # Uninstall
+        removed = client.request('DELETE', '/api/activity-plugins/qq?revision=1', json={})
+        assert removed.status_code == 200
+        assert client.get('/api/activity-plugins').json()['items'] == []
+        assert not client.get('/api/plugins').json()['items'][0]['installed']

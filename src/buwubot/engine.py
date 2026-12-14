@@ -133,9 +133,12 @@ def validation_detail(exc):
 class BotEngine:
     def __init__(self, store, coordinator: Coordinator, memory, media, stickers, tools,
                  data_dir: Path, *, clock=None, boot_time: datetime | None = None,
-                 channels: ChannelRegistry | None = None):
+                 channels: ChannelRegistry | None = None,
+                 skill_plugins=None, activity_plugins=None):
         self.store, self.coordinator = store, coordinator
         self.memory, self.media, self.stickers, self.tools = memory, media, stickers, tools
+        self.skill_plugins = skill_plugins
+        self.activity_plugins = activity_plugins
         self.coordinator.draft_fingerprint = self.draft_fingerprint
         self.directory = Path(data_dir)
         self._qq_recovery = SnowLumaRecovery(self.directory)
@@ -158,6 +161,8 @@ class BotEngine:
         self._tool_pause_until = 0.0
         self._tasks = []
         self._workers = []
+        self._direct_command_tasks: set[asyncio.Task] = set()
+        self._direct_handled_ids: set[str] = set()
         self._memory_prefetch = None
         self._reader = None
         self._index_start = None
@@ -179,8 +184,11 @@ class BotEngine:
         self.tools.register('qq_operation', QQOperations(store, coordinator, media,
             lambda: self.qq, lambda: self.settings, allowed=self.qq_allowed),
             description=QQ_OPERATION_DESCRIPTION, input_schema=QQ_OPERATION_SCHEMA)
-        if not self.settings.qq_enabled:
+        if not (self.settings.qq_enabled and self.activity_installed("qq")):
             self.tools.disable('qq_operation')
+
+    def activity_installed(self, channel_id: str) -> bool:
+        return True if self.activity_plugins is None else self.activity_plugins.is_installed(channel_id)
 
     def allowed(self) -> bool:
         return (not self._stopping and not self.configuration_changed.is_set()
@@ -190,11 +198,11 @@ class BotEngine:
         return Schedule(self.settings).evaluate(self.clock(), self.boot_time).allowed
 
     def qq_allowed(self) -> bool:
-        return self.allowed() and self.settings.qq_enabled
+        return self.allowed() and self.settings.qq_enabled and self.activity_installed("qq")
 
     def channel_allowed(self, key) -> bool:
         is_qq = not key or ConversationRef.from_key(key).channel_id == "qq"
-        return self.allowed() and (not is_qq or self.settings.qq_enabled)
+        return self.allowed() and (not is_qq or (self.settings.qq_enabled and self.activity_installed("qq")))
 
     def status(self) -> dict:
         ready = self.settings.ready
@@ -203,8 +211,10 @@ class BotEngine:
                          "active" if self.clock().timestamp() - self.store.get_state("last_spoke", 0)
                          < self.settings.inactive_after_seconds else "sleeping"),
                 "last_heartbeat": self._last_heartbeat,
-                "qq_mode": "paused" if not self.settings.qq_enabled else "night_pause" if not self.schedule_allowed() else "available",
-                "qq_connected": bool(self.qq and self.qq.connected), "qq_error": self._qq_error,
+                "qq_mode": ("uninstalled" if not self.activity_installed("qq")
+                            else "paused" if not self.settings.qq_enabled
+                            else "night_pause" if not self.schedule_allowed() else "available"),
+                "qq_connected": bool(self.qq and self.qq.connected and self.activity_installed("qq")), "qq_error": self._qq_error,
                 "model_state": getattr(self.models, "status", "unchecked"),
                 "embedding": emb,
                 "embedding_loaded": bool(emb["loaded"]),
@@ -305,7 +315,7 @@ class BotEngine:
         self._scope_services.clear()
         self.qq = self.channels.create("qq", self.settings)
         self._image_download_lanes.clear()
-        if self.settings.qq_enabled:
+        if self.settings.qq_enabled and self.activity_installed("qq"):
             self.tools.enable('qq_operation')
         else:
             self.tools.disable('qq_operation')
@@ -467,11 +477,12 @@ class BotEngine:
             self.learning.pause("运行停止")
         if self.index and isinstance(self.index.encoder, LocalEncoder):
             self.index.encoder.close()
-        tasks = [*self._tasks, *self._workers, self._reader, self._memory_prefetch]
+        tasks = [*self._tasks, *self._workers, *self._direct_command_tasks, self._reader, self._memory_prefetch]
         for task in tasks:
             if task:
                 task.cancel()
         await asyncio.gather(*(task for task in tasks if task), return_exceptions=True)
+        self._direct_command_tasks.clear()
         if self._index_start:
             await asyncio.gather(self._index_start, return_exceptions=True)
         if self.index:
@@ -496,6 +507,24 @@ class BotEngine:
                 return None
         message = self.memory.archive.accept(event, self.settings)
         if message:
+            if (not message.recalled and message.user_id != self.settings.self_id
+                    and self.skill_plugins is not None):
+                match = self.skill_plugins.match_command(message.text)
+                if match is not None:
+                    self._direct_handled_ids.add(message.id)
+                    if len(self._direct_handled_ids) > 512:
+                        self._direct_handled_ids.pop()
+                    fresh = not historical and abs(self.clock().timestamp() - message.time) <= 60
+                    if fresh and self.qq is not None and self.qq_allowed() and getattr(self.qq, 'connected', True):
+                        try:
+                            loop = asyncio.get_running_loop()
+                        except RuntimeError:
+                            loop = None
+                        if loop is not None:
+                            task = loop.create_task(self._run_direct_command(message, match))
+                            self._direct_command_tasks.add(task)
+                            task.add_done_callback(self._direct_command_tasks.discard)
+                    return message
             quoted = any(part.get('type') == 'reply' and part.get('data', {}).get('id') is not None
                          for part in message.segments)
             if (quoted or self._message_chat_priority(message, self.settings) < CHAT_PRIORITY) and (
@@ -515,6 +544,53 @@ class BotEngine:
                                        dedupe_key=f"image:{message.id}:{position}", priority=BACKGROUND_PRIORITY,
                                        source_time=message.time)
         return message
+
+    async def _run_direct_command(self, message: Message, match: dict):
+        if not self.qq_allowed() or self._stopping or self.qq is None or not getattr(self.qq, 'connected', True):
+            return
+        try:
+            ref = ConversationRef.from_key(message.group_id)
+            result = await self.skill_plugins.run_command(
+                match,
+                text=message.text,
+                sender_name=message.display_name or message.nickname or message.user_id,
+                user_id=message.user_id,
+                group_id=message.group_id,
+                is_group=ref.kind == 'group',
+            )
+            if not result.get('handled') or not result.get('reply'):
+                return
+            if not self.qq_allowed() or self._stopping or self.qq is None or not getattr(self.qq, 'connected', True):
+                return
+            segments = [{'type': 'text', 'data': {'text': result['reply']}}]
+            sent_id = await self.qq.send(message.group_id, segments, reply_id=message.message_id)
+            now = self.clock().timestamp()
+            own_id = f'{message.group_id}:id:{sent_id}' if sent_id else f'direct:{message.id}'
+            self.memory.archive.accept(
+                Message(
+                    id=own_id,
+                    message_id=str(sent_id or ''),
+                    group_id=message.group_id,
+                    user_id=self.settings.self_id or 'self',
+                    self_id=self.settings.self_id or 'self',
+                    time=now,
+                    nickname=self.settings.persona_name,
+                    display_name=self.settings.persona_name,
+                    text=result['reply'],
+                    segments=segments,
+                ),
+                self.settings,
+            )
+            self.store.event('command', f'直通指令回复：{match["plugin_id"]}',
+                             {'group_id': message.group_id, 'message_id': message.message_id})
+            if result.get('private_reply') and message.user_id:
+                try:
+                    private_key = ConversationRef('private', message.user_id).storage_key
+                    await self.qq.send(private_key, [{'type': 'text', 'data': {'text': result['private_reply']}}])
+                except ChannelError:
+                    pass
+        except (ChannelError, TimeoutError, ValueError, TypeError, OSError) as exc:
+            self.store.event('command', f'直通指令跳过：{str(exc)[:160]}', {'plugin_id': match['plugin_id']})
 
     def _message_chat_priority(self, message, settings):
         if message.recalled or message.user_id == settings.self_id:
@@ -811,14 +887,20 @@ class BotEngine:
     def _enqueue_conversation(self, key):
         messages, cursor = self._unprocessed("chat", key)
         if messages:
-            memory, _ = self.services_for(key)
-            token = hashlib.sha256("|".join(m.id for m in messages).encode()).hexdigest()
-            self.queue.enqueue("scan", {"group_id": key,
-                                         "persona_id": self.settings.persona_id,
-                                         "messages": [vars(m) for m in messages]},
-                               dedupe_key="scan:" + token,
-                               priority=self._chat_priority(messages, memory.settings),
-                               source_time=min(m.time for m in messages))
+            if self._direct_handled_ids:
+                filtered = [m for m in messages if m.id not in self._direct_handled_ids]
+                for m in messages:
+                    self._direct_handled_ids.discard(m.id)
+                messages = filtered
+            if messages:
+                memory, _ = self.services_for(key)
+                token = hashlib.sha256("|".join(m.id for m in messages).encode()).hexdigest()
+                self.queue.enqueue("scan", {"group_id": key,
+                                             "persona_id": self.settings.persona_id,
+                                             "messages": [vars(m) for m in messages]},
+                                   dedupe_key="scan:" + token,
+                                   priority=self._chat_priority(messages, memory.settings),
+                                   source_time=min(m.time for m in messages))
             self.store.set_state(f"chat_cursor:{key}", cursor)
         messages, cursor = self._unprocessed("memory", key)
         if messages:

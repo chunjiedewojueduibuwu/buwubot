@@ -9,7 +9,7 @@ import pytest
 
 @pytest.fixture
 def worker():
-    path = Path(__file__).parents[1] / 'skill_packages/bilibili_video/asr_worker.py'
+    path = Path(__file__).parents[1] / 'plugins/skills/bilibili_video/asr_worker.py'
     spec = importlib.util.spec_from_file_location('video_asr_worker', path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

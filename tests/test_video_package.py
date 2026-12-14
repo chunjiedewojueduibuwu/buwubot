@@ -11,7 +11,7 @@ URL = 'https://www.bilibili.com/video/BV1234567890/'
 
 @pytest.fixture
 def plugin():
-    path = Path(__file__).parents[1] / 'skill_packages/bilibili_video/main.py'
+    path = Path(__file__).parents[1] / 'plugins/skills/bilibili_video/main.py'
     spec = importlib.util.spec_from_file_location('video_package', path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

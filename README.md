@@ -115,8 +115,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Manage-BuwuBot.ps1
 
 脚本会在 `dist/` 下生成 `dist/web_search-1.0.2.zip` 与 `dist/bilibili_video-1.2.2.zip`。打开管理页 **`技能插件`** 上传安装（单包上限 8 MiB），安装后默认停用，核对插件设置后再手动启用：
 
-- [搜索与网页读取](skill_packages/web_search/README.md)：基于公开搜索 RSS 与静态网页提取，无需搜索密钥；不支持需要登录、验证码、动态渲染或 PDF 的页面。
-- [B 站视频读取](skill_packages/bilibili_video/README.md)：需自行安装 FFmpeg 并确保 `ffmpeg` 和 `ffprobe` 位于服务运行环境的 `PATH` 中。插件按 1 fps 时序拼图截取画面交由辅助模型理解；如需同时转写音轨语音，须先执行独立语音环境准备脚本：
+- [搜索与网页读取](plugins/skills/web_search/README.md)：基于公开搜索 RSS 与静态网页提取，无需搜索密钥；不支持需要登录、验证码、动态渲染或 PDF 的页面。
+- [B 站视频读取](plugins/skills/bilibili_video/README.md)：需自行安装 FFmpeg 并确保 `ffmpeg` 和 `ffprobe` 位于服务运行环境的 `PATH` 中。插件按 1 fps 时序拼图截取画面交由辅助模型理解；如需同时转写音轨语音，须先执行独立语音环境准备脚本：
+- [群内骰娘](plugins/skills/dice/README.md)：支持 `.r` / `.rd` / `.ra` / `.rh` 等标准指令实时直通回复（断线不补回），并支持自然语言聊天调用掷骰。
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Prepare-VideoAudio.ps1

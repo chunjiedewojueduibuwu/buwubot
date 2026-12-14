@@ -68,7 +68,7 @@ async def test_mismatched_video_material_cannot_enter_learning(change):
 
 def test_video_package_contract_exists_and_does_not_offer_comments():
     from pathlib import Path
-    root = Path(__file__).parents[1] / 'skill_packages' / 'bilibili_video'
+    root = Path(__file__).parents[1] / 'plugins' / 'skills' / 'bilibili_video'
     manifest = json.loads((root / 'plugin.json').read_text(encoding='utf-8'))
     assert {tool['name'] for tool in manifest['tools']} == {'video_read', 'video_discover', 'video_summarize'}
     assert next(tool for tool in manifest['tools'] if tool['name'] == 'video_summarize')['continuation']

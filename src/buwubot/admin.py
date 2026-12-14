@@ -245,12 +245,64 @@ def register_admin(app: FastAPI):
         await skill_change(state,lambda:state.skill_plugins.uninstall(pid,expected_revision=revision))
         return {'removed':True}
 
+    @app.get('/api/activity-plugins')
+    def activity_plugins(request: Request):
+        state = request.app.state
+        cfg, _ = state.store.settings()
+        registry = state.bot.channels if state.bot else builtin_channels()
+        installed = state.activity_plugins.installed_map()
+        items = [item for item in registry.manifests(cfg, installed=installed) if item['installed']]
+        return {'items': items}
+
+    @app.post('/api/activity-plugins/install')
+    async def install_activity(request: Request):
+        content = bytearray()
+        async for chunk in request.stream():
+            if len(content) + len(chunk) > 8 * 1024 * 1024:
+                raise HTTPException(413, '插件包不能超过 8 MiB')
+            content.extend(chunk)
+        state = request.app.state
+        registry = state.bot.channels if state.bot else builtin_channels()
+        installed = await skill_change(state, lambda: state.activity_plugins.install(
+            bytes(content), known_channels=registry.names))
+        if state.bot:
+            state.bot.configuration_changed.set()
+        return installed
+
+    @app.patch('/api/activity-plugins/{pid}/enabled')
+    async def activity_enabled(pid: str, body: SkillEnabled, request: Request):
+        state = request.app.state
+        registry = state.bot.channels if state.bot else builtin_channels()
+        installed = state.activity_plugins.installed_map()
+        if pid not in installed:
+            raise HTTPException(404, '活动插件未安装')
+        if installed[pid]['revision'] != body.revision:
+            raise HTTPException(409, '插件状态已更新，请刷新后重试')
+        factory = registry._factories.get(pid)
+        setting_key = getattr(factory, 'management', {}).get('enabled_setting', '')
+        if not setting_key:
+            raise HTTPException(422, '此活动插件不支持开关')
+        _, cfg_rev = state.store.settings()
+        await patch_config(request, ConfigPatch(revision=cfg_rev, changes={setting_key: body.enabled}))
+        cfg, _ = state.store.settings()
+        item = next(p for p in registry.manifests(cfg, installed=state.activity_plugins.installed_map()) if p['id'] == pid)
+        return item
+
+    @app.delete('/api/activity-plugins/{pid}')
+    async def uninstall_activity(pid: str, request: Request, revision: int = Query(ge=1)):
+        state = request.app.state
+        await skill_change(state, lambda: state.activity_plugins.uninstall(pid, expected_revision=revision))
+        if state.bot:
+            state.bot.configuration_changed.set()
+        return {'removed': True}
+
     @app.get("/api/plugins")
     def plugins(request: Request):
         state = request.app.state
         cfg, _ = state.store.settings()
         registry = state.bot.channels if state.bot else builtin_channels()
-        return {"items": registry.manifests(cfg),
+        installed = state.activity_plugins.installed_map() if getattr(state, 'activity_plugins', None) else None
+        return {"items": registry.manifests(cfg, installed=installed),
                 "available_tools": [{"id": "search", "name": "网页搜索", "installed": False},
                 {"id": "video", "name": "视频读取", "installed": False},
                 {"id": "drawing", "name": "绘图", "installed": False}]}

@@ -66,7 +66,7 @@ async def evaluate(args):
             package = io.BytesIO()
             with zipfile.ZipFile(package, 'w', zipfile.ZIP_DEFLATED) as archive:
                 for name in ('plugin.json', 'main.py'):
-                    archive.write(root / 'skill_packages/bilibili_video' / name, name)
+                    archive.write(root / 'plugins/skills/bilibili_video' / name, name)
             item = await coordinator.commit(lambda:manager.install(package.getvalue()))
         if not item['enabled']:
             await coordinator.commit(lambda:manager.set_enabled('bilibili_video', True,

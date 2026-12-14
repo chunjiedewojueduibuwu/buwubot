@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-SPEC=importlib.util.spec_from_file_location("web_search_package",Path(__file__).parents[1]/"skill_packages/web_search/main.py")
+SPEC=importlib.util.spec_from_file_location("web_search_package",Path(__file__).parents[1]/"plugins/skills/web_search/main.py")
 web=importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(web)
 
@@ -314,7 +314,7 @@ async def test_real_package_lifecycle_and_isolated_process_protocol(tmp_path):
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, 'w') as bundle:
         for filename in ('main.py', 'plugin.json'):
-            bundle.write(Path(__file__).parents[1] / 'skill_packages/web_search' / filename, filename)
+            bundle.write(Path(__file__).parents[1] / 'plugins/skills/web_search' / filename, filename)
     store = Store(tmp_path / 'plugin.db')
     tools = ToolRegistry()
     manager = SkillPlugins(store, tools, tmp_path / 'skills')

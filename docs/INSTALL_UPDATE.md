@@ -112,7 +112,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Manage-BuwuBot.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Prepare-VideoAudio.ps1
 ```
 
-脚本会在源码目录下建立 `runtime\video-asr` 独立环境、安装固定版本 `faster-whisper==1.2.1` 并下载 `Systran/faster-whisper-tiny` 模型，完成后输出 Python 路径与模型目录。将两项路径填入视频插件设置即可启用语音转写；插件运行时只加载本地权重，不会在聊天过程中自动联网下载模型。若未准备语音环境，请先在插件设置中关闭 `读取音轨语音`。详细参数见[视频插件说明](../skill_packages/bilibili_video/README.md)。
+脚本会在源码目录下建立 `runtime\video-asr` 独立环境、安装固定版本 `faster-whisper==1.2.1` 并下载 `Systran/faster-whisper-tiny` 模型，完成后输出 Python 路径与模型目录。将两项路径填入视频插件设置即可启用语音转写；插件运行时只加载本地权重，不会在聊天过程中自动联网下载模型。若未准备语音环境，请先在插件设置中关闭 `读取音轨语音`。详细参数见[视频插件说明](../plugins/skills/bilibili_video/README.md)。
 
 ## 升级、数据迁移与回退
 

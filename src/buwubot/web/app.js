@@ -26,7 +26,7 @@ const pages = {
   memories: ["记忆", ""],
   "memory-settings": ["记忆设置", ""],
   stickers: ["表情包", ""],
-  plugins: ["技能插件", ""],
+  plugins: ["插件", ""],
   "activity-qq": ["QQ 聊天", ""],
   retrieval: ["记忆检索", ""],
   records: ["运行记录", ""],
@@ -325,35 +325,85 @@ function channelNotice() {
   return document.createDocumentFragment();
 }
 async function loadPlugins() {
-  const skills = await api("skill-plugins");
-  const installed = skills.items;
-  const file=h("input",{type:"file",name:"package",accept:".zip,application/zip",required:true});
-  const upload=h("form",{class:"filter-bar",onSubmit:event=>{
-    event.preventDefault(); run(async()=>{
-      const selected=file.files[0];
-      if(!selected)throw new Error("请先选择插件包。");
-      if(selected.size>8*1024*1024)throw new Error("插件包大小不能超过 8 兆。");
-      const response=await fetch("/api/skill-plugins/install",{method:"POST",credentials:"same-origin",
-        headers:{"Content-Type":"application/zip"},body:selected});
-      const result=await response.json();
-      if(!response.ok)throw new Error(typeof result.detail==="string"?result.detail:"插件包安装失败，请核对文件。");
-      await loadPlugins();notify("插件已安装，默认停用。确认设置后可启用。");
-    },event.submitter);
-  }},h("label",{class:"field"},"选择插件包",file),h("button",{type:"submit"},"安装"));
-  const cards=installed.map(item=>panel(
-    h("div",{class:"panel-heading"},h("h2",{},item.name),h("span",{class:"badge"},item.error?"载入异常":item.enabled?"已启用":"已停用")),
-    h("p",{class:"hint"},`版本 ${item.version}`),
-    item.error?h("p",{class:"hint"},formatError(item.error)):null,
-    h("div",{class:"item-actions"},button(item.enabled?"停用":"启用",async()=>{
-      await api(`skill-plugins/${encodeURIComponent(item.id)}/enabled`,"PATCH",{revision:item.revision,enabled:!item.enabled});
-      await loadPlugins();notify(item.enabled?"技能已停用。":"技能已启用。");
-    }),item.settings.length?button("设置",()=>skillSettingsEditor(item)):null,
-    button("移除",()=>showEditor("移除技能",[
-      h("p",{},`确定移除“${item.name}”？`)],
-      ()=>api(`skill-plugins/${encodeURIComponent(item.id)}?revision=${item.revision}`,"DELETE",{}),"确认移除"),"danger"))));
-  $("#content").replaceChildren(h("div",{class:"section-heading"},h("h2",{},"已安装技能")),
-    panel(upload),
-    ...(cards.length?cards:[empty("暂无已安装的技能插件。")]));
+  const [skills, activities] = await Promise.all([api("skill-plugins"), api("activity-plugins")]);
+  const installedSkills = skills.items;
+  const installedActivities = activities.items;
+
+  const skillFile = h("input", {type:"file", name:"package", accept:".zip,application/zip", required:true});
+  const skillUpload = h("form", {class:"filter-bar", onSubmit:event => {
+    event.preventDefault(); run(async () => {
+      const selected = skillFile.files[0];
+      if (!selected) throw new Error("请先选择技能插件包。");
+      if (selected.size > 8 * 1024 * 1024) throw new Error("插件包大小不能超过 8 兆。");
+      const response = await fetch("/api/skill-plugins/install", {method:"POST", credentials:"same-origin",
+        headers:{"Content-Type":"application/zip"}, body:selected});
+      const result = await response.json();
+      if (!response.ok) throw new Error(typeof result.detail === "string" ? result.detail : "技能插件包安装失败，请核对文件。");
+      await loadPlugins(); notify("技能插件已安装，默认停用。确认设置后可启用。");
+    }, event.submitter);
+  }}, h("label", {class:"field"}, "选择技能插件包", skillFile), h("button", {type:"submit"}, "安装"));
+
+  const skillCards = installedSkills.map(item => panel(
+    h("div", {class:"panel-heading"},
+      h("h2", {}, item.name),
+      h("span", {class:"badge"}, item.error ? "载入异常" : item.enabled ? "已启用" : "已停用")),
+    h("p", {class:"hint"}, `版本 ${item.version}${item.commands?.length ? " · 支持直通指令" : ""}`),
+    item.description ? h("p", {class:"hint"}, item.description) : null,
+    item.error ? h("p", {class:"hint"}, formatError(item.error)) : null,
+    h("div", {class:"item-actions"},
+      button(item.enabled ? "停用" : "启用", async () => {
+        await api(`skill-plugins/${encodeURIComponent(item.id)}/enabled`, "PATCH", {revision:item.revision, enabled:!item.enabled});
+        await loadPlugins(); notify(item.enabled ? "技能插件已停用。" : "技能插件已启用。");
+      }),
+      item.settings.length ? button("设置", () => skillSettingsEditor(item)) : null,
+      button("移除", () => showEditor("移除技能插件", [
+        h("p", {}, `确定移除“${item.name}”？`)],
+        () => api(`skill-plugins/${encodeURIComponent(item.id)}?revision=${item.revision}`, "DELETE", {}), "确认移除"), "danger"))));
+
+  const activityFile = h("input", {type:"file", name:"package", accept:".zip,application/zip", required:true});
+  const activityUpload = h("form", {class:"filter-bar", onSubmit:event => {
+    event.preventDefault(); run(async () => {
+      const selected = activityFile.files[0];
+      if (!selected) throw new Error("请先选择活动插件包。");
+      if (selected.size > 8 * 1024 * 1024) throw new Error("插件包大小不能超过 8 兆。");
+      const response = await fetch("/api/activity-plugins/install", {method:"POST", credentials:"same-origin",
+        headers:{"Content-Type":"application/zip"}, body:selected});
+      const result = await response.json();
+      if (!response.ok) throw new Error(typeof result.detail === "string" ? result.detail : "活动插件包安装失败，请核对文件。");
+      await loadActivityNavigation(true);
+      await loadPlugins();
+      notify("活动插件已安装，左侧「活动范围」已更新。");
+    }, event.submitter);
+  }}, h("label", {class:"field"}, "选择活动插件包", activityFile), h("button", {type:"submit"}, "安装"));
+
+  const activityCards = installedActivities.map(item => panel(
+    h("div", {class:"panel-heading"},
+      h("h2", {}, item.name),
+      h("span", {class:"badge"}, item.enabled ? "已启用" : "已停用")),
+    h("p", {class:"hint"}, `版本 ${item.version || "1.0.0"}`),
+    item.description ? h("p", {class:"hint"}, item.description) : null,
+    h("div", {class:"item-actions"},
+      button(item.enabled ? "停用" : "启用", async () => {
+        await api(`activity-plugins/${encodeURIComponent(item.id)}/enabled`, "PATCH", {revision:item.revision, enabled:!item.enabled});
+        await loadActivityNavigation(true);
+        await refresh();
+        notify(item.enabled ? "活动插件已停用。" : "活动插件已启用。");
+      }),
+      button("活动范围", () => { location.hash = "#activity-" + item.page_id; }),
+      button("移除", () => showEditor("移除活动插件", [
+        h("p", {}, `确定移除“${item.name}”？移除后会隐藏对应的活动范围界面并断开连接，历史记录和记忆仍会保留。`)],
+        async () => {
+          await api(`activity-plugins/${encodeURIComponent(item.id)}?revision=${item.revision}`, "DELETE", {});
+          await loadActivityNavigation(true);
+        }, "确认移除"), "danger"))));
+
+  $("#content").replaceChildren(
+    h("div", {class:"section-heading"}, h("h2", {}, "技能插件")),
+    panel(skillUpload),
+    ...(skillCards.length ? skillCards : [empty("暂无已安装的技能插件。")]),
+    h("div", {class:"section-heading"}, h("h2", {}, "活动插件")),
+    panel(activityUpload),
+    ...(activityCards.length ? activityCards : [empty("暂无已安装的活动插件。")]));
 }
 function skillSettingsEditor(item) {
   const configured=new Set(item.secret_fields_set);
