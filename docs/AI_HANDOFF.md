@@ -21,7 +21,8 @@
    - 若**未设置 `LOCAL_DATA_DIR`**（即在本公开仓库内直接开发/测试），自动回退到 `mock/site-config.json` 与空默认配置（`runtime_enabled=False`、`qq_enabled=False`、`owner_id=""`、`persona=""`），默认进入安全等待配置状态，不连接外部 QQ 或模型网关。
 2. **严禁提交私有与环境内容**：
    - 不得在源码、测试、脚本或文档中硬编码真实 API Key、Token、密码、QQ 号/群号、真实个人昵称/人设、私有服务地址或本机绝对路径（如 `C:\Users\...`、`D:\tools\...`）。
-   - `.gitignore` 已拦截 `.env*`、密钥、`*.db*`、`data/`、`runtime/`、`.venv/`、模型权重与日志。
+   - `.gitignore` 已拦截 `.env*`、密钥、`*.db*`、`data/`、`/runtime`、`/models`、`.venv/`、模型权重与日志；本地大体积无隐私资源（`runtime/`、`models/`）可通过零复制目录联接（Junction）挂载至仓库根目录且不纳入版本控制。
+   - 协作边界：遇到必须依赖真实隐私数据才能完成的排查或整理任务时，应交给受信任的官方订阅代理处理，获取脱敏结果后再继续公开仓库开发。
 
 ## 3. 核心代码地图
 

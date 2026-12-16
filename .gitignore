@@ -1,6 +1,9 @@
 # Runtime & private data
 data/
+/runtime
 /runtime/
+/models
+/models/
 *.db
 *.db-shm
 *.db-wal
