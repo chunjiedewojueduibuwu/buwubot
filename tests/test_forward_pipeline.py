@@ -14,6 +14,30 @@ def forwarded_event(now, group=123):
             'message':[{'type':'forward','data':{'id':'received-forward'}}]}
 
 
+@pytest.mark.parametrize('state', ['failed_review', 'needs_attention', 'skipped_expired'])
+async def test_terminal_forward_images_do_not_leave_reply_polling(tmp_path, state):
+    now = datetime(2026,10,26,10,tzinfo=ZoneInfo('Asia/Shanghai'))
+    store,engine,qq,_ = build(tmp_path,lambda:now)
+    async def forwarded(*args):
+        return {'messages':[{'message':[{'type':'image','data':{'file':'fixture'}}]}]}
+    qq.forwarded = forwarded
+    try:
+        source = engine.ingest(forwarded_event(now))
+        await engine.process(engine.queue.claim(now.timestamp(),kinds=['forward']))
+        jid = engine.queue.enqueue('reply', {'group_id':'123','messages':[vars(source)],
+            'reply_id':source.message_id,'reply_source_id':source.id,'source_message_ids':[source.id]},
+            dedupe_key='blocked-forward',priority=0,source_time=now.timestamp())
+        with pytest.raises(WorkPaused):
+            await engine.process(engine.queue.get(jid))
+        batch = engine.queue.claim(now.timestamp(),kinds=['forward-images'])
+        engine.queue.finish(batch['id'],state)
+        await engine.process(engine.queue.get(jid))
+        assert engine.queue.get(jid)['state'] == state
+        assert not qq.sent
+    finally:
+        store.close()
+
+
 @pytest.mark.parametrize('quoted',[False,True])
 @pytest.mark.parametrize('count',[8,16,128])
 async def test_forward_reply_includes_all_images_in_node_order(tmp_path,quoted,count):

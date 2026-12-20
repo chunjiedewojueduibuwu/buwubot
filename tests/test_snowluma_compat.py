@@ -160,8 +160,10 @@ async def test_stale_snowluma_head_walks_forward_from_saved_group_message(tmp_pa
         return {'message_id': -n, 'message_seq': n, 'time': now.timestamp()-500+n,
                     'user_id': 22, 'message': [{"type": "text", "data": {"text": str(n)}}]}
 
+    directions = []
     async def handler(request):
         body = json.loads(request.content)
+        directions.append(body['reverse_order'])
         if body['reverse_order']:
             rows = [record(1)]
         else:
@@ -173,10 +175,13 @@ async def test_stale_snowluma_head_walks_forward_from_saved_group_message(tmp_pa
         engine.ingest(dict(record(1), post_type='message', message_type='group', group_id=123, self_id=11))
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             engine.qq = QQAdapter(engine.settings, client=client)
-            await engine._backfill()
+            heads, anchors = {}, engine._history_anchors()
+            await engine._backfill(heads, anchors)
             assert len(store.rows("SELECT id FROM messages")) == 244
-            await engine._backfill()
+            directions.clear()
+            await engine._backfill(heads, anchors)
             assert len(store.rows("SELECT id FROM messages")) == 244
+            assert directions == [False]
     finally:
         store.close()
 

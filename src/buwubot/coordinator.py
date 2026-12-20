@@ -604,7 +604,7 @@ class Coordinator:
 
     def resume_qq_sends(self, *, now):
         with self.store.transaction() as db:
-            return db.execute("""WITH unsent AS (
+            db.execute("""WITH unsent AS (
                 SELECT j.id FROM jobs j JOIN outgoing o ON o.job_id=j.id
                 WHERE j.state='retry_wait' AND j.last_error='QQ connection unavailable' AND o.status='failed'
             )
@@ -612,7 +612,9 @@ class Coordinator:
             WHERE state='retry_wait' AND next_attempt>? AND (
                 id IN (SELECT id FROM unsent)
                 OR json_extract(payload,'$.delivery_job_id') IN (SELECT id FROM unsent)
-            )""", (now, now)).rowcount
+            )""", (now, now))
+            # sqlite3 reports rowcount=-1 for statements starting with WITH.
+            return db.execute("SELECT changes()").fetchone()[0]
 
     async def recover(self, *, reset_running: bool = True):
         async with self.lock:

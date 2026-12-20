@@ -10,7 +10,7 @@ from buwubot.models import Completion
 
 
 def scan(engine, when, *, called=False, named=False):
-    text='助手，看看' if named else '今天这个怎么样'
+    text=engine.settings.aliases[0]+'，看看' if named else '今天这个怎么样'
     segments=[{'type':'text','data':{'text':text}}]
     if called:
         segments.append({'type':'at','data':{'qq':'11'}})

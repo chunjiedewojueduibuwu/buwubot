@@ -46,7 +46,9 @@ def test_archive_dedupes_updates_aliases_and_excludes_other_channels(tmp_path):
     settings = Settings(runtime_enabled=True, qq_enabled=True, owner_private_enabled=True, owner_id='10001', persona_name='助手', aliases=['助手'], group_id="123", self_id="11")
     first = archive.accept(event(), settings)
     assert first and first.user_id == "22" and first.display_name == "阿明"
+    changes = store.connection.total_changes
     assert archive.accept(event(), settings) is None
+    assert store.connection.total_changes == changes
     archive.accept(event("101", card="新名字"), settings)
     member = archive.members("123")[0]
     assert member["user_id"] == "22"

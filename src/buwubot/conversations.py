@@ -214,8 +214,8 @@ class MessageArchive:
             alias = db.execute("SELECT canonical_id FROM message_aliases WHERE alias_id=?",
                                (message.id,)).fetchone()
             if alias:
-                db.execute("UPDATE messages SET message_id=? WHERE id=?",
-                           (message.message_id, alias[0]))
+                db.execute("UPDATE messages SET message_id=? WHERE id=? AND message_id IS NOT ?",
+                           (message.message_id, alias[0], message.message_id))
                 return None
             exists = db.execute("SELECT id,payload FROM messages WHERE id=?", (message.id,)).fetchone()
             identified = exists and json.loads(exists['payload']).get('source_provider')
@@ -228,8 +228,11 @@ class MessageArchive:
                 return None
             if exists:
                 db.execute("UPDATE messages SET message_id=?,payload=CASE WHEN ? IS NULL THEN payload "
-                           "ELSE json_set(payload,'$.source_order',?) END WHERE id=?",
-                           (message.message_id, message.source_order, message.source_order, message.id))
+                           "ELSE json_set(payload,'$.source_order',?) END WHERE id=? "
+                           "AND (message_id IS NOT ? OR (? IS NOT NULL AND "
+                           "json_extract(payload,'$.source_order') IS NOT ?))",
+                           (message.message_id, message.source_order, message.source_order, message.id,
+                            message.message_id, message.source_order, message.source_order))
                 return None
             self._member(db,message.group_id,message.user_id,message.nickname,
                          message.display_name,message.time)

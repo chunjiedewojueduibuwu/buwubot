@@ -11,7 +11,8 @@ from buwubot.models import Completion
 def prepared(tmp_path):
     now = [datetime(2026,10,24,10,tzinfo=ZoneInfo('Asia/Shanghai'))]
     store, engine, qq, _ = build(tmp_path,lambda:now[0])
-    cfg = engine.settings.model_copy(update={'owner_id':'22','owner_initiative_enabled':True,
+    cfg = engine.settings.model_copy(update={'owner_id':'22','owner_private_enabled':True,
+                                            'owner_initiative_enabled':True,
                                             'owner_initiative_interval_minutes':60})
     store.save_settings(cfg,store.settings()[1])
     engine.settings = engine.memory.settings = engine.coordinator.settings = cfg

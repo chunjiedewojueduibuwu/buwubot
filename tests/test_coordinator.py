@@ -324,7 +324,8 @@ async def test_qq_reconnection_releases_unsent_child_and_parent(tmp_path):
         assert queue.get(child)['next_attempt'] > 101
         qq.result = QQError("QQ action rejected (1)")
         await coordinator.send(rejected, segments, now=100)
-        coordinator.resume_qq_sends(now=101)
+        assert coordinator.resume_qq_sends(now=101) == 2
+        assert coordinator.resume_qq_sends(now=101) == 0
         assert queue.get(parent)['next_attempt'] == queue.get(child)['next_attempt'] == 101
         assert queue.get(rejected)['next_attempt'] > 101
         qq.result = "ok"

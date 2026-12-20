@@ -692,7 +692,15 @@ class BotEngine:
     def _forward_sources_ready(self, messages, memory, priority=CHAT_PRIORITY):
         refreshed = [memory.archive.get(message.id) or message for message in messages]
         for message in [*refreshed,*memory.archive.quoted(refreshed, settings=memory.settings)]:
-            if not message.recalled and self._enqueue_forward(message, priority):
+            if message.recalled:
+                continue
+            jid = self._enqueue_forward(message, priority)
+            if jid:
+                source = self.queue.get(jid)
+                if source['state'] == 'failed_review':
+                    raise ModelCorrectionsExhausted('转发记录读取已停止，无法继续回复')
+                if source['state'] not in {'pending', 'running', 'retry_wait'}:
+                    raise ReviewRequired('转发记录不可用，请检查关联任务')
                 raise WorkPaused('等待此请求涉及的转发记录读取，其他聊天仍可处理')
         return refreshed
 
@@ -724,6 +732,14 @@ class BotEngine:
                 notes.extend(batch['payload']['notes'])
                 notes.append({'source_id':message.id, 'error':'部分转发图片暂不可读取'})
                 continue
+            if batch['state'] in {'skipped_expired', 'abandoned'}:
+                self.queue.finish(request['id'], 'skipped_expired')
+                return None
+            if batch['state'] in {'failed_review', 'needs_attention', 'held'}:
+                self.queue.defer(request['id'], '转发图片处理已停止，请检查关联任务',
+                                 now=self.clock().timestamp(), count_failure=False,
+                                 needs_attention=True, review_only=batch['state']=='failed_review')
+                return None
             if batch['state'] != 'succeeded':
                 raise WorkPaused('转发图片正在分批读取，其他聊天仍可处理')
             notes.extend(batch['payload']['notes'])
@@ -862,16 +878,23 @@ class BotEngine:
         # message, which can still be the one before shutdown.
         if anchors is None:
             anchors = self._history_anchors()
+        checked = set()
         for group, cursor in anchors.items():
             if not self.qq_allowed():
                 return
             try:
-                await self._backfill_conversation(ConversationRef.from_key(group), after=cursor, anchors=anchors)
+                latest = await self._backfill_conversation(ConversationRef.from_key(group), after=cursor,
+                                                           anchors=anchors)
+                if latest is not None and group in heads:
+                    checked.add(group)
+                    heads[group] = max(heads[group], latest)
             except ChannelError:
                 self.store.event("qq", "群消息向后补取暂不可用，下轮重试")
         for key in self.settings.conversation_keys:
             if not self.qq_allowed():
                 return
+            if key in checked:
+                continue
             try:
                 # Only advance after a successful history walk. Live events can arrive
                 # ahead of the client's offline sync, so never use them as a cursor.
@@ -899,7 +922,7 @@ class BotEngine:
                 records = await self.qq.history(target.storage_key, before=cursor)
             if not records:
                 return head
-            if cursor is None:
+            if cursor is None or after is not None:
                 head = min(float(records[-1]["time"]), self.clock().timestamp())
             for raw in records:
                 raw = {"post_type": "message", "self_id": self.settings.self_id, **raw,
@@ -1609,6 +1632,8 @@ class BotEngine:
             latest_target = max((m.time for m in messages), default=0)
             quoted = memory.archive.quoted(messages, settings=memory.settings)
             image_analyses=self._forward_image_results(list({m.id:m for m in [*messages,*quoted]}.values()),job)
+            if image_analyses is None:
+                return
             batched_sources={item['source_id'] for item in image_analyses}
             image_limit = len(image_analyses)+4
             nearby = []

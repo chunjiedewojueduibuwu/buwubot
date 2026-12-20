@@ -216,6 +216,7 @@ async def test_long_tool_read_can_be_interrupted_without_losing_task(tmp_path, r
     try:
         await asyncio.wait_for(started.wait(), 1)
         if reason == 'called':
+            engine.settings = engine.settings.model_copy(update={'owner_id':'10001','owner_private_enabled':True})
             engine.ingest({'post_type':'message', 'message_type':'private', 'self_id':11,
                 'user_id':10001, 'message_id':2, 'time':now.timestamp(),
                 'sender':{'nickname':'owner'}, 'message':[{'type':'text','data':{'text':'助手在吗'}}]})
