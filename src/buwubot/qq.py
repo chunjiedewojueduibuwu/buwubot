@@ -170,13 +170,19 @@ class QQAdapter:
         return await self.history_for(ConversationRef.from_key(group_id), count=count,
                                       before_sequence=before)
 
-    async def history_for(self, target: ConversationRef, *, count=100, before_sequence=None):
+    async def history_after(self, group_id: str, cursor: str) -> list[dict]:
+        target = ConversationRef.from_key(group_id)
+        if self.settings.qq_provider != "snowluma" or target.kind != "group":
+            raise QQError("Forward history requires a SnowLuma group")
+        return await self.history_for(target, before_sequence=cursor, reverse=False)
+
+    async def history_for(self, target: ConversationRef, *, count=100, before_sequence=None, reverse=True):
         if target.channel_id != self.plugin_id:
             raise QQError("conversation belongs to another channel plugin")
         field = "group_id" if target.kind == "group" else "user_id"
         snowluma = self.settings.qq_provider == "snowluma"
         payload = {field: target.target_id, "count": count,
-                   "reverse_order" if snowluma else "reverseOrder": True}
+                   "reverse_order" if snowluma else "reverseOrder": reverse}
         if before_sequence:
             payload["message_id" if snowluma else "message_seq"] = (
                 int(before_sequence) if snowluma else before_sequence)

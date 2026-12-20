@@ -146,6 +146,41 @@ Write-Output 'selected provider respected'
     assert b'selected provider respected' in result.stdout
 
 
+async def test_stale_snowluma_head_walks_forward_from_saved_group_message(tmp_path):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from test_engine import build
+
+    now = datetime(2026, 10, 21, 9, tzinfo=ZoneInfo("Asia/Shanghai"))
+    store, engine, _, _ = build(tmp_path, lambda: now)
+    engine.settings = engine.settings.model_copy(update={"qq_provider": "snowluma"})
+
+    def record(n):
+        return {'message_id': -n, 'message_seq': n, 'time': now.timestamp()-500+n,
+                    'user_id': 22, 'message': [{"type": "text", "data": {"text": str(n)}}]}
+
+    async def handler(request):
+        body = json.loads(request.content)
+        if body['reverse_order']:
+            rows = [record(1)]
+        else:
+            start = -body['message_id']
+            rows = [record(n) for n in range(start, min(start+100, 245))]
+        return httpx.Response(200, json={"data": {"messages": rows}})
+
+    try:
+        engine.ingest(dict(record(1), post_type='message', message_type='group', group_id=123, self_id=11))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            engine.qq = QQAdapter(engine.settings, client=client)
+            await engine._backfill()
+            assert len(store.rows("SELECT id FROM messages")) == 244
+            await engine._backfill()
+            assert len(store.rows("SELECT id FROM messages")) == 244
+    finally:
+        store.close()
+
+
 async def test_snowluma_same_second_pages_preserve_native_cursor_and_latest_context(tmp_path):
     from datetime import datetime
     from zoneinfo import ZoneInfo

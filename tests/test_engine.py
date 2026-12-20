@@ -157,6 +157,56 @@ async def test_gateway_recovery_reuses_verified_lanes_until_they_fail(tmp_path, 
         store.close()
 
 
+async def test_live_events_during_history_and_delayed_history_without_reconnect(tmp_path):
+    import asyncio
+
+    now = datetime(2026, 10, 21, 10, tzinfo=ZoneInfo('Asia/Shanghai'))
+    store, engine, qq, _ = build(tmp_path, lambda: now)
+    started, live, repeated = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    def record(n):
+        return {"post_type": 'message', "message_type": 'group', "group_id": 123, "self_id": 11,
+                    "user_id": 22, "message_id": n, "history_cursor": str(n), "time": now.timestamp()-300+n, "message": []}
+
+    async def login():
+        return {'user_id': 11}
+
+    async def members(group):
+        return []
+
+    async def events():
+        await started.wait()
+        yield record(201)
+        live.set()
+        await asyncio.Event().wait()
+
+    async def history(group, *, before=None):
+        if group != '123':
+            return []
+        if not started.is_set():
+            started.set()
+            await live.wait()
+            return [record(1)]
+        if before is None:
+            return [record(n) for n in range(102, 202)]
+        repeated.set()
+        return [record(n) for n in range(2, 102)] if before == '102' else [record(1)]
+
+    qq.login_info, qq.members, qq.events, qq.history = login, members, events, history
+    engine.history_poll_seconds = 0.01
+    reader = asyncio.create_task(engine._receive())
+    try:
+        await asyncio.wait_for(live.wait(), 2)
+        assert engine.memory.archive.get('123:id:201')
+        await asyncio.wait_for(repeated.wait(), 2)
+        assert len(store.rows('SELECT id FROM messages')) == 201
+        assert not reader.done()
+    finally:
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
+        store.close()
+
+
 async def test_backfill_uses_plugin_history_cursor_instead_of_assuming_sequence(tmp_path):
     now = datetime(2026, 10, 21, 10, tzinfo=ZoneInfo('Asia/Shanghai'))
     store, engine, qq, _ = build(tmp_path, lambda: now)

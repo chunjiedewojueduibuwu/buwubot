@@ -131,6 +131,8 @@ def validation_detail(exc):
 
 
 class BotEngine:
+    history_poll_seconds = 60
+
     def __init__(self, store, coordinator: Coordinator, memory, media, stickers, tools,
                  data_dir: Path, *, clock=None, boot_time: datetime | None = None,
                  channels: ChannelRegistry | None = None,
@@ -796,22 +798,17 @@ class BotEngine:
             self.settings.self_id = own_id
             if not self.qq_allowed():
                 return
-            for group in self.settings.enabled_groups:
-                try:
-                    members = await self.qq.members(group)
-                    self.memory.archive.sync_members(members, self.settings.scoped(group),
-                                                      observed_at=self.clock().timestamp())
-                except ChannelError:
-                    self.store.event("qq", "群成员列表暂不可用，仍可从收到的消息更新昵称")
-            await self._backfill()
-            await self.coordinator.recover(reset_running=False)
-            if self.qq_allowed():
-                resumed = self.coordinator.resume_qq_sends(now=self.clock().timestamp())
-                if resumed:
-                    self.store.event('qq', 'QQ 接入恢复，已放行明确未发出的任务', {'resumed':resumed})
             self._qq_error = None
-            async for event in self.qq.events():
-                self.ingest(event)
+            anchors = self._history_anchors()
+            tasks = [asyncio.create_task(self._live_events()), asyncio.create_task(self._sync_history(anchors))]
+            try:
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    task.result()
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 -- reconnect boundary preserves the service
@@ -821,24 +818,89 @@ class BotEngine:
             self._qq_retry_at = time.time() + 15
             self.store.event("qq", "QQ接入等待恢复", {"error": self._qq_error})
 
-    async def _backfill(self):
-        for key in self.settings.conversation_keys:
+    async def _live_events(self):
+        async for event in self.qq.events():
+            self.ingest(event)
+
+    def _history_anchors(self):
+        # Capture before opening the socket: a live message can jump over the offline gap.
+        anchors = {}
+        if self.settings.qq_provider == "snowluma":
+            for group in self.settings.enabled_groups:
+                rows = self.store.rows("SELECT message_id FROM messages WHERE group_id=? "
+                                       "ORDER BY time DESC, received_order DESC LIMIT 1", (group,))
+                cursor = rows[0]["message_id"] if rows else None
+                if cursor and re.fullmatch(r"-?[0-9]{1,20}", cursor) and int(cursor):
+                    anchors[group] = cursor
+        return anchors
+
+    async def _sync_history(self, anchors):
+        for group in self.settings.enabled_groups:
+            if not self.qq_allowed():
+                return
             try:
-                await self._backfill_conversation(ConversationRef.from_key(key))
+                members = await self.qq.members(group)
+                self.memory.archive.sync_members(members, self.settings.scoped(group),
+                                                  observed_at=self.clock().timestamp())
+            except ChannelError:
+                self.store.event("qq", "群成员列表暂不可用，仍可从收到的消息更新昵称")
+        heads = {}
+        await self._backfill(heads, anchors)
+        await self.coordinator.recover(reset_running=False)
+        if self.qq_allowed():
+            resumed = self.coordinator.resume_qq_sends(now=self.clock().timestamp())
+            if resumed > 0:
+                self.store.event('qq', 'QQ 接入恢复，已放行明确未发出的任务', {'resumed':resumed})
+        while self.qq_allowed():
+            await asyncio.sleep(self.history_poll_seconds)
+            await self._backfill(heads, anchors)
+
+    async def _backfill(self, heads=None, anchors=None):
+        if heads is None:
+            heads = {}
+        # SnowLuma's unanchored group history starts at its last observed
+        # message, which can still be the one before shutdown.
+        if anchors is None:
+            anchors = self._history_anchors()
+        for group, cursor in anchors.items():
+            if not self.qq_allowed():
+                return
+            try:
+                await self._backfill_conversation(ConversationRef.from_key(group), after=cursor, anchors=anchors)
+            except ChannelError:
+                self.store.event("qq", "群消息向后补取暂不可用，下轮重试")
+        for key in self.settings.conversation_keys:
+            if not self.qq_allowed():
+                return
+            try:
+                # Only advance after a successful history walk. Live events can arrive
+                # ahead of the client's offline sync, so never use them as a cursor.
+                head = await self._backfill_conversation(ConversationRef.from_key(key), heads.get(key),
+                                                         anchors=anchors)
+                if head is not None:
+                    heads[key] = head
             except ChannelError:
                 self.store.event("qq", "此会话的历史暂不可用，实时收件仍继续",
                                  {"conversation_id": ConversationRef.from_key(key).id})
 
-    async def _backfill_conversation(self, target):
-        cursor = None
+    async def _backfill_conversation(self, target, previous_head=None, *, after=None, anchors=None):
+        cursor = after
         seen = set()
+        head = None
         cutoff = self.clock().timestamp() - self.settings.retention_days * 86400
+        if previous_head is not None:
+            cutoff = max(cutoff, previous_head - 120)
         for _ in range(100):
             if not self.qq_allowed():
                 return
-            records = await self.qq.history(target.storage_key, before=cursor)
+            if after is not None:
+                records = await self.qq.history_after(target.storage_key, cursor)
+            else:
+                records = await self.qq.history(target.storage_key, before=cursor)
             if not records:
-                return
+                return head
+            if cursor is None:
+                head = min(float(records[-1]["time"]), self.clock().timestamp())
             for raw in records:
                 raw = {"post_type": "message", "self_id": self.settings.self_id, **raw,
                        "message_type": target.kind}
@@ -846,13 +908,20 @@ class BotEngine:
                     raw["group_id"] = target.target_id
                 if raw.get("time", 0) >= cutoff:
                     self.ingest(raw, historical=True)
-            oldest = records[0]
-            next_cursor = oldest.get("history_cursor") or oldest.get("message_seq") or oldest.get("real_seq")
-            if (oldest.get("time",0)<cutoff or len(records)<100 or not next_cursor
-                    or str(next_cursor) in seen):
+            if (anchors is not None and target.kind == "group" and self.settings.qq_provider == "snowluma"
+                    and (after is not None or (cursor is None and target.storage_key not in anchors))):
+                latest = records[-1].get("history_cursor")
+                if latest:
+                    anchors[target.storage_key] = latest
+            edge = records[-1] if after is not None else records[0]
+            next_cursor = edge.get("history_cursor") or edge.get("message_seq") or edge.get("real_seq")
+            if len(records)<100 or (after is None and edge.get("time",0)<cutoff):
+                return head
+            if not next_cursor or str(next_cursor) == cursor or str(next_cursor) in seen:
                 return
             cursor = str(next_cursor)
             seen.add(cursor)
+            await asyncio.sleep(0)
         self.store.event("qq", "历史补取达到分页上限；更早记录可能不可用")
 
     def _unprocessed(self, purpose: str, key: str | None = None) -> tuple[list[Message], int]:
