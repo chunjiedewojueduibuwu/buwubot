@@ -237,30 +237,48 @@ class ModelClient:
 
     async def _request(self, role, payload, *, reply_style='auto', **kwargs):
         if role == 'chat':
-            model = self.settings.chat_gateway_model
-            if reply_style == 'casual' and self.settings.casual_gateway_model:
-                model = self.settings.casual_gateway_model
-            failures, probe_at = self._chat_probe_at.get(model, (0, 0))
-            if model and model != kwargs.get('exclude_model') and time.monotonic() >= probe_at:
-                try:
-                    result = await self._complete(role, payload, preferred_model=model, **kwargs)
-                except ModelUnavailable as exc:
-                    if not exc.shared:
-                        raise
-                    delay = min(300, 30 * 2 ** min(failures, 4))
-                    self._chat_probe_at[model] = (failures + 1, time.monotonic() + max(delay, exc.retry_after))
-                    logger.info("event=chat_gateway_fallback model=%s reason=%s", model, exc)
-                else:
-                    self._chat_probe_at.pop(model, None)
-                    return result
+            candidates = [m for m in self.settings.chat_models if m != kwargs.get('exclude_model')]
+            if candidates:
+                last_error = None
+                cooling_probes = []
+                for idx, model in enumerate(candidates):
+                    failures, probe_at = self._chat_probe_at.get(model, (0, 0))
+                    now = time.monotonic()
+                    if now < probe_at:
+                        cooling_probes.append(probe_at)
+                        continue
+                    try:
+                        result = await self._complete(
+                            role, payload, preferred_model=model,
+                            is_last_candidate=(idx == len(candidates) - 1), **kwargs
+                        )
+                    except ModelUnavailable as exc:
+                        if not exc.shared:
+                            raise
+                        delay = min(300, 30 * 2 ** min(failures, 4))
+                        self._chat_probe_at[model] = (failures + 1, time.monotonic() + max(delay, exc.retry_after))
+                        logger.info("event=chat_gateway_fallback model=%s reason=%s", model, exc)
+                        last_error = exc
+                    else:
+                        self._chat_probe_at.pop(model, None)
+                        return result
+                if last_error is not None:
+                    raise last_error
+                if cooling_probes:
+                    raise ModelUnavailable(
+                        "聊天模型均在冷却中，等待恢复探测",
+                        retry_after=max(2, min(cooling_probes) - time.monotonic()),
+                        circuit_open=True,
+                    )
         return await self._complete(role, payload, **kwargs)
 
     async def _complete(self, role, payload, *, json_mode, exclude_model, streaming=False,
-                        max_tokens=3000, preferred_model='', minimum_timeout=0):
+                        max_tokens=3000, preferred_model='', is_last_candidate=True, minimum_timeout=0):
         cfg = self.settings
         preferred = bool(preferred_model)
-        url = cfg.chat_gateway_url if preferred else cfg.workbuddy_url
-        key = cfg.chat_gateway_key if preferred else cfg.workbuddy_key
+        use_chat_gw = preferred and bool(cfg.chat_gateway_url)
+        url = cfg.chat_gateway_url if use_chat_gw else cfg.workbuddy_url
+        key = cfg.chat_gateway_key if use_chat_gw else cfg.workbuddy_key
         if preferred:
             choices = [preferred_model]
         elif model_lane(role) == "primary":
@@ -280,7 +298,8 @@ class ModelClient:
         cooling_models = set()
         retry_after = 0
         protect_now = False
-        deadline = min(30, cfg.model_timeout_seconds) if preferred else max(cfg.model_timeout_seconds, minimum_timeout)
+        deadline = (min(60, cfg.model_timeout_seconds) if (preferred and not is_last_candidate)
+                    else max(cfg.model_timeout_seconds, minimum_timeout))
         for model in choices * 2:
             if model in cooling_models:
                 continue
@@ -418,7 +437,7 @@ class HealthModelClient:
         self.on_recovered = on_recovered
         self.states = {lane: {"status": "unchecked", "retry_at": 0.0, "failure_epoch": 0,
                               "soft_at": None, "recovery_pending": True}
-                       for lane in ("primary", "auxiliary", "memory", "review", "vision", "chat", "casual_chat")}
+                       for lane in ("primary", "auxiliary", "memory", "review", "vision", "chat")}
         self._probes = {lane: asyncio.Lock() for lane in self.states}
 
     def reset(self):
@@ -433,12 +452,8 @@ class HealthModelClient:
 
     async def call(self, role, payload, *, notify_recovery=True, **kwargs):
         lane = role if role in {'vision', 'review', 'memory'} else model_lane(role)
-        if role == 'chat':
-            cfg = self.client.settings
-            if kwargs.get('reply_style') == 'casual' and cfg.casual_gateway_model:
-                lane = 'casual_chat'
-            elif cfg.chat_gateway_model:
-                lane = 'chat'
+        if role == 'chat' and self.client.settings.chat_models:
+            lane = 'chat'
         self.client.prioritize(role)
         state = self.states[lane]
         if state["status"] in {"unavailable", "needs_attention"}:

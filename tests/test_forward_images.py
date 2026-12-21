@@ -67,15 +67,19 @@ async def test_more_than_one_batch_is_rejected_before_model_call():
 async def test_notes_have_a_joint_text_budget_that_fits_a_full_forward():
     data=response()
     data['items'][0].update(description='字'*151,visible_text='')
-    with pytest.raises(ValueError):
-        await summarize_batch(inputs(),'总结',Models(data))
+    model=Models(data)
+    result=await summarize_batch(inputs(),'总结',model)
+    assert model.calls==2
+    assert len(result[0]['analysis']['description'])+len(result[0]['analysis']['visible_text'])<=150
 
 
 async def test_request_can_assign_smaller_per_image_budget_across_multiple_forwards():
     data=response()
     data['items'][0].update(description='字'*45,visible_text='字'*10)
-    with pytest.raises(ValueError):
-        await summarize_batch(inputs(),'总结',Models(data),note_chars=50)
+    model=Models(data)
+    result=await summarize_batch(inputs(),'总结',model,note_chars=50)
+    assert model.calls==2
+    assert len(result[0]['analysis']['description'])+len(result[0]['analysis']['visible_text'])<=50
 
 
 def test_multiple_forwards_share_a_single_request_notes_budget(tmp_path):

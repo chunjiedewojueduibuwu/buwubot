@@ -95,6 +95,26 @@ def test_retry_all_only_requeues_retryable_jobs(tmp_path):
         assert client.post("/api/jobs/retry-all", json={}).json() == {"requeued": 0}
 
 
+def test_jobs_stopped_filter_and_summary_merge_attention(tmp_path):
+    with TestClient(create_app(tmp_path, run_bot=False), base_url="http://127.0.0.1:8765") as client:
+        queue = client.app.state.coordinator.queue
+        states = ("needs_attention", "failed_review", "skipped_uncertain", "skipped_ineligible",
+                  "skipped_expired", "retry_wait", "succeeded", "pending")
+        for state in states:
+            jid = queue.enqueue("memory", {}, dedupe_key=f"stop-{state}", priority=2, source_time=1)
+            queue.finish(jid, state)
+            if state in {"needs_attention", "failed_review", "retry_wait"}:
+                with client.app.state.store.transaction() as db:
+                    db.execute("UPDATE jobs SET last_error=? WHERE id=?", ("上游繁忙", jid))
+        stopped = client.get("/api/jobs?state=stopped").json()
+        assert {item["state"] for item in stopped["items"]} == {
+            "needs_attention", "failed_review", "skipped_uncertain", "skipped_ineligible", "skipped_expired"
+        }
+        assert stopped["total"] == 5
+        summary = client.get("/api/jobs/summary").json()["items"]
+        assert summary == [{"category": "上游繁忙", "retrying": 1, "stopped": 2}]
+
+
 def test_capacity_confirmation_tracks_global_eviction_set_and_rolls_back_on_failure(tmp_path):
     from io import BytesIO
 

@@ -273,10 +273,14 @@ class Settings(BaseModel):
             raise ValueError("事件推送地址需以 ws:// 或 wss:// 开头")
         return value
 
+    @property
+    def chat_models(self) -> list[str]:
+        return list(dict.fromkeys(
+            part.strip() for part in re.split(r"[,，]", self.chat_gateway_model) if part.strip()
+        ))
+
     @model_validator(mode="after")
     def ordered_routine(self):
-        if (self.chat_gateway_model or self.casual_gateway_model) and not self.chat_gateway_url.startswith(("http://", "https://")):
-            raise ValueError("聊天首选模型需要 HTTP 或 HTTPS API 地址")
         if not self.reboot_wakeup <= self.continuous_wakeup < self.bedtime:
             raise ValueError("routine requires reboot wake <= continuous wake < bedtime")
         return self

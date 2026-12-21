@@ -602,7 +602,7 @@ def register_admin(app: FastAPI):
                 FROM failures
             )
             SELECT category, sum(state='retry_wait') AS retrying,
-                sum(state='needs_attention') AS attention, sum(state='failed_review') AS stopped
+                sum(state IN ('needs_attention','failed_review')) AS stopped
             FROM categories GROUP BY category ORDER BY count(*) DESC, category
         """)
         return {'items':[dict(row) for row in rows]}
@@ -966,8 +966,13 @@ def register_admin(app: FastAPI):
             where.append("kind=?")
             args.append(kind)
         if state_filter and resource == "jobs":
-            where.append("state=?")
-            args.append(state_filter)
+            if state_filter == "stopped":
+                where.append(
+                    "state IN ('needs_attention','failed_review','skipped_uncertain','skipped_ineligible','skipped_expired')"
+                )
+            else:
+                where.append("state=?")
+                args.append(state_filter)
         if pending_only and resource == "jobs":
             where.append("state IN ('pending','running','retry_wait','needs_attention')")
         for operator, value in ((">=", since), ("<=", until)):

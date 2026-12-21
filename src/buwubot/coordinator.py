@@ -237,7 +237,7 @@ class JobQueue:
                 payload['review_feedback'] = payload.pop('last_rejection')
                 for field in ('result','prepared_candidates','origin_model','reviewed','reviewed_batches','review_policy'):
                     payload.pop(field, None)
-            db.execute("UPDATE jobs SET state='pending',next_attempt=0,last_error=NULL,payload=?,updated_at=? WHERE id=?",
+            db.execute("UPDATE jobs SET state='pending',attempts=0,next_attempt=0,last_error=NULL,payload=?,updated_at=? WHERE id=?",
                        (json.dumps(payload,ensure_ascii=False),time.time(),jid))
         return True
 

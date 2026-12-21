@@ -34,7 +34,7 @@ const pages = {
 const labels = {setup:"等待配置", paused:"人工暂停", active:"活跃中", sleeping:"低频查看", night_pause:"夜间暂停", not_started:"尚未启动",
   unchecked:"待检查", available:"可用", unavailable:"等待恢复", needs_attention:"需要检查", disabled:"关闭",
   loading:"正在加载", ready:"已就绪", error:"需要检查", pending:"待处理", running:"处理中", retry_wait:"等待重试",
-  succeeded:"已完成", skipped_uncertain:"发送结果不明，已跳过", skipped_recalled:"原消息已撤回", skipped_expired:"任务已过期或取消",
+  succeeded:"已完成", stopped:"已停止", skipped_uncertain:"发送结果不明，已跳过", skipped_recalled:"原消息已撤回", skipped_expired:"任务已过期或取消",
   skipped_ineligible:"已结项，未达到采纳条件", failed_review:"已停止，待排查",
   skipped_duplicate:"同一消息已有回复，已跳过", skipped_merged:"已并入其他批次",
   skipped_silent:"保持沉默",
@@ -642,12 +642,9 @@ async function loadConfig(mode = "config") {
     setHeaderActions(h("button", {type:"submit", form:"page-form", class:"primary"}, "保存配置"));
     form.append(
       configSection("模型连接", "", [
-        field("workbuddy_url","默认模型服务地址","url"),field("workbuddy_key","默认服务密钥","password"),
-        field("primary_model","默认主模型 / 聊天备用模型","text"),
-        field("chat_gateway_url","聊天首选服务地址","url"),
-        field("chat_gateway_key","聊天首选服务密钥","password"),
-        field("chat_gateway_model","通用聊天首选模型","text"),
-        field("casual_gateway_model","日常闲聊首选模型","text"),
+        field("workbuddy_url","模型服务地址","url"),field("workbuddy_key","模型服务密钥","password"),
+        field("primary_model","默认主模型","text"),
+        field("chat_gateway_model","聊天模型（逗号分隔，按顺序回退）","text"),
         field("auxiliary_model","后台辅助模型"),
         field("scene_analysis_enabled","启用辅助对话核对","checkbox"),field("reviewer_model","独立复核模型"),
         field("model_timeout_seconds","模型单次超时（秒）","number")]),
@@ -1061,19 +1058,19 @@ async function loadRecords() {
       ["needs_attention","retry_wait"].includes(item.state)?button("重试",async()=>{await api(`jobs/${item.id}/retry`,"POST",{});await loadRecords();}):"—"]);
   }
   const jobControls = recordType==="jobs" ? [
-    h("div",{class:"scope-inline"},h("select",{"aria-label":"任务状态",onChange:event=>{jobState=event.target.value;offset=0;run(loadRecords);}},["","pending","running","retry_wait","needs_attention","failed_review","succeeded","skipped_uncertain","skipped_ineligible","skipped_expired"].map(value=>
+    h("div",{class:"scope-inline"},h("select",{"aria-label":"任务状态",onChange:event=>{jobState=event.target.value;offset=0;run(loadRecords);}},["","pending","running","retry_wait","succeeded","stopped"].map(value=>
       h("option",{value,selected:value===jobState},value?textLabel(value):"全部状态")))),
     button("全部重试",async()=>{
-      if(!await confirmDialog("全部重试", "确定将全部待重试与需要检查的任务重新排队？", "确认重试")) return;
+      if(!await confirmDialog("全部重试", "确定将全部等待重试的任务重新排队？", "确认重试")) return;
       const {requeued}=await api("jobs/retry-all","POST",{});
       if(recordType==="jobs" && page==="records"){offset=0;await loadRecords();}
       notify(requeued ? `已将 ${requeued} 项任务重新排队` : "暂无可重试的任务");
     }),
   ] : [];
   const counts = summary?.items.length ? h("details",{class:"popover-details"},
-    h("summary",{},`故障汇总（${summary.items.reduce((acc,x)=>acc+x.retrying+x.attention+x.stopped,0)}）`),
-    h("div",{class:"popover-panel"},table(["故障原因","等待重试","需要检查","已停止"],
-      summary.items.map(item=>[item.category,item.retrying,item.attention,item.stopped])))) : null;
+    h("summary",{},`故障汇总（${summary.items.reduce((acc,x)=>acc+x.retrying+x.stopped,0)}）`),
+    h("div",{class:"popover-panel"},table(["故障原因","等待重试","已停止"],
+      summary.items.map(item=>[item.category,item.retrying,item.stopped])))) : null;
   const totalCount = result.total ?? result.items.length;
   const topPager = pager(totalCount, loadRecords);
   const recordScope = ["messages", "members"].includes(recordType) ? h("div", {class:"scope-inline"}, scopeSelect(false, loadRecords)) : null;

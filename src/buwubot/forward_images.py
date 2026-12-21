@@ -23,26 +23,44 @@ async def summarize_batch(items, query, models, *, note_chars=MAX_NOTE_CHARS):
     readable = [item for item in items if 'analysis' in item]
     notes = {}
     if readable:
-        result = await models.call('auxiliary', [
+        messages = [
             {'role':'system','content':BATCH_PROMPT},
             {'role':'user','content':json.dumps({'question':query[:3000],'note_chars':note_chars,
                 'images':[{'position':item['position'],'analysis':item['analysis']} for item in readable]},
-                ensure_ascii=False)}],json_mode=True)
-        data = result.data.get('items') if isinstance(result.data,dict) else None
-        if not isinstance(data,list) or len(data) != len(readable):
-            raise ValueError('incomplete forward batch notes')
+                ensure_ascii=False)},
+        ]
         expected = {item['position'] for item in readable}
-        for item in data:
-            if not isinstance(item,dict) or not isinstance(item.get('position'),str):
-                raise TypeError('invalid forward batch note')
-            position = item['position']
-            description, visible_text = item.get('description'), item.get('visible_text')
-            if (position not in expected or position in notes
-                    or not isinstance(description,str) or not 0 < len(description.strip()) <= 600
-                    or not isinstance(visible_text,str) or len(visible_text) > 1200
-                    or len(description)+len(visible_text) > note_chars):
-                raise ValueError('invalid forward batch coverage or content')
-            notes[position] = {'description':description,'visible_text':visible_text}
+        for attempt in range(2):
+            result = await models.call('auxiliary', messages, json_mode=True)
+            data = result.data.get('items') if isinstance(result.data,dict) else None
+            if not isinstance(data,list) or len(data) != len(readable):
+                raise ValueError('incomplete forward batch notes')
+            notes = {}
+            overflow = []
+            for item in data:
+                if not isinstance(item,dict) or not isinstance(item.get('position'),str):
+                    raise TypeError('invalid forward batch note')
+                position = item['position']
+                description, visible_text = item.get('description'), item.get('visible_text')
+                if (position not in expected or position in notes
+                        or not isinstance(description,str) or not 0 < len(description.strip()) <= 600
+                        or not isinstance(visible_text,str) or len(visible_text) > 1200):
+                    raise ValueError('invalid forward batch coverage or content')
+                if len(description) + len(visible_text) > note_chars:
+                    overflow.append(position)
+                    if attempt == 1:
+                        description = description[:note_chars]
+                        visible_text = visible_text[:max(0, note_chars - len(description))]
+                notes[position] = {'description':description,'visible_text':visible_text}
+            if not overflow:
+                break
+            if attempt == 0:
+                messages = [
+                    *messages,
+                    {'role':'assistant','content':result.content or json.dumps({'items':data}, ensure_ascii=False)},
+                    {'role':'user','content':f'位置 {", ".join(overflow)} 的 description 与 visible_text 合计超过 {note_chars} 字上限。'
+                     f'请大幅压缩这几项，确保每项 description + visible_text 总字数 <= {note_chars}，仅返回 JSON。'},
+                ]
     return [{key:item[key] for key in ('source_id','position','asset_hash','error') if key in item}
             | ({'analysis':notes[item['position']]} if 'analysis' in item else {})
             | {'compressed':True} for item in items]

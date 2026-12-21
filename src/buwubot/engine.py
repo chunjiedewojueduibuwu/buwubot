@@ -271,7 +271,7 @@ class BotEngine:
         memory.settings = settings
         return hashlib.sha256(json.dumps([settings.persona_fingerprint, memory.core_model_context(), INPUT_POLICY_VERSION,
             'quoted-media-context-v2-forward-batches',
-            [settings.chat_gateway_url, settings.chat_gateway_model, settings.casual_gateway_model],
+            [settings.chat_gateway_url, settings.chat_models],
             PLAN_PROMPT, REPLY_PROMPT, TOOL_REPLY_PROMPT,
             REPLY_STYLE_TASKS, SCENE_PROMPT, EXPRESSION_PROMPT],
             ensure_ascii=False).encode()).hexdigest()
@@ -2951,7 +2951,7 @@ class BotEngine:
                                  retry_after=delay, needs_attention=needs_attention,
                                  count_failure=not external and not needs_attention,
                                  shared_wait=external, record_detail=external and not exc.circuit_open,
-                                 correction=not external and not needs_attention,
+                                 correction=not external and not needs_attention and job['kind'] != 'image',
                                  gateway_wait_lane=recovery_lane,
                                  stage=exc.step or latest_payload.get('stage') or exc.role)
                 if recovery_lane and not self.models.states[recovery_lane]['recovery_pending']:

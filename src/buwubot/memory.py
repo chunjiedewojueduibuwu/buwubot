@@ -1280,10 +1280,57 @@ class MemoryService:
                 if p.subject_id not in {"", self.settings.self_id}:
                     raise ValueError("feelings cannot be a member fact")
                 p = p.model_copy(update={"persona_id":self.settings.persona_id, "subject_id":""})
-            if any(m.user_id == self.settings.self_id and m.id in p.source_message_ids for m in messages):
+            if p.subject_id and p.subject_id == self.settings.self_id:
+                p = p.model_copy(update={"persona_id": self.settings.persona_id, "subject_id": ""})
+            self_ids = {m.id for m in messages if m.user_id == self.settings.self_id}
+            hit_self = [mid for mid in p.source_message_ids if mid in self_ids]
+            if hit_self:
                 if p.subject_id not in {"", self.settings.self_id}:
-                    raise ValueError("self reply cannot establish a member fact")
-                p = p.model_copy(update={"persona_id":self.settings.persona_id, "subject_id":""})
+                    if discard_bad_sources:
+                        remaining = [mid for mid in p.source_message_ids if mid not in self_ids]
+                        if not remaining or (context_ids and set(remaining) <= set(context_ids)):
+                            continue
+                        p = p.model_copy(update={
+                            "source_message_ids": remaining,
+                            "reinforcement_source_ids": [mid for mid in p.reinforcement_source_ids if mid in remaining],
+                        })
+                    else:
+                        rev_refs = {v: k for k, v in source_refs.items()}
+                        bad_refs = ", ".join(rev_refs.get(mid, mid) for mid in hit_self)
+                        raise ValueError(
+                            f"self reply cannot establish a member fact（候选 {index}，涉及自发 {bad_refs}；"
+                            "请移除自发 source_ref，或将 subject_id 留空写为机器人自身经历）"
+                        )
+                else:
+                    p = p.model_copy(update={"persona_id":self.settings.persona_id, "subject_id":""})
+            if p.subject_id:
+                known_members = {row["user_id"] for row in self.archive.members(p.group_id)}
+                if known_members and p.subject_id not in known_members:
+                    if discard_bad_sources:
+                        continue
+                    raise ValueError(
+                        f"候选 {index} 的 subject_id ({p.subject_id}) 不是本群已知成员；"
+                        "写机器人自身经历请留空 subject_id，写群成员请使用消息中的真实 user_id"
+                    )
+            if p.memory_id:
+                existing = self.get(p.memory_id, include_deleted=True)
+                if not existing or existing["deleted"]:
+                    raise ValueError(
+                        f"候选 {index} 的 memory_id ({p.memory_id}) 不存在或已删除；"
+                        "更新已有记忆必须从现有记忆原样复制 id（不要填 content_key），新记忆请留空 memory_id"
+                    )
+                if existing["group_id"] != p.group_id:
+                    raise ValueError(f"候选 {index} 的 memory_id 不属于当前会话，不能跨群更新")
+                if (existing["persona_id"] == self.settings.persona_id
+                        and p.persona_id is None
+                        and existing["subject_id"] == p.subject_id):
+                    p = p.model_copy(update={"persona_id": existing["persona_id"]})
+                if existing["subject_id"] != p.subject_id or existing["persona_id"] != p.persona_id:
+                    raise ValueError(
+                        f"候选 {index} 的 memory_id 身份不匹配（原记忆 subject_id={existing['subject_id']!r}, "
+                        f"persona_id={existing['persona_id']!r}）；更新已有记忆不能更改 subject_id 或 persona_id，"
+                        "如需记录不同主体请新建记忆并将 memory_id 留空"
+                    )
             try:
                 p.validate_v2_affect_and_significance()
             except InvalidMemoryOutput as exc:

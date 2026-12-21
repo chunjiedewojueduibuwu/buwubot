@@ -8,65 +8,68 @@ from buwubot.config import Settings
 from buwubot.models import HealthModelClient, ModelClient, ModelUnavailable
 
 
-async def test_chat_prefers_gemini_and_recovers_after_gateway_failure(monkeypatch):
+async def test_chat_sequential_fallback_on_single_gateway_and_recovery(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr('buwubot.models.time.monotonic', lambda: now[0])
+    seen = []
+    helium, flash, ds = 'gemini-helium', 'gemini-3.8-flash', 'cn:deepseek-v4.1-flash'
+    cfg = Settings(runtime_enabled=True, qq_enabled=True, workbuddy_url='http://gw.test/v1', workbuddy_key='gw-key',
+                   chat_gateway_model=f'{helium}, {flash}，{ds}')
+
+    def handler(request):
+        assert request.url.host == 'gw.test'
+        assert request.headers['authorization'] == 'Bearer gw-key'
+        model = json.loads(request.content)['model']
+        seen.append(model)
+        if model == helium and 1000 < now[0] < 1090:
+            return httpx.Response(429)
+        if model == flash and 1020 <= now[0] < 1060:
+            return httpx.Response(503)
+        return httpx.Response(200, json={'choices': [{'message': {'content': 'ok'}}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = HealthModelClient(ModelClient(cfg, http=http))
+        # Normal: uses first candidate (helium)
+        assert (await client.call('chat', [], reply_style='casual')).model == helium
+        assert (await client.call('chat', [], reply_style='help')).model == helium
+        # helium fails -> falls back to flash
+        now[0] = 1001
+        assert (await client.call('chat', [])).model == flash
+        # helium cooling, flash fails -> falls back to ds
+        now[0] = 1020
+        assert (await client.call('chat', [])).model == ds
+        # both helium and flash cooling -> directly uses ds
+        now[0] = 1025
+        assert (await client.call('chat', [])).model == ds
+        # after cooldowns expire -> recovers back to helium
+        now[0] = 1200
+        assert (await client.call('chat', [])).model == helium
+        # non-chat role still uses primary_model
+        assert (await client.call('planning', [])).model == cfg.primary_model
+    assert seen == [helium, helium, helium, flash, flash, ds, ds, helium, cfg.primary_model]
+    assert 'chat_gateway_key' not in cfg.public()
+
+
+async def test_chat_all_candidates_failing_raises_and_respects_custom_chat_gateway(monkeypatch):
     now = [1000.0]
     monkeypatch.setattr('buwubot.models.time.monotonic', lambda: now[0])
     calls = []
     cfg = Settings(runtime_enabled=True, qq_enabled=True, workbuddy_url='http://old.test/v1', workbuddy_key='old',
-        chat_gateway_url='http://new.test/v1', chat_gateway_key='new',
-        chat_gateway_model='pg/gemini-3.8-flash')
+                   chat_gateway_url='http://new.test/v1', chat_gateway_key='new',
+                   chat_gateway_model='gemini-helium, gemini-3.8-flash')
 
     def handler(request):
-        host = request.url.host
-        calls.append(host)
-        if host == 'new.test' and now[0] < 1100:
-            return httpx.Response(503)
-        assert request.headers['authorization'] == ('Bearer new' if host == 'new.test' else 'Bearer old')
-        return httpx.Response(200, json={'choices':[{'message':{'content':'ok'}}]})
+        calls.append((request.url.host, json.loads(request.content)['model']))
+        return httpx.Response(503)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        client = HealthModelClient(ModelClient(cfg, http=http))
-        assert (await client.call('chat', [])).model == cfg.primary_model
-        await client.call('chat', [])
-        await client.call('memory', [])
-        now[0] += 400
-        assert (await client.call('chat', [])).model == cfg.chat_gateway_model
-    assert calls == ['new.test', 'old.test', 'old.test', 'old.test', 'new.test']
-    assert 'chat_gateway_key' not in cfg.public()
-
-
-async def test_casual_routing_falls_back_directly_to_ds_and_recovers(monkeypatch):
-    now = [1000.0]
-    monkeypatch.setattr('buwubot.models.time.monotonic', lambda: now[0])
-    lite, flash = 'ag/gemini-3.5-flash-lite', 'pg/gemini-3.8-flash'
-    seen = []
-    cfg = Settings(runtime_enabled=True, qq_enabled=True, chat_gateway_url='http://chat.test/v1', chat_gateway_model=flash,
-                   casual_gateway_model=lite)
-
-    def handler(request):
-        model = json.loads(request.content)['model']
-        seen.append(model)
-        if model == lite and 1000 < now[0] < 1090:
-            return httpx.Response(503)
-        return httpx.Response(200, json={'choices':[{'message':{'content':'ok'}}]})
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        client = HealthModelClient(ModelClient(cfg, http=http))
-        assert (await client.call('chat', [], reply_style='casual')).model == lite
-        assert (await client.call('chat', [], reply_style='help')).model == flash
-        now[0] = 1001
-        assert (await client.call('chat', [], reply_style='casual')).model == cfg.primary_model
-        now[0] = 1020
-        assert (await client.call('chat', [], reply_style='casual')).model == cfg.primary_model
-        now[0] = 1031
-        assert (await client.call('chat', [], reply_style='casual')).model == cfg.primary_model
-        now[0] = 1061
-        assert (await client.call('chat', [], reply_style='casual')).model == cfg.primary_model
-        now[0] = 1091
-        assert (await client.call('chat', [], reply_style='casual')).model == lite
-        assert (await client.call('planning', [])).model == cfg.primary_model
-    ds = cfg.primary_model
-    assert seen == [lite, flash, lite, ds, ds, lite, ds, ds, lite, ds]
+        client = ModelClient(cfg, http=http)
+        with pytest.raises(ModelUnavailable):
+            await client.call('chat', [])
+        # Both are now in cooldown; next immediate call reports cooling without hitting upstream
+        with pytest.raises(ModelUnavailable, match='冷却'):
+            await client.call('chat', [])
+    assert calls == [('new.test', 'gemini-helium'), ('new.test', 'gemini-3.8-flash')]
 
 
 async def test_auxiliary_expression_can_contribute_text_but_effects_stay_coordinated():
