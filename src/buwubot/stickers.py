@@ -38,6 +38,7 @@ class StickerCandidate(BaseModel):
 
 class MediaStore:
     MAX_BYTES = 20 * 1024 * 1024
+    MAX_VIDEO_BYTES = 50 * 1024 * 1024
 
     def __init__(self, store: Store, directory: Path):
         self.store, self.directory = store, Path(directory).resolve()
@@ -73,6 +74,37 @@ class MediaStore:
 
     def save(self, content: bytes) -> dict:
         extension, mime = self.inspect(content)
+        digest = hashlib.sha256(content).hexdigest()
+        name = f"{digest}.{extension}"
+        destination = self.directory / name
+        if not destination.exists():
+            temporary = self.directory / f".{digest}-{uuid.uuid4().hex}.tmp"
+            try:
+                with temporary.open("wb") as output:
+                    output.write(content)
+                    output.flush()
+                    os.fsync(output.fileno())
+                os.replace(temporary, destination)
+            finally:
+                temporary.unlink(missing_ok=True)
+        now = time.time()
+        with self.store.transaction() as db:
+            db.execute("INSERT INTO media VALUES(?,?,?,?,?,NULL) ON CONFLICT(hash) "
+                       "DO UPDATE SET last_seen=excluded.last_seen", (digest, name, mime, now, now))
+        return {"hash": digest, "filename": name, "mime": mime}
+
+    @classmethod
+    def inspect_video(cls, content: bytes) -> tuple[str, str]:
+        if not content or len(content) > cls.MAX_VIDEO_BYTES:
+            raise ValueError("video exceeds size limit")
+        if len(content) >= 12 and content[4:8] == b"ftyp":
+            return "mp4", "video/mp4"
+        if len(content) >= 4 and content[:4] == b"\x1a\x45\xdf\xa3":
+            return "webm", "video/webm"
+        raise ValueError("unsupported video format")
+
+    def save_video(self, content: bytes) -> dict:
+        extension, mime = self.inspect_video(content)
         digest = hashlib.sha256(content).hexdigest()
         name = f"{digest}.{extension}"
         destination = self.directory / name

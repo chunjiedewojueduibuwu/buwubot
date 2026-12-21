@@ -552,6 +552,13 @@ class BotEngine:
             return
         try:
             ref = ConversationRef.from_key(message.group_id)
+            ack = (getattr(match['command'], 'ack_reply', '') or '').strip()
+            if ack and match.get('args_text'):
+                try:
+                    await self.qq.send(message.group_id, [{'type': 'text', 'data': {'text': ack}}],
+                                       reply_id=message.message_id)
+                except ChannelError:
+                    pass
             result = await self.skill_plugins.run_command(
                 match,
                 text=message.text,
@@ -560,14 +567,25 @@ class BotEngine:
                 group_id=message.group_id,
                 is_group=ref.kind == 'group',
             )
-            if not result.get('handled') or not result.get('reply'):
+            if not result.get('handled'):
                 return
             if not self.qq_allowed() or self._stopping or self.qq is None or not getattr(self.qq, 'connected', True):
                 return
-            segments = [{'type': 'text', 'data': {'text': result['reply']}}]
+            segments = []
+            if result.get('reply'):
+                segments.append({'type': 'text', 'data': {'text': result['reply']}})
+            for asset in result.get('images', []):
+                segments.append({'type': 'image', 'data': {'file': self.media.path(asset).as_uri()}})
+            for asset in result.get('videos', []):
+                segments.append({'type': 'video', 'data': {'file': self.media.path(asset).as_uri()}})
+            if not segments:
+                return
             sent_id = await self.qq.send(message.group_id, segments, reply_id=message.message_id)
             now = self.clock().timestamp()
             own_id = f'{message.group_id}:id:{sent_id}' if sent_id else f'direct:{message.id}'
+            archive_text = result['reply'] or (
+                '[视频]' if result.get('videos') else ('[图片]' if result.get('images') else '')
+            )
             self.memory.archive.accept(
                 Message(
                     id=own_id,
@@ -578,7 +596,7 @@ class BotEngine:
                     time=now,
                     nickname=self.settings.persona_name,
                     display_name=self.settings.persona_name,
-                    text=result['reply'],
+                    text=archive_text,
                     segments=segments,
                 ),
                 self.settings,
@@ -2027,12 +2045,16 @@ class BotEngine:
             result = payload["tool_result"]
             assets = list(dict.fromkeys([asset for entry in history
                 for asset in entry.get('tool_result',{}).get('images',[])] + result['images']))
-            if len(assets) > 10:
-                self.queue.defer(job['id'],'工具图片较多，保留结果等待检查',
+            video_assets = list(dict.fromkeys([asset for entry in history
+                for asset in entry.get('tool_result',{}).get('videos',[])] + result.get('videos', [])))
+            if len(assets) > 10 or len(video_assets) > 4:
+                self.queue.defer(job['id'],'工具媒体较多，保留结果等待检查',
                                  now=self.clock().timestamp(),needs_attention=True)
                 return
             images = [{"type":"image", "data":{"file":self.media.path(asset).as_uri()}}
                       for asset in assets]
+            videos = [{"type":"video", "data":{"file":self.media.path(asset).as_uri()}}
+                      for asset in video_assets]
             history_context = self._tool_source_context(history)
             completion_messages = [
                 {"role":"system", "content":TOOL_REPLY_PROMPT + REPLY_STYLE_TASKS[style]},
@@ -2105,7 +2127,7 @@ class BotEngine:
             text = decision.get("text", "")
             if not isinstance(text, str) or not text.strip():
                 raise ValueError("tool reply requires primary text")
-            payload["segments"] = [{"type":"text", "data":{"text":text.strip()}}, *images]
+            payload["segments"] = [{"type":"text", "data":{"text":text.strip()}}, *images, *videos]
             payload["persona_hash"] = persona_hash
             payload.pop('expression_reviewed',None)
             if self.settings.scene_analysis_enabled:

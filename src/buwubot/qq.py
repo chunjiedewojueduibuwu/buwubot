@@ -158,9 +158,27 @@ class QQAdapter:
     async def send_to(self, target: ConversationRef, segments: list[dict], reply_id=None) -> str:
         if target.channel_id != self.plugin_id:
             raise QQError("conversation belongs to another channel plugin")
-        parts = ([{"type": "reply", "data": {"id": reply_id}}] if reply_id else []) + segments
         field = "group_id" if target.kind == "group" else "user_id"
-        result = await self.call(f"send_{target.kind}_msg", {field: target.target_id, "message": parts})
+        action = f"send_{target.kind}_msg"
+        videos = [seg for seg in segments if isinstance(seg, dict) and seg.get("type") == "video"]
+        other = [seg for seg in segments if not (isinstance(seg, dict) and seg.get("type") == "video")]
+        if videos and (other or len(videos) > 1):
+            first_id = ""
+            if other:
+                parts = ([{"type": "reply", "data": {"id": reply_id}}] if reply_id else []) + other
+                result = await self.call(action, {field: target.target_id, "message": parts})
+                if not result.get("message_id"):
+                    raise SendUncertain("QQ did not acknowledge a message identifier")
+                first_id = str(result["message_id"])
+            for video in videos:
+                result = await self.call(action, {field: target.target_id, "message": [video]})
+                if not result.get("message_id"):
+                    raise SendUncertain("QQ did not acknowledge a message identifier")
+                if not first_id:
+                    first_id = str(result["message_id"])
+            return first_id
+        parts = ([{"type": "reply", "data": {"id": reply_id}}] if (reply_id and not videos) else []) + segments
+        result = await self.call(action, {field: target.target_id, "message": parts})
         if not result.get("message_id"):
             raise SendUncertain("QQ did not acknowledge a message identifier")
         return str(result["message_id"])

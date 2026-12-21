@@ -15,6 +15,7 @@ class ToolResult(BaseModel):
     message: str = Field(default="", max_length=6000)
     operation_id: str = Field(default="", max_length=500)
     images: list[str] = Field(default_factory=list, max_length=10)
+    videos: list[str] = Field(default_factory=list, max_length=4)
     evidence_images: list[str] = Field(default_factory=list, max_length=10)
     next_arguments: dict[str, JsonValue] | None = None
     data: dict[str, JsonValue] = Field(default_factory=dict)
@@ -28,10 +29,10 @@ class ToolResult(BaseModel):
                 or len(json.dumps(self.next_arguments,ensure_ascii=False,allow_nan=False).encode()) > 16384):
             raise ValueError('invalid tool continuation')
         if any(len(value) != 64 or any(c not in "0123456789abcdef" for c in value)
-               for value in self.images + self.evidence_images):
-            raise ValueError("tool images must reference registered asset hashes")
-        if self.state != "succeeded" and (self.images or self.evidence_images):
-            raise ValueError("unfinished tools cannot supply result images")
+               for value in self.images + self.videos + self.evidence_images):
+            raise ValueError("tool media must reference registered asset hashes")
+        if self.state != "succeeded" and (self.images or self.videos or self.evidence_images):
+            raise ValueError("unfinished tools cannot supply result media")
         if len(json.dumps(self.data, ensure_ascii=False, allow_nan=False).encode()) > 65536:
             raise ValueError("structured tool data exceeds 64 KiB")
         return self
@@ -41,18 +42,22 @@ class ToolRegistry:
     def __init__(self):
         self.handlers = {}
         self._registered = {}
+        self._timeouts = {}
 
-    def register(self, name: str, handler, *, description: str, input_schema: dict, continuation=False):
+    def register(self, name: str, handler, *, description: str, input_schema: dict,
+                 continuation=False, timeout: int = 30):
         if (not re.fullmatch(r'[a-z][a-z0-9_]{0,63}', name) or
                 name in {'image_generate', 'image_edit'} or name in self._registered or name in self.handlers):
             raise ValueError('invalid, reserved or duplicate tool name')
         if (not callable(handler) or not isinstance(description, str) or not description.strip()
                 or len(description) > 1000 or not isinstance(input_schema, dict)
-                or input_schema.get('type') != 'object' or type(continuation) is not bool):
+                or input_schema.get('type') != 'object' or type(continuation) is not bool
+                or type(timeout) is not int or not 1 <= timeout <= 300):
             raise ValueError('tool requires a handler, description and object input schema')
         schema = json.loads(json.dumps(input_schema, allow_nan=False))
         self._registered[name] = ({'name':name, 'description':description, 'input':schema,
                                   'continuation':continuation}, handler)
+        self._timeouts[name] = timeout
         self.enable(name)
 
     def disable(self, name: str):
@@ -66,6 +71,7 @@ class ToolRegistry:
     def unregister(self, name: str):
         self.disable(name)
         del self._registered[name]
+        self._timeouts.pop(name, None)
 
     def definitions(self) -> list[dict]:
         builtins = [
@@ -113,7 +119,8 @@ class ToolRegistry:
         if handler is None:
             return {"state": "unavailable", "message": "暂时还不会画图" if name in
                     {'image_generate', 'image_edit'} else "该技能尚未启用或已移除"}
-        async with asyncio.timeout(30):
+        timeout = self._timeouts.get(name, 30)
+        async with asyncio.timeout(timeout):
             result = await handler(payload | {"request_id":request_id, "operation_id":operation_id})
         result = ToolResult.model_validate(result)
         if result.next_arguments is not None and not self.continues(name):

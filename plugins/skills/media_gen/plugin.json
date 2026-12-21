@@ -1,0 +1,114 @@
+{
+  "format_version": 1,
+  "kind": "skill",
+  "id": "media_gen",
+  "name": "生图与视频",
+  "version": "1.0.0",
+  "description": "支持 .img / .画图 生图与 .vid / .视频 生成视频的直通指令，同时支持自然语言聊天调用工具生成图片和视频。",
+  "entrypoint": "main.py",
+  "tools": [
+    {
+      "name": "generate_image",
+      "description": "当用户用自然语言请求画图、生成图片、创作插画或视觉画面时调用。传入清晰具体的画面描述 prompt，工具会生成图片并随回复一起发送给用户。",
+      "timeout": 120,
+      "input": {
+        "type": "object",
+        "properties": {
+          "prompt": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          }
+        },
+        "required": ["prompt"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "generate_video",
+      "description": "当用户用自然语言请求生成视频、动画或动态短片时调用。传入清晰具体的视频画面与动作描述 prompt，生成耗时约 1~2 分钟，完成后会直接发送 MP4 视频给用户。",
+      "timeout": 260,
+      "input": {
+        "type": "object",
+        "properties": {
+          "prompt": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          }
+        },
+        "required": ["prompt"],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "commands": [
+    {
+      "name": "image_command",
+      "prefixes": [".img", "。img", ".draw", "。draw", ".画图", "。画图", ".生图", "。生图"],
+      "description": "直接根据提示词生成图片（例如 .img 戴宇航员头盔的橘猫）",
+      "direct_reply": true,
+      "timeout": 120,
+      "ack_reply": "🎨 正在生成图片，请稍等~"
+    },
+    {
+      "name": "video_command",
+      "prefixes": [".vid", "。vid", ".video", "。video", ".视频", "。视频", ".生视频", "。生视频"],
+      "description": "直接根据提示词生成视频（例如 .video 宇航员橘猫在月球漫步）",
+      "direct_reply": true,
+      "timeout": 260,
+      "ack_reply": "🎬 正在生成视频，大约需要 1~2 分钟，请稍等~"
+    }
+  ],
+  "settings": [
+    {
+      "name": "api_base_url",
+      "label": "OpenAI 兼容接口地址（如 http://127.0.0.1:3065/v1）",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "name": "api_key",
+      "label": "接口密钥（Bearer Token）",
+      "type": "string",
+      "default": "",
+      "secret": true
+    },
+    {
+      "name": "image_model",
+      "label": "生图模型名",
+      "type": "string",
+      "default": "gemini-3.1-flash-image"
+    },
+    {
+      "name": "video_model",
+      "label": "生视频模型名",
+      "type": "string",
+      "default": "gemini-video"
+    },
+    {
+      "name": "image_endpoint",
+      "label": "生图接口路径（/images/generations 或 /chat/completions）",
+      "type": "string",
+      "default": "/images/generations"
+    },
+    {
+      "name": "video_endpoint",
+      "label": "生视频接口路径",
+      "type": "string",
+      "default": "/chat/completions"
+    },
+    {
+      "name": "image_timeout",
+      "label": "生图超时秒数（15至180）",
+      "type": "integer",
+      "default": 90
+    },
+    {
+      "name": "video_timeout",
+      "label": "生视频超时秒数（30至250）",
+      "type": "integer",
+      "default": 240
+    }
+  ]
+}

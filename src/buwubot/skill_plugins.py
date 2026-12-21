@@ -60,6 +60,7 @@ class SkillTool(BaseModel):
     description: str = Field(min_length=1,max_length=1000)
     input: dict
     continuation: bool = Field(default=False, strict=True)
+    timeout: int = Field(default=25, ge=5, le=300)
 
 
 class SkillCommand(BaseModel):
@@ -68,6 +69,8 @@ class SkillCommand(BaseModel):
     prefixes: list[str] = Field(min_length=1, max_length=16)
     description: str = Field(min_length=1, max_length=300)
     direct_reply: bool = Field(default=True, strict=True)
+    timeout: int = Field(default=8, ge=3, le=300)
+    ack_reply: str = Field(default='', max_length=200)
 
     @model_validator(mode='after')
     def check_prefixes(self):
@@ -105,7 +108,7 @@ class Manifest(BaseModel):
         probe = ToolRegistry()
         for tool in self.tools:
             probe.register(tool.name,lambda _:None,description=tool.description,input_schema=tool.input,
-                           continuation=tool.continuation)
+                           continuation=tool.continuation,timeout=min(300, max(30, tool.timeout)))
         return self
 
 
@@ -219,7 +222,7 @@ class SkillPlugins:
             for tool in manifest.tools:
                 handler = partial(self._run,row['digest'],manifest,config,tool.name)
                 self.tools.register(tool.name,handler,description=tool.description,input_schema=tool.input,
-                                    continuation=tool.continuation)
+                                    continuation=tool.continuation,timeout=min(300, max(30, tool.timeout)))
                 self._owned[row['id']].append(tool.name)
                 if not row['enabled']:
                     self.tools.disable(tool.name)
@@ -280,14 +283,25 @@ class SkillPlugins:
         }
         result = await self._exec_process(
             match['digest'], match['manifest'], request_obj,
-            timeout=min(self.call_timeout, 8),
+            timeout=cmd.timeout,
         )
         if not isinstance(result, dict):
             raise TypeError('plugin command result must be an object')
         handled = bool(result.get('handled'))
         reply = str(result.get('reply') or '').strip()[:2000]
         private_reply = str(result.get('private_reply') or '').strip()[:2000]
-        return {'handled': handled, 'reply': reply, 'private_reply': private_reply}
+        images: list[str] = []
+        videos: list[str] = []
+        if handled and result.get('result_files'):
+            work = (self.directory / 'data' / match['manifest'].id).resolve()
+            images, videos = self._import_result_files(work, result.get('result_files'))
+        return {
+            'handled': handled,
+            'reply': reply,
+            'private_reply': private_reply,
+            'images': images,
+            'videos': videos,
+        }
 
     def install(self,package: bytes):
         require_coordinator()
@@ -433,25 +447,67 @@ class SkillPlugins:
                         self._safe_remove(folder)
 
     async def _run(self,digest,manifest,config,name,arguments):
+        declaration = next(tool for tool in manifest.tools if tool.name == name)
         result = await self._exec_process(
             digest, manifest,
             {'protocol_version':1,'tool':name,'arguments':arguments,'config':config},
+            timeout=declaration.timeout,
         )
-        declaration = next(tool for tool in manifest.tools if tool.name == name)
         if (isinstance(result,dict) and result.get('next_arguments') is not None
                 and not declaration.continuation):
             raise ValueError('tool has no continuation permission')
-        return self._import_assets(result)
+        work = (self.directory / 'data' / manifest.id).resolve()
+        return self._import_assets(result, work=work)
 
-    def _import_assets(self, result):
+    def _import_result_files(self, work: Path, items):
+        if not isinstance(items, list) or len(items) > 10:
+            raise ValueError('invalid plugin result_files')
+        if items and self.media is None:
+            raise ValueError('media registration unavailable')
+        images: list[str] = []
+        videos: list[str] = []
+        staged: list[tuple[str, bytes, Path]] = []
+        for entry in items:
+            if not isinstance(entry, dict) or set(entry) != {'kind', 'path'}:
+                raise ValueError('invalid plugin result file entry')
+            kind = entry['kind']
+            rel = entry['path']
+            if kind not in {'image', 'video'} or not isinstance(rel, str) or not rel or rel.startswith(('/', '\\')):
+                raise ValueError('invalid plugin result file descriptor')
+            candidate = (work / rel).resolve()
+            if not candidate.is_relative_to(work) or candidate.is_symlink() or not candidate.is_file():
+                raise ValueError('plugin result file path is invalid')
+            content = candidate.read_bytes()
+            if kind == 'image':
+                self.media.inspect(content)
+            else:
+                self.media.inspect_video(content)
+            staged.append((kind, content, candidate))
+        for kind, content, candidate in staged:
+            if kind == 'image':
+                saved = self.media.save(content)
+                if saved['hash'] not in images:
+                    images.append(saved['hash'])
+            else:
+                saved = self.media.save_video(content)
+                if saved['hash'] not in videos:
+                    videos.append(saved['hash'])
+            with suppress(OSError):
+                candidate.unlink()
+        return images, videos
+
+    def _import_assets(self, result, *, work: Path | None = None):
         if not isinstance(result, dict):
             raise TypeError('plugin result must be an object')
         result = dict(result)
         assets = result.pop('assets', [])
+        result_files = result.pop('result_files', [])
         if not isinstance(assets, list) or len(assets) > 10:
             raise ValueError('invalid plugin assets')
         if assets and (self.media is None or result.get('state') != 'succeeded'):
             raise ValueError('image registration unavailable or unfinished')
+        if result_files and (self.media is None or work is None or result.get('state') != 'succeeded'):
+            raise ValueError('result media registration unavailable or unfinished')
         decoded = {}
         for asset in assets:
             if (not isinstance(asset, dict) or set(asset) != {'hash', 'base64'}
@@ -472,6 +528,19 @@ class SkillPlugins:
         if any(not isinstance(image,str) for image in images):
             raise ValueError('invalid image reference')
         result['evidence_images'] = list(dict.fromkeys(images + list(decoded)))
+        imported_images, imported_videos = (
+            self._import_result_files(work, result_files) if result_files else ([], [])
+        )
+        if imported_images:
+            existing_images = result.get('images', [])
+            if not isinstance(existing_images, list):
+                raise TypeError('invalid image references')
+            result['images'] = list(dict.fromkeys([*existing_images, *imported_images]))
+        if imported_videos:
+            existing_videos = result.get('videos', [])
+            if not isinstance(existing_videos, list):
+                raise TypeError('invalid video references')
+            result['videos'] = list(dict.fromkeys([*existing_videos, *imported_videos]))
         validated = ToolResult.model_validate(result).model_dump()
         # Validate the complete payload before registering any new image.
         for content in decoded.values():
