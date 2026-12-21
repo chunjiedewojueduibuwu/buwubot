@@ -52,7 +52,7 @@ class ToolRegistry:
         if (not callable(handler) or not isinstance(description, str) or not description.strip()
                 or len(description) > 1000 or not isinstance(input_schema, dict)
                 or input_schema.get('type') != 'object' or type(continuation) is not bool
-                or type(timeout) is not int or not 1 <= timeout <= 300):
+                or type(timeout) is not int or not 1 <= timeout <= 900):
             raise ValueError('tool requires a handler, description and object input schema')
         schema = json.loads(json.dumps(input_schema, allow_nan=False))
         self._registered[name] = ({'name':name, 'description':description, 'input':schema,

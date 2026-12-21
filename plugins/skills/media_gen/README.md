@@ -19,3 +19,4 @@
 - **接口密钥（`api_key`）**：对应网关的 Bearer Token
 - **生图模型名（`image_model`）**：默认 `gemini-3.1-flash-image`（走 `/images/generations`）
 - **生视频模型名（`video_model`）**：默认 `gemini-video`（走 `/chat/completions`，自动解析内嵌 MP4/WebM）
+- **最大并行数（`max_concurrency`）**：默认 `1`（图片与视频共用同一队列，严格串行；可按需调大至 `1~10`）

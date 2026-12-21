@@ -5,7 +5,7 @@ import io
 import json
 import threading
 from datetime import datetime
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -40,43 +40,58 @@ def _sample_mp4_bytes() -> bytes:
 
 
 class _MockMediaGateway:
-    def __init__(self, png_bytes: bytes, mp4_bytes: bytes):
+    def __init__(self, png_bytes: bytes, mp4_bytes: bytes, *, delay: float = 0.0):
         self.png_b64 = base64.b64encode(png_bytes).decode('ascii')
         self.mp4_b64 = base64.b64encode(mp4_bytes).decode('ascii')
+        self.delay = delay
         self.requests: list[tuple[str, dict]] = []
+        self._lock = threading.Lock()
+        self.active = 0
+        self.peak_active = 0
         gateway = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
+                import time as _time
                 length = int(self.headers.get('Content-Length', '0'))
                 body = json.loads(self.rfile.read(length).decode('utf-8'))
-                gateway.requests.append((self.path, body))
-                if self.path == '/v1/images/generations':
-                    payload = {'data': [{'b64_json': gateway.png_b64}]}
-                elif self.path == '/v1/chat/completions':
-                    payload = {
-                        'choices': [{
-                            'message': {
-                                'role': 'assistant',
-                                'content': f'[video.mp4](data:video/mp4;base64,{gateway.mp4_b64})',
-                            }
-                        }]
-                    }
-                else:
-                    self.send_response(404)
+                with gateway._lock:
+                    gateway.active += 1
+                    gateway.peak_active = max(gateway.peak_active, gateway.active)
+                    gateway.requests.append((self.path, body))
+                try:
+                    if gateway.delay:
+                        _time.sleep(gateway.delay)
+                    if self.path == '/v1/images/generations':
+                        payload = {'data': [{'b64_json': gateway.png_b64}]}
+                    elif self.path == '/v1/chat/completions':
+                        payload = {
+                            'choices': [{
+                                'message': {
+                                    'role': 'assistant',
+                                    'content': f'[video.mp4](data:video/mp4;base64,{gateway.mp4_b64})',
+                                }
+                            }]
+                        }
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    raw = json.dumps(payload).encode('utf-8')
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(raw)))
                     self.end_headers()
-                    return
-                raw = json.dumps(payload).encode('utf-8')
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.send_header('Content-Length', str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
+                    self.wfile.write(raw)
+                finally:
+                    with gateway._lock:
+                        gateway.active -= 1
 
             def log_message(self, format, *args):
                 return
 
-        self.server = HTTPServer(('127.0.0.1', 0), Handler)
+        server_cls = ThreadingHTTPServer if delay else HTTPServer
+        self.server = server_cls(('127.0.0.1', 0), Handler)
         self.port = self.server.server_port
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
 
@@ -207,6 +222,62 @@ async def test_media_gen_direct_commands_and_tools_end_to_end(tmp_path):
             # Temp output files inside plugin work dir should be cleaned up
             work_out = tmp_path / 'skills' / 'data' / 'media_gen' / 'output'
             assert not list(work_out.glob('*'))
+    finally:
+        await engine.close()
+        store.close()
+
+
+async def test_media_gen_shared_concurrency_limit_serial_and_parallel(tmp_path):
+    packager = _load_packager()
+    media_zip = next(
+        p for p in packager.package_skills(ROOT, tmp_path / 'dist')
+        if p.name.startswith('media_gen-')
+    )
+    png = _sample_png_bytes()
+    mp4 = _sample_mp4_bytes()
+    now = datetime(2026, 12, 14, 18, 0, tzinfo=ZoneInfo('Asia/Shanghai'))
+    store, engine, _, _ = build(tmp_path, lambda: now)
+    plugins = SkillPlugins(store, engine.tools, tmp_path / 'skills', media=engine.media)
+    engine.skill_plugins = plugins
+    try:
+        with _MockMediaGateway(png, mp4, delay=0.25) as gw:
+            installed = await engine.coordinator.commit(lambda: plugins.install(media_zip.read_bytes()))
+            assert installed['config']['max_concurrency'] == 1
+            configured = await engine.coordinator.commit(lambda: plugins.configure(
+                'media_gen',
+                {'api_base_url': gw.base_url, 'api_key': 'test-key'},
+                expected_revision=installed['revision'],
+            ))
+            enabled = await engine.coordinator.commit(lambda: plugins.set_enabled(
+                'media_gen', True, expected_revision=configured['revision'],
+            ))
+
+            # 1. Default max_concurrency=1: image command + video command + image tool must run strictly serially
+            match_img = plugins.match_command('.img 猫')
+            match_vid = plugins.match_command('.video 猫')
+            r1, r2, r3 = await asyncio.gather(
+                plugins.run_command(match_img, text='.img 猫'),
+                plugins.run_command(match_vid, text='.video 猫'),
+                engine.tools.invoke('generate_image', {'prompt': '狗'}),
+            )
+            assert r1['images'] and r2['videos'] and r3['state'] == 'succeeded'
+            assert gw.peak_active == 1
+
+            # 2. Increase max_concurrency=2: image + video can run in parallel up to 2
+            gw.peak_active = 0
+            await engine.coordinator.commit(lambda: plugins.configure(
+                'media_gen',
+                {'max_concurrency': 2},
+                expected_revision=enabled['revision'],
+            ))
+            match_img2 = plugins.match_command('.img 猫2')
+            match_vid2 = plugins.match_command('.video 猫2')
+            p1, p2 = await asyncio.gather(
+                plugins.run_command(match_img2, text='.img 猫2'),
+                plugins.run_command(match_vid2, text='.video 猫2'),
+            )
+            assert p1['images'] and p2['videos']
+            assert gw.peak_active == 2
     finally:
         await engine.close()
         store.close()

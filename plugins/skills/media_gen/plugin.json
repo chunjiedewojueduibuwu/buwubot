@@ -3,7 +3,7 @@
   "kind": "skill",
   "id": "media_gen",
   "name": "生图与视频",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "支持 .img / .画图 生图与 .vid / .视频 生成视频的直通指令，同时支持自然语言聊天调用工具生成图片和视频。",
   "entrypoint": "main.py",
   "tools": [
@@ -97,6 +97,12 @@
       "label": "生视频接口路径",
       "type": "string",
       "default": "/chat/completions"
+    },
+    {
+      "name": "max_concurrency",
+      "label": "最大并行数（1为严格串行，图片与视频共用）",
+      "type": "integer",
+      "default": 1
     },
     {
       "name": "image_timeout",

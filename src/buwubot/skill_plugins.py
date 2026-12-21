@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from functools import partial
 from pathlib import Path
 from typing import Literal
@@ -158,6 +158,7 @@ class SkillPlugins:
         self.active_calls = {}
         self.call_timeout = 25
         self._owned,self._commands,self._errors,self._retired = {},{},{},set()
+        self._semaphores: dict[str, asyncio.Semaphore] = {}
         with store.transaction() as db:
             db.execute('CREATE TABLE IF NOT EXISTS skill_plugins('
                 'id TEXT PRIMARY KEY,manifest TEXT NOT NULL,digest TEXT NOT NULL,'
@@ -206,6 +207,7 @@ class SkillPlugins:
         for name in self._owned.pop(pid,[]):
             self.tools.unregister(name)
         self._commands.pop(pid, None)
+        self._semaphores.pop(pid, None)
 
     def _attach(self,row):
         self._detach(row['id'])
@@ -218,11 +220,16 @@ class SkillPlugins:
             if not (folder / manifest.entrypoint).is_file():
                 raise ValueError('missing plugin entrypoint')
             config = json.loads(row['config'])
+            if isinstance(config.get('max_concurrency'), int) and type(config.get('max_concurrency')) is int:
+                limit = max(1, min(10, config['max_concurrency']))
+                self._semaphores[row['id']] = asyncio.Semaphore(limit)
+            has_limit = row['id'] in self._semaphores
             self._owned[row['id']] = []
             for tool in manifest.tools:
                 handler = partial(self._run,row['digest'],manifest,config,tool.name)
+                reg_timeout = min(900, max(30, tool.timeout * (3 if has_limit else 1)))
                 self.tools.register(tool.name,handler,description=tool.description,input_schema=tool.input,
-                                    continuation=tool.continuation,timeout=min(300, max(30, tool.timeout)))
+                                    continuation=tool.continuation,timeout=reg_timeout)
                 self._owned[row['id']].append(tool.name)
                 if not row['enabled']:
                     self.tools.disable(tool.name)
@@ -266,6 +273,15 @@ class SkillPlugins:
             }
         return None
 
+    @asynccontextmanager
+    async def _plugin_slot(self, pid: str):
+        sem = self._semaphores.get(pid)
+        if sem is None:
+            yield
+            return
+        async with sem:
+            yield
+
     async def run_command(self, match: dict, *, text: str, sender_name: str = '',
                           user_id: str = '', group_id: str = '', is_group: bool = True) -> dict:
         cmd = match['command']
@@ -281,10 +297,11 @@ class SkillPlugins:
             'is_group': is_group,
             'config': match['config'],
         }
-        result = await self._exec_process(
-            match['digest'], match['manifest'], request_obj,
-            timeout=cmd.timeout,
-        )
+        async with self._plugin_slot(match['manifest'].id):
+            result = await self._exec_process(
+                match['digest'], match['manifest'], request_obj,
+                timeout=cmd.timeout,
+            )
         if not isinstance(result, dict):
             raise TypeError('plugin command result must be an object')
         handled = bool(result.get('handled'))
@@ -448,11 +465,12 @@ class SkillPlugins:
 
     async def _run(self,digest,manifest,config,name,arguments):
         declaration = next(tool for tool in manifest.tools if tool.name == name)
-        result = await self._exec_process(
-            digest, manifest,
-            {'protocol_version':1,'tool':name,'arguments':arguments,'config':config},
-            timeout=declaration.timeout,
-        )
+        async with self._plugin_slot(manifest.id):
+            result = await self._exec_process(
+                digest, manifest,
+                {'protocol_version':1,'tool':name,'arguments':arguments,'config':config},
+                timeout=declaration.timeout,
+            )
         if (isinstance(result,dict) and result.get('next_arguments') is not None
                 and not declaration.continuation):
             raise ValueError('tool has no continuation permission')
