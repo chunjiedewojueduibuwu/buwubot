@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import uuid
 import zipfile
 from contextlib import asynccontextmanager, suppress
 from functools import partial
@@ -282,9 +283,36 @@ class SkillPlugins:
         async with sem:
             yield
 
+    def _stage_reference_images(self, work: Path, hashes):
+        if not hashes:
+            return [], []
+        if not isinstance(hashes, list) or len(hashes) > 4:
+            raise ValueError('invalid reference_images')
+        if self.media is None:
+            raise ValueError('media store unavailable for reference images')
+        in_dir = work / 'inputs'
+        in_dir.mkdir(parents=True, exist_ok=True)
+        rel_paths: list[str] = []
+        created: list[Path] = []
+        for h in hashes:
+            if not isinstance(h, str) or not re.fullmatch(r'[0-9a-f]{64}', h):
+                raise ValueError('invalid reference image hash')
+            src = self.media.path(h)
+            if not src.is_file():
+                raise ValueError('reference image file missing')
+            dst = in_dir / f'{uuid.uuid4().hex}{src.suffix}'
+            shutil.copyfile(src, dst)
+            created.append(dst)
+            rel_paths.append(dst.relative_to(work).as_posix())
+        return rel_paths, created
+
     async def run_command(self, match: dict, *, text: str, sender_name: str = '',
-                          user_id: str = '', group_id: str = '', is_group: bool = True) -> dict:
+                          user_id: str = '', group_id: str = '', is_group: bool = True,
+                          reference_images=None) -> dict:
         cmd = match['command']
+        work = (self.directory / 'data' / match['manifest'].id).resolve()
+        work.mkdir(parents=True, exist_ok=True)
+        rel_refs, staged_files = self._stage_reference_images(work, reference_images or [])
         request_obj = {
             'protocol_version': 1,
             'command': cmd.name,
@@ -295,13 +323,19 @@ class SkillPlugins:
             'user_id': user_id,
             'group_id': group_id,
             'is_group': is_group,
+            'reference_images': rel_refs,
             'config': match['config'],
         }
-        async with self._plugin_slot(match['manifest'].id):
-            result = await self._exec_process(
-                match['digest'], match['manifest'], request_obj,
-                timeout=cmd.timeout,
-            )
+        try:
+            async with self._plugin_slot(match['manifest'].id):
+                result = await self._exec_process(
+                    match['digest'], match['manifest'], request_obj,
+                    timeout=cmd.timeout,
+                )
+        finally:
+            for path in staged_files:
+                with suppress(OSError):
+                    path.unlink()
         if not isinstance(result, dict):
             raise TypeError('plugin command result must be an object')
         handled = bool(result.get('handled'))
@@ -310,7 +344,6 @@ class SkillPlugins:
         images: list[str] = []
         videos: list[str] = []
         if handled and result.get('result_files'):
-            work = (self.directory / 'data' / match['manifest'].id).resolve()
             images, videos = self._import_result_files(work, result.get('result_files'))
         return {
             'handled': handled,
@@ -465,16 +498,26 @@ class SkillPlugins:
 
     async def _run(self,digest,manifest,config,name,arguments):
         declaration = next(tool for tool in manifest.tools if tool.name == name)
-        async with self._plugin_slot(manifest.id):
-            result = await self._exec_process(
-                digest, manifest,
-                {'protocol_version':1,'tool':name,'arguments':arguments,'config':config},
-                timeout=declaration.timeout,
-            )
+        work = (self.directory / 'data' / manifest.id).resolve()
+        work.mkdir(parents=True, exist_ok=True)
+        raw_refs = arguments.get('reference_images') if isinstance(arguments, dict) else None
+        rel_refs, staged_files = self._stage_reference_images(work, raw_refs or [])
+        request_obj = {'protocol_version':1,'tool':name,'arguments':arguments,'config':config}
+        if rel_refs:
+            request_obj['reference_images'] = rel_refs
+        try:
+            async with self._plugin_slot(manifest.id):
+                result = await self._exec_process(
+                    digest, manifest, request_obj,
+                    timeout=declaration.timeout,
+                )
+        finally:
+            for path in staged_files:
+                with suppress(OSError):
+                    path.unlink()
         if (isinstance(result,dict) and result.get('next_arguments') is not None
                 and not declaration.continuation):
             raise ValueError('tool has no continuation permission')
-        work = (self.directory / 'data' / manifest.id).resolve()
         return self._import_assets(result, work=work)
 
     def _import_result_files(self, work: Path, items):

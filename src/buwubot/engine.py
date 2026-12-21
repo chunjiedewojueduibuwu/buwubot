@@ -6,6 +6,7 @@ import json
 import re
 import time
 from collections import deque
+from contextlib import suppress
 from copy import copy
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -547,6 +548,30 @@ class BotEngine:
                                        source_time=message.time)
         return message
 
+    async def _collect_command_reference_images(self, message: Message) -> list[str]:
+        if self.qq is None or self.media is None:
+            return []
+        image_segs = [
+            seg for seg in (message.segments or [])
+            if isinstance(seg, dict) and seg.get('type') == 'image'
+        ]
+        if len(image_segs) < 4:
+            quotes = self.memory.archive.quoted([message], limit=1, settings=self.settings)
+            if quotes:
+                for seg in (quotes[0].segments or []):
+                    if isinstance(seg, dict) and seg.get('type') == 'image':
+                        image_segs.append(seg)
+                        if len(image_segs) >= 4:
+                            break
+        hashes: list[str] = []
+        for seg in image_segs[:4]:
+            with suppress(ChannelError, httpx.HTTPError, ValueError, OSError):
+                content = await self.qq.fetch_image(seg, max_bytes=self.media.MAX_BYTES)
+                saved = self.media.save(content)
+                if saved['hash'] not in hashes:
+                    hashes.append(saved['hash'])
+        return hashes
+
     async def _run_direct_command(self, message: Message, match: dict):
         if not self.qq_allowed() or self._stopping or self.qq is None or not getattr(self.qq, 'connected', True):
             return
@@ -559,6 +584,7 @@ class BotEngine:
                                        reply_id=message.message_id)
                 except ChannelError:
                     pass
+            ref_hashes = await self._collect_command_reference_images(message)
             result = await self.skill_plugins.run_command(
                 match,
                 text=message.text,
@@ -566,6 +592,7 @@ class BotEngine:
                 user_id=message.user_id,
                 group_id=message.group_id,
                 is_group=ref.kind == 'group',
+                reference_images=ref_hashes,
             )
             if not result.get('handled'):
                 return

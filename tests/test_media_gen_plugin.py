@@ -65,11 +65,16 @@ class _MockMediaGateway:
                     if self.path == '/v1/images/generations':
                         payload = {'data': [{'b64_json': gateway.png_b64}]}
                     elif self.path == '/v1/chat/completions':
+                        model_name = str(body.get('model') or '')
+                        if 'image' in model_name:
+                            content = f'![img](data:image/png;base64,{gateway.png_b64})'
+                        else:
+                            content = f'[video.mp4](data:video/mp4;base64,{gateway.mp4_b64})'
                         payload = {
                             'choices': [{
                                 'message': {
                                     'role': 'assistant',
-                                    'content': f'[video.mp4](data:video/mp4;base64,{gateway.mp4_b64})',
+                                    'content': content,
                                 }
                             }]
                         }
@@ -278,6 +283,92 @@ async def test_media_gen_shared_concurrency_limit_serial_and_parallel(tmp_path):
             )
             assert p1['images'] and p2['videos']
             assert gw.peak_active == 2
+    finally:
+        await engine.close()
+        store.close()
+
+
+async def test_media_gen_reference_images_command_and_tool(tmp_path):
+    packager = _load_packager()
+    media_zip = next(
+        p for p in packager.package_skills(ROOT, tmp_path / 'dist')
+        if p.name.startswith('media_gen-')
+    )
+    png = _sample_png_bytes()
+    mp4 = _sample_mp4_bytes()
+    now = datetime(2026, 12, 14, 18, 0, tzinfo=ZoneInfo('Asia/Shanghai'))
+    store, engine, qq, _ = build(tmp_path, lambda: now)
+    plugins = SkillPlugins(store, engine.tools, tmp_path / 'skills', media=engine.media)
+    engine.skill_plugins = plugins
+
+    async def fake_fetch_image(segment, *, max_bytes):
+        return png
+
+    qq.fetch_image = fake_fetch_image
+    try:
+        with _MockMediaGateway(png, mp4) as gw:
+            installed = await engine.coordinator.commit(lambda: plugins.install(media_zip.read_bytes()))
+            configured = await engine.coordinator.commit(lambda: plugins.configure(
+                'media_gen',
+                {'api_base_url': gw.base_url, 'api_key': 'test-key', 'image_endpoint': '/chat/completions'},
+                expected_revision=installed['revision'],
+            ))
+            await engine.coordinator.commit(lambda: plugins.set_enabled(
+                'media_gen', True, expected_revision=configured['revision'],
+            ))
+
+            # 1. Direct command with attached image in the same message
+            engine.ingest({
+                'post_type': 'message', 'message_type': 'group', 'group_id': 123,
+                'self_id': 11, 'user_id': 22, 'message_id': 30, 'time': now.timestamp(),
+                'message': [
+                    {'type': 'image', 'data': {'url': 'https://multimedia.nt.qq.com.cn/demo.png'}},
+                    {'type': 'text', 'data': {'text': '.img 改成赛博朋克风格'}},
+                ],
+            })
+            if engine._direct_command_tasks:
+                await asyncio.gather(*list(engine._direct_command_tasks))
+            assert len(gw.requests) == 1
+            req_content = gw.requests[0][1]['messages'][0]['content']
+            assert isinstance(req_content, list)
+            assert any(p.get('type') == 'image_url' and p['image_url']['url'].startswith('data:image/png;base64,')
+                       for p in req_content)
+            assert '参考原图 1 张' in qq.sent[-1][1][0]['data']['text']
+
+            # 2. Direct command quoting an earlier image message
+            engine.ingest({
+                'post_type': 'message', 'message_type': 'group', 'group_id': 123,
+                'self_id': 11, 'user_id': 22, 'message_id': 31, 'time': now.timestamp(),
+                'message': [{'type': 'image', 'data': {'url': 'https://multimedia.nt.qq.com.cn/ref2.png'}}],
+            })
+            engine.ingest({
+                'post_type': 'message', 'message_type': 'group', 'group_id': 123,
+                'self_id': 11, 'user_id': 22, 'message_id': 32, 'time': now.timestamp(),
+                'message': [
+                    {'type': 'reply', 'data': {'id': '31'}},
+                    {'type': 'text', 'data': {'text': '.video 让画面里的猫动起来'}},
+                ],
+            })
+            if engine._direct_command_tasks:
+                await asyncio.gather(*list(engine._direct_command_tasks))
+            assert len(gw.requests) == 2
+            vid_content = gw.requests[1][1]['messages'][0]['content']
+            assert isinstance(vid_content, list)
+            assert any(p.get('type') == 'image_url' for p in vid_content)
+
+            # 3. Natural language tool with reference_images=[asset_hash]
+            saved = engine.media.save(png)
+            tool_res = await engine.tools.invoke('generate_image', {
+                'prompt': '把猫换成戴墨镜',
+                'reference_images': [saved['hash']],
+            })
+            assert tool_res['state'] == 'succeeded'
+            assert tool_res['data']['reference_count'] == 1
+            assert isinstance(gw.requests[2][1]['messages'][0]['content'], list)
+
+            # Staged inputs should be cleaned up
+            work_in = tmp_path / 'skills' / 'data' / 'media_gen' / 'inputs'
+            assert not list(work_in.glob('*'))
     finally:
         await engine.close()
         store.close()

@@ -227,7 +227,31 @@ def _post_with_retry(url: str, *, headers: dict[str, str], body: dict, timeout: 
     raise ValueError(f'{label}接口调用失败（{last_err}）')
 
 
-def generate_image(prompt: str, config: dict) -> dict:
+def _image_mime_for(content: bytes) -> str:
+    ext = _detect_image_ext(content)
+    return {'png': 'image/png', 'jpg': 'image/jpeg', 'webp': 'image/webp', 'gif': 'image/gif'}[ext]
+
+
+def _build_user_content(prompt: str, ref_paths: list[str] | None):
+    cleaned = prompt.strip()
+    paths = [p for p in (ref_paths or []) if isinstance(p, str) and p.strip()]
+    if not paths:
+        return cleaned
+    parts: list[dict] = [{'type': 'text', 'text': cleaned}]
+    for rel in paths[:4]:
+        file_path = Path(rel)
+        if not file_path.is_file():
+            continue
+        raw = file_path.read_bytes()
+        if len(raw) > MAX_IMAGE_BYTES:
+            raise ValueError('参考原图超过 20 MB 限制')
+        mime = _image_mime_for(raw)
+        b64 = base64.b64encode(raw).decode('ascii')
+        parts.append({'type': 'image_url', 'image_url': {'url': f'data:{mime};base64,{b64}'}})
+    return parts if len(parts) > 1 else cleaned
+
+
+def generate_image(prompt: str, config: dict, *, ref_paths: list[str] | None = None) -> dict:
     base_url = str(config.get('api_base_url') or '').strip()
     api_key = str(config.get('api_key') or '').strip()
     model = str(config.get('image_model') or 'gemini-3.1-flash-image').strip()
@@ -237,11 +261,13 @@ def generate_image(prompt: str, config: dict) -> dict:
         raise ValueError('尚未配置生图与视频插件的接口地址（api_base_url）')
     if not prompt.strip():
         raise ValueError('请提供画图提示词')
-    url = _endpoint_url(base_url, endpoint)
-    if endpoint.rstrip('/').endswith('/chat/completions'):
+    has_refs = bool(ref_paths)
+    effective_endpoint = '/chat/completions' if has_refs else endpoint
+    url = _endpoint_url(base_url, effective_endpoint)
+    if effective_endpoint.rstrip('/').endswith('/chat/completions'):
         body = {
             'model': model,
-            'messages': [{'role': 'user', 'content': prompt.strip()}],
+            'messages': [{'role': 'user', 'content': _build_user_content(prompt, ref_paths)}],
             'stream': False,
         }
     else:
@@ -264,10 +290,11 @@ def generate_image(prompt: str, config: dict) -> dict:
         'size_bytes': len(content),
         'elapsed_seconds': elapsed,
         'model': model,
+        'reference_count': len(ref_paths or []),
     }
 
 
-def generate_video(prompt: str, config: dict) -> dict:
+def generate_video(prompt: str, config: dict, *, ref_paths: list[str] | None = None) -> dict:
     base_url = str(config.get('api_base_url') or '').strip()
     api_key = str(config.get('api_key') or '').strip()
     model = str(config.get('video_model') or 'gemini-video').strip()
@@ -280,7 +307,7 @@ def generate_video(prompt: str, config: dict) -> dict:
     url = _endpoint_url(base_url, endpoint)
     body = {
         'model': model,
-        'messages': [{'role': 'user', 'content': prompt.strip()}],
+        'messages': [{'role': 'user', 'content': _build_user_content(prompt, ref_paths)}],
         'stream': False,
     }
     started = time.monotonic()
@@ -296,6 +323,7 @@ def generate_video(prompt: str, config: dict) -> dict:
         'size_bytes': len(content),
         'elapsed_seconds': elapsed,
         'model': model,
+        'reference_count': len(ref_paths or []),
     }
 
 
@@ -303,15 +331,17 @@ def handle_command(payload: dict) -> dict:
     command = str(payload.get('command') or '').strip()
     args_text = str(payload.get('args_text') or '').strip()
     config = payload.get('config') or {}
+    ref_paths = payload.get('reference_images') or []
 
     if command == 'image_command':
         if not args_text:
-            return {'handled': True, 'reply': '🎨 用法：.img 画面描述（例如 .img 戴宇航员头盔的橘猫）'}
+            return {'handled': True, 'reply': '🎨 用法：.img 画面描述（可附带或引用原图参考，例如 .img 把背景换成雪山）'}
         try:
-            info = generate_image(args_text, config)
+            info = generate_image(args_text, config, ref_paths=ref_paths)
+            ref_tag = f'，参考原图 {info["reference_count"]} 张' if info['reference_count'] else ''
             return {
                 'handled': True,
-                'reply': f'🎨 图片已生成（耗时 {info["elapsed_seconds"]}s）',
+                'reply': f'🎨 图片已生成（耗时 {info["elapsed_seconds"]}s{ref_tag}）',
                 'result_files': [{'kind': 'image', 'path': info['path']}],
             }
         except (ValueError, httpx.HTTPError, OSError) as exc:
@@ -319,12 +349,13 @@ def handle_command(payload: dict) -> dict:
 
     if command == 'video_command':
         if not args_text:
-            return {'handled': True, 'reply': '🎬 用法：.video 视频画面描述（例如 .video 宇航员橘猫在月球漫步）'}
+            return {'handled': True, 'reply': '🎬 用法：.video 视频画面描述（可附带或引用原图参考，例如 .video 让图里的猫动起来）'}
         try:
-            info = generate_video(args_text, config)
+            info = generate_video(args_text, config, ref_paths=ref_paths)
+            ref_tag = f'，参考原图 {info["reference_count"]} 张' if info['reference_count'] else ''
             return {
                 'handled': True,
-                'reply': f'🎬 视频已生成（耗时 {info["elapsed_seconds"]}s）',
+                'reply': f'🎬 视频已生成（耗时 {info["elapsed_seconds"]}s{ref_tag}）',
                 'result_files': [{'kind': 'video', 'path': info['path']}],
             }
         except (ValueError, httpx.HTTPError, OSError) as exc:
@@ -338,30 +369,35 @@ def handle_tool(payload: dict) -> dict:
     args = payload.get('arguments') or {}
     config = payload.get('config') or {}
     prompt = str(args.get('prompt') or '').strip()
+    ref_paths = payload.get('reference_images') or []
 
     try:
         if tool == 'generate_image':
-            info = generate_image(prompt, config)
+            info = generate_image(prompt, config, ref_paths=ref_paths)
+            ref_note = f'（参考了 {info["reference_count"]} 张原图）' if info['reference_count'] else ''
             return {
                 'state': 'succeeded',
-                'message': f'已根据提示词生成图片（耗时 {info["elapsed_seconds"]}s），图片会随回复一起发送给用户。',
+                'message': f'已根据提示词生成图片{ref_note}（耗时 {info["elapsed_seconds"]}s），图片会随回复一起发送给用户。',
                 'result_files': [{'kind': 'image', 'path': info['path']}],
                 'data': {
                     'model': info['model'],
                     'elapsed_seconds': info['elapsed_seconds'],
                     'size_bytes': info['size_bytes'],
+                    'reference_count': info['reference_count'],
                 },
             }
         if tool == 'generate_video':
-            info = generate_video(prompt, config)
+            info = generate_video(prompt, config, ref_paths=ref_paths)
+            ref_note = f'（参考了 {info["reference_count"]} 张原图）' if info['reference_count'] else ''
             return {
                 'state': 'succeeded',
-                'message': f'已根据提示词生成 MP4 视频（耗时 {info["elapsed_seconds"]}s），视频会随回复发送给用户。',
+                'message': f'已根据提示词生成 MP4 视频{ref_note}（耗时 {info["elapsed_seconds"]}s），视频会随回复发送给用户。',
                 'result_files': [{'kind': 'video', 'path': info['path']}],
                 'data': {
                     'model': info['model'],
                     'elapsed_seconds': info['elapsed_seconds'],
                     'size_bytes': info['size_bytes'],
+                    'reference_count': info['reference_count'],
                 },
             }
         return {'state': 'failed', 'message': f'未知工具：{tool}'}
