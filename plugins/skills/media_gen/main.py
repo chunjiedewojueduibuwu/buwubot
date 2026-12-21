@@ -202,6 +202,31 @@ def _api_error_detail(resp: httpx.Response) -> str:
     return f'HTTP {resp.status_code}: {(resp.text or "").strip()[:200]}'
 
 
+RETRYABLE_STATUSES = {502, 503, 504}
+
+
+def _post_with_retry(url: str, *, headers: dict[str, str], body: dict, timeout: float, label: str) -> dict:
+    last_err = ''
+    for attempt in range(2):
+        try:
+            with _client_for(url, timeout) as client:
+                resp = client.post(url, headers=headers, json=body)
+        except httpx.TransportError as exc:
+            last_err = str(exc)[:200] or type(exc).__name__
+            if attempt == 0:
+                time.sleep(2.0)
+                continue
+            raise ValueError(f'{label}接口连接中断（{last_err}）') from exc
+        if resp.status_code == 200:
+            return resp.json()
+        detail = _api_error_detail(resp)
+        if resp.status_code in RETRYABLE_STATUSES and attempt == 0:
+            time.sleep(2.0)
+            continue
+        raise ValueError(f'{label}接口调用失败（{detail}）')
+    raise ValueError(f'{label}接口调用失败（{last_err}）')
+
+
 def generate_image(prompt: str, config: dict) -> dict:
     base_url = str(config.get('api_base_url') or '').strip()
     api_key = str(config.get('api_key') or '').strip()
@@ -227,11 +252,7 @@ def generate_image(prompt: str, config: dict) -> dict:
             'response_format': 'b64_json',
         }
     started = time.monotonic()
-    with _client_for(url, timeout) as client:
-        resp = client.post(url, headers=_headers(api_key), json=body)
-        if resp.status_code != 200:
-            raise ValueError(f'生图接口调用失败（{_api_error_detail(resp)}）')
-        data = resp.json()
+    data = _post_with_retry(url, headers=_headers(api_key), body=body, timeout=timeout, label='生图')
     content = _extract_image_bytes(data, timeout=min(timeout, 45.0), api_key=api_key)
     if len(content) > MAX_IMAGE_BYTES:
         raise ValueError('生成的图片超过 20 MB 限制')
@@ -263,11 +284,7 @@ def generate_video(prompt: str, config: dict) -> dict:
         'stream': False,
     }
     started = time.monotonic()
-    with _client_for(url, timeout) as client:
-        resp = client.post(url, headers=_headers(api_key), json=body)
-        if resp.status_code != 200:
-            raise ValueError(f'生视频接口调用失败（{_api_error_detail(resp)}）')
-        data = resp.json()
+    data = _post_with_retry(url, headers=_headers(api_key), body=body, timeout=timeout, label='生视频')
     content = _extract_video_bytes(data, timeout=min(timeout, 60.0), api_key=api_key)
     if len(content) > MAX_VIDEO_BYTES:
         raise ValueError('生成的视频超过 50 MB 限制')

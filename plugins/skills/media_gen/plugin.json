@@ -3,7 +3,7 @@
   "kind": "skill",
   "id": "media_gen",
   "name": "生图与视频",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "支持 .img / .画图 生图与 .vid / .视频 生成视频的直通指令，同时支持自然语言聊天调用工具生成图片和视频。",
   "entrypoint": "main.py",
   "tools": [
