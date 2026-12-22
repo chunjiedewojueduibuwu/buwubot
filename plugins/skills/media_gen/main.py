@@ -338,10 +338,9 @@ def handle_command(payload: dict) -> dict:
             return {'handled': True, 'reply': '🎨 用法：.img 画面描述（可附带或引用原图参考，例如 .img 把背景换成雪山）'}
         try:
             info = generate_image(args_text, config, ref_paths=ref_paths)
-            ref_tag = f'，参考原图 {info["reference_count"]} 张' if info['reference_count'] else ''
             return {
                 'handled': True,
-                'reply': f'🎨 图片已生成（耗时 {info["elapsed_seconds"]}s{ref_tag}）',
+                'reply': '',
                 'result_files': [{'kind': 'image', 'path': info['path']}],
             }
         except (ValueError, httpx.HTTPError, OSError) as exc:
@@ -352,10 +351,9 @@ def handle_command(payload: dict) -> dict:
             return {'handled': True, 'reply': '🎬 用法：.video 视频画面描述（可附带或引用原图参考，例如 .video 让图里的猫动起来）'}
         try:
             info = generate_video(args_text, config, ref_paths=ref_paths)
-            ref_tag = f'，参考原图 {info["reference_count"]} 张' if info['reference_count'] else ''
             return {
                 'handled': True,
-                'reply': f'🎬 视频已生成（耗时 {info["elapsed_seconds"]}s{ref_tag}）',
+                'reply': '',
                 'result_files': [{'kind': 'video', 'path': info['path']}],
             }
         except (ValueError, httpx.HTTPError, OSError) as exc:

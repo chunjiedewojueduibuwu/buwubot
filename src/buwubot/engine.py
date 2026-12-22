@@ -575,15 +575,18 @@ class BotEngine:
     async def _run_direct_command(self, message: Message, match: dict):
         if not self.qq_allowed() or self._stopping or self.qq is None or not getattr(self.qq, 'connected', True):
             return
+        ack_msg_id = ''
         try:
             ref = ConversationRef.from_key(message.group_id)
             ack = (getattr(match['command'], 'ack_reply', '') or '').strip()
             if ack and match.get('args_text'):
                 try:
-                    await self.qq.send(message.group_id, [{'type': 'text', 'data': {'text': ack}}],
-                                       reply_id=message.message_id)
+                    ack_msg_id = str(await self.qq.send(
+                        message.group_id, [{'type': 'text', 'data': {'text': ack}}],
+                        reply_id=message.message_id,
+                    ) or '')
                 except ChannelError:
-                    pass
+                    ack_msg_id = ''
             ref_hashes = await self._collect_command_reference_images(message)
             result = await self.skill_plugins.run_command(
                 match,
@@ -638,6 +641,12 @@ class BotEngine:
                     pass
         except (ChannelError, TimeoutError, ValueError, TypeError, OSError) as exc:
             self.store.event('command', f'直通指令跳过：{str(exc)[:160]}', {'plugin_id': match['plugin_id']})
+        finally:
+            if ack_msg_id and self.qq is not None and getattr(self.qq, 'connected', True):
+                delete_fn = getattr(self.qq, 'delete_msg', None)
+                if callable(delete_fn):
+                    with suppress(ChannelError):
+                        await delete_fn(ack_msg_id)
 
     def _message_chat_priority(self, message, settings):
         if message.recalled or message.user_id == settings.self_id:

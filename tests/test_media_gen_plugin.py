@@ -174,6 +174,12 @@ async def test_media_gen_direct_commands_and_tools_end_to_end(tmp_path):
     store, engine, qq, _ = build(tmp_path, lambda: now)
     plugins = SkillPlugins(store, engine.tools, tmp_path / 'skills', media=engine.media)
     engine.skill_plugins = plugins
+    recalled: list[str] = []
+
+    async def fake_delete_msg(msg_id: str) -> None:
+        recalled.append(msg_id)
+
+    qq.delete_msg = fake_delete_msg
     try:
         with _MockMediaGateway(png, mp4) as gw:
             installed = await engine.coordinator.commit(lambda: plugins.install(media_zip.read_bytes()))
@@ -186,7 +192,7 @@ async def test_media_gen_direct_commands_and_tools_end_to_end(tmp_path):
                 'media_gen', True, expected_revision=configured['revision'],
             ))
 
-            # 1. Direct command: .img
+            # 1. Direct command: .img (recalls ack, sends image without extra status text)
             engine.ingest({
                 'post_type': 'message', 'message_type': 'group', 'group_id': 123,
                 'self_id': 11, 'user_id': 22, 'message_id': 20, 'time': now.timestamp(),
@@ -197,9 +203,11 @@ async def test_media_gen_direct_commands_and_tools_end_to_end(tmp_path):
             assert len(qq.sent) == 2
             assert '正在生成图片' in qq.sent[0][1][0]['data']['text']
             img_segs = qq.sent[1][1]
-            assert any(s['type'] == 'image' and s['data']['file'].startswith('file://') for s in img_segs)
+            assert len(img_segs) == 1 and img_segs[0]['type'] == 'image'
+            assert img_segs[0]['data']['file'].startswith('file://')
+            assert len(recalled) == 1
 
-            # 2. Direct command: .video
+            # 2. Direct command: .video (recalls ack, sends video without extra status text)
             qq.sent.clear()
             engine.ingest({
                 'post_type': 'message', 'message_type': 'group', 'group_id': 123,
@@ -211,7 +219,9 @@ async def test_media_gen_direct_commands_and_tools_end_to_end(tmp_path):
             assert len(qq.sent) == 2
             assert '正在生成视频' in qq.sent[0][1][0]['data']['text']
             vid_segs = qq.sent[1][1]
-            assert any(s['type'] == 'video' and s['data']['file'].startswith('file://') for s in vid_segs)
+            assert len(vid_segs) == 1 and vid_segs[0]['type'] == 'video'
+            assert vid_segs[0]['data']['file'].startswith('file://')
+            assert len(recalled) == 2
 
             # 3. Natural language tools: generate_image & generate_video
             img_res = await engine.tools.invoke('generate_image', {'prompt': '一只晒太阳的猫'})
@@ -333,7 +343,7 @@ async def test_media_gen_reference_images_command_and_tool(tmp_path):
             assert isinstance(req_content, list)
             assert any(p.get('type') == 'image_url' and p['image_url']['url'].startswith('data:image/png;base64,')
                        for p in req_content)
-            assert '参考原图 1 张' in qq.sent[-1][1][0]['data']['text']
+            assert len(qq.sent[-1][1]) == 1 and qq.sent[-1][1][0]['type'] == 'image'
 
             # 2. Direct command quoting an earlier image message
             engine.ingest({

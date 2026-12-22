@@ -183,6 +183,13 @@ class QQAdapter:
             raise SendUncertain("QQ did not acknowledge a message identifier")
         return str(result["message_id"])
 
+    async def delete_msg(self, message_id: str) -> None:
+        raw = str(message_id or "").strip()
+        if not raw:
+            return
+        parsed: int | str = int(raw) if raw.lstrip("-").isdigit() else raw
+        await self.call("delete_msg", {"message_id": parsed})
+
     async def history(self, group_id: str, *, count: int = 100,
                       before: str | None = None) -> list[dict]:
         return await self.history_for(ConversationRef.from_key(group_id), count=count,
