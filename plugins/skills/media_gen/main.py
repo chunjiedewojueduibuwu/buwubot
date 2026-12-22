@@ -211,6 +211,8 @@ def _post_with_retry(url: str, *, headers: dict[str, str], body: dict, timeout: 
         try:
             with _client_for(url, timeout) as client:
                 resp = client.post(url, headers=headers, json=body)
+        except httpx.TimeoutException as exc:
+            raise ValueError(f'{label}接口等待超时（已等待 {int(timeout)} 秒）') from exc
         except httpx.TransportError as exc:
             last_err = str(exc)[:200] or type(exc).__name__
             if attempt == 0:
@@ -256,7 +258,7 @@ def generate_image(prompt: str, config: dict, *, ref_paths: list[str] | None = N
     api_key = str(config.get('api_key') or '').strip()
     model = str(config.get('image_model') or 'gemini-3.1-flash-image').strip()
     endpoint = str(config.get('image_endpoint') or '/images/generations').strip()
-    timeout = float(_clamp(config.get('image_timeout'), 15, 180, 90))
+    timeout = float(_clamp(config.get('image_timeout'), 15, 300, 180))
     if not base_url:
         raise ValueError('尚未配置生图与视频插件的接口地址（api_base_url）')
     if not prompt.strip():
@@ -299,7 +301,7 @@ def generate_video(prompt: str, config: dict, *, ref_paths: list[str] | None = N
     api_key = str(config.get('api_key') or '').strip()
     model = str(config.get('video_model') or 'gemini-video').strip()
     endpoint = str(config.get('video_endpoint') or '/chat/completions').strip()
-    timeout = float(_clamp(config.get('video_timeout'), 30, 250, 240))
+    timeout = float(_clamp(config.get('video_timeout'), 30, 600, 600))
     if not base_url:
         raise ValueError('尚未配置生图与视频插件的接口地址（api_base_url）')
     if not prompt.strip():

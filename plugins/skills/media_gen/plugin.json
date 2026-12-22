@@ -3,14 +3,14 @@
   "kind": "skill",
   "id": "media_gen",
   "name": "生图与视频",
-  "version": "1.1.2",
+  "version": "1.1.3",
   "description": "支持 .img / .画图 生图（含附带或引用原图参考）与 .vid / .视频 生成视频（含原图参考），同时支持自然语言聊天调用。",
   "entrypoint": "main.py",
   "tools": [
     {
       "name": "generate_image",
       "description": "当用户用自然语言请求画图、生成图片、改图或参考原图创作时调用。传入清晰具体的画面描述 prompt；如果用户附带了图片或引用了图片要求参考/改图，务必把 image_analyses 里对应的 asset_hash 放进 reference_images 数组传入。",
-      "timeout": 120,
+      "timeout": 240,
       "interruptible": false,
       "input": {
         "type": "object",
@@ -37,7 +37,7 @@
     {
       "name": "generate_video",
       "description": "当用户用自然语言请求生成视频、动画或图生视频时调用。传入清晰具体的视频画面与动作描述 prompt；如果用户附带或引用了原图作为参考画面，务必把 image_analyses 里对应的 asset_hash 放进 reference_images 数组传入。生成耗时约 1~2 分钟，完成后会直接发送 MP4 视频给用户。",
-      "timeout": 260,
+      "timeout": 660,
       "interruptible": false,
       "input": {
         "type": "object",
@@ -68,7 +68,7 @@
       "prefixes": [".img", "。img", ".draw", "。draw", ".画图", "。画图", ".生图", "。生图"],
       "description": "直接根据提示词生成图片（例如 .img 戴宇航员头盔的橘猫）",
       "direct_reply": true,
-      "timeout": 120,
+      "timeout": 240,
       "ack_reply": "🎨 正在生成图片，请稍等~"
     },
     {
@@ -76,7 +76,7 @@
       "prefixes": [".vid", "。vid", ".video", "。video", ".视频", "。视频", ".生视频", "。生视频"],
       "description": "直接根据提示词生成视频（例如 .video 宇航员橘猫在月球漫步）",
       "direct_reply": true,
-      "timeout": 260,
+      "timeout": 660,
       "ack_reply": "🎬 正在生成视频，大约需要 1~2 分钟，请稍等~"
     }
   ],
@@ -126,15 +126,15 @@
     },
     {
       "name": "image_timeout",
-      "label": "生图超时秒数（15至180）",
+      "label": "生图超时秒数（15至300）",
       "type": "integer",
-      "default": 90
+      "default": 180
     },
     {
       "name": "video_timeout",
-      "label": "生视频超时秒数（30至250）",
+      "label": "生视频超时秒数（30至600）",
       "type": "integer",
-      "default": 240
+      "default": 600
     }
   ]
 }

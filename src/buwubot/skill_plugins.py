@@ -61,7 +61,7 @@ class SkillTool(BaseModel):
     description: str = Field(min_length=1,max_length=1000)
     input: dict
     continuation: bool = Field(default=False, strict=True)
-    timeout: int = Field(default=25, ge=5, le=300)
+    timeout: int = Field(default=25, ge=5, le=900)
     interruptible: bool = Field(default=True, strict=True)
 
 
@@ -71,7 +71,7 @@ class SkillCommand(BaseModel):
     prefixes: list[str] = Field(min_length=1, max_length=16)
     description: str = Field(min_length=1, max_length=300)
     direct_reply: bool = Field(default=True, strict=True)
-    timeout: int = Field(default=8, ge=3, le=300)
+    timeout: int = Field(default=8, ge=3, le=900)
     ack_reply: str = Field(default='', max_length=200)
 
     @model_validator(mode='after')
@@ -110,7 +110,7 @@ class Manifest(BaseModel):
         probe = ToolRegistry()
         for tool in self.tools:
             probe.register(tool.name,lambda _:None,description=tool.description,input_schema=tool.input,
-                           continuation=tool.continuation,timeout=min(300, max(30, tool.timeout)),
+                           continuation=tool.continuation,timeout=min(1800, max(30, tool.timeout)),
                            interruptible=tool.interruptible)
         return self
 
@@ -230,7 +230,7 @@ class SkillPlugins:
             self._owned[row['id']] = []
             for tool in manifest.tools:
                 handler = partial(self._run,row['digest'],manifest,config,tool.name)
-                reg_timeout = min(900, max(30, tool.timeout * (3 if has_limit else 1)))
+                reg_timeout = min(1800, max(30, tool.timeout * (3 if has_limit else 1)))
                 self.tools.register(tool.name,handler,description=tool.description,input_schema=tool.input,
                                     continuation=tool.continuation,timeout=reg_timeout,
                                     interruptible=tool.interruptible)
