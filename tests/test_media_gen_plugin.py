@@ -382,3 +382,45 @@ async def test_media_gen_reference_images_command_and_tool(tmp_path):
     finally:
         await engine.close()
         store.close()
+
+
+async def test_pause_tools_does_not_cancel_non_interruptible_media_tool(tmp_path):
+    packager = _load_packager()
+    media_zip = next(
+        p for p in packager.package_skills(ROOT, tmp_path / 'dist')
+        if p.name.startswith('media_gen-')
+    )
+    png = _sample_png_bytes()
+    mp4 = _sample_mp4_bytes()
+    now = datetime(2026, 12, 14, 18, 0, tzinfo=ZoneInfo('Asia/Shanghai'))
+    store, engine, _, _ = build(tmp_path, lambda: now)
+    plugins = SkillPlugins(store, engine.tools, tmp_path / 'skills', media=engine.media)
+    engine.skill_plugins = plugins
+    try:
+        with _MockMediaGateway(png, mp4, delay=0.3) as gw:
+            installed = await engine.coordinator.commit(lambda: plugins.install(media_zip.read_bytes()))
+            configured = await engine.coordinator.commit(lambda: plugins.configure(
+                'media_gen',
+                {'api_base_url': gw.base_url, 'api_key': 'test-key'},
+                expected_revision=installed['revision'],
+            ))
+            await engine.coordinator.commit(lambda: plugins.set_enabled(
+                'media_gen', True, expected_revision=configured['revision'],
+            ))
+            assert engine.tools.is_interruptible('generate_video') is False
+            assert engine.tools.is_interruptible('generate_image') is False
+
+            phase_task = asyncio.create_task(engine._tool_phase(
+                engine.tools.invoke('generate_video', {'prompt': '一只猫'}),
+                '123',
+                pausable=engine.tools.is_interruptible('generate_video'),
+            ))
+            await asyncio.sleep(0.05)
+            # Simulate incoming group @mention calling pause_tools() mid-generation
+            engine.pause_tools()
+            result = await phase_task
+            assert result['state'] == 'succeeded'
+            assert len(result['videos']) == 1
+    finally:
+        await engine.close()
+        store.close()

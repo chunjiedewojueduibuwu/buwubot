@@ -3,7 +3,7 @@
   "kind": "skill",
   "id": "media_gen",
   "name": "生图与视频",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "支持 .img / .画图 生图（含附带或引用原图参考）与 .vid / .视频 生成视频（含原图参考），同时支持自然语言聊天调用。",
   "entrypoint": "main.py",
   "tools": [
@@ -11,6 +11,7 @@
       "name": "generate_image",
       "description": "当用户用自然语言请求画图、生成图片、改图或参考原图创作时调用。传入清晰具体的画面描述 prompt；如果用户附带了图片或引用了图片要求参考/改图，务必把 image_analyses 里对应的 asset_hash 放进 reference_images 数组传入。",
       "timeout": 120,
+      "interruptible": false,
       "input": {
         "type": "object",
         "properties": {
@@ -37,6 +38,7 @@
       "name": "generate_video",
       "description": "当用户用自然语言请求生成视频、动画或图生视频时调用。传入清晰具体的视频画面与动作描述 prompt；如果用户附带或引用了原图作为参考画面，务必把 image_analyses 里对应的 asset_hash 放进 reference_images 数组传入。生成耗时约 1~2 分钟，完成后会直接发送 MP4 视频给用户。",
       "timeout": 260,
+      "interruptible": false,
       "input": {
         "type": "object",
         "properties": {

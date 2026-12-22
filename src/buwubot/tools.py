@@ -43,21 +43,24 @@ class ToolRegistry:
         self.handlers = {}
         self._registered = {}
         self._timeouts = {}
+        self._interruptible = {}
 
     def register(self, name: str, handler, *, description: str, input_schema: dict,
-                 continuation=False, timeout: int = 30):
+                 continuation=False, timeout: int = 30, interruptible: bool = True):
         if (not re.fullmatch(r'[a-z][a-z0-9_]{0,63}', name) or
                 name in {'image_generate', 'image_edit'} or name in self._registered or name in self.handlers):
             raise ValueError('invalid, reserved or duplicate tool name')
         if (not callable(handler) or not isinstance(description, str) or not description.strip()
                 or len(description) > 1000 or not isinstance(input_schema, dict)
                 or input_schema.get('type') != 'object' or type(continuation) is not bool
-                or type(timeout) is not int or not 1 <= timeout <= 900):
+                or type(timeout) is not int or not 1 <= timeout <= 900
+                or type(interruptible) is not bool):
             raise ValueError('tool requires a handler, description and object input schema')
         schema = json.loads(json.dumps(input_schema, allow_nan=False))
         self._registered[name] = ({'name':name, 'description':description, 'input':schema,
                                   'continuation':continuation}, handler)
         self._timeouts[name] = timeout
+        self._interruptible[name] = interruptible
         self.enable(name)
 
     def disable(self, name: str):
@@ -72,6 +75,7 @@ class ToolRegistry:
         self.disable(name)
         del self._registered[name]
         self._timeouts.pop(name, None)
+        self._interruptible.pop(name, None)
 
     def definitions(self) -> list[dict]:
         builtins = [
@@ -85,6 +89,9 @@ class ToolRegistry:
 
     def continues(self, name):
         return bool(name in self._registered and self._registered[name][0]['continuation'])
+
+    def is_interruptible(self, name: str) -> bool:
+        return bool(self._interruptible.get(name, True))
 
     def validate_call(self, name, arguments):
         """Check the JSON envelope and declared scalar fields; providers validate semantics/nesting."""

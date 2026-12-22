@@ -159,6 +159,7 @@ class BotEngine:
         self.index = None
         self.learning = None
         self._tool_phases = {}
+        self._unpausable_tool_phases = set()
         self._image_download_lanes: dict[str, ImageDownloadLane] = {}
         self._sticker_adoption = None
         self._tool_pause_until = 0.0
@@ -1988,12 +1989,15 @@ class BotEngine:
     def pause_tools(self):
         self._tool_pause_until = time.monotonic() + 1
         for phase in tuple(self._tool_phases):
-            phase.cancel()
+            if phase not in self._unpausable_tool_phases:
+                phase.cancel()
 
-    async def _tool_phase(self, operation, key):
+    async def _tool_phase(self, operation, key, *, pausable: bool = True):
         phase = asyncio.create_task(operation)
         self._tool_phases[phase] = key
-        if not self.channel_allowed(key) or time.monotonic() < self._tool_pause_until:
+        if not pausable:
+            self._unpausable_tool_phases.add(phase)
+        if not self.channel_allowed(key) or (pausable and time.monotonic() < self._tool_pause_until):
             phase.cancel()
         try:
             return await phase
@@ -2003,6 +2007,7 @@ class BotEngine:
             raise WorkPaused('工具检查点保留，先处理呼叫或等待作息恢复') from None
         finally:
             self._tool_phases.pop(phase, None)
+            self._unpausable_tool_phases.discard(phase)
 
     async def _tool_job(self, job):
         if job["state"] in {"succeeded", "skipped_uncertain", "skipped_recalled", "skipped_duplicate"}:
@@ -2049,8 +2054,12 @@ class BotEngine:
             request_id += ':' + str(len(payload['sequence_seen'])) if sequence else ''
             payload['tool_call_started'] = True
             self.queue.payload(job['id'],payload)
-            result = await self._tool_phase(self.tools.invoke(payload["tool_name"], arguments,
-                request_id=request_id, operation_id=payload.get("operation_id", "")), key)
+            result = await self._tool_phase(
+                self.tools.invoke(payload["tool_name"], arguments,
+                                  request_id=request_id, operation_id=payload.get("operation_id", "")),
+                key,
+                pausable=self.tools.is_interruptible(payload["tool_name"]),
+            )
             if result["state"] == "unavailable":
                 self.queue.defer(job["id"], "工具处理器未加载，请检查配置", now=self.clock().timestamp(),
                                  needs_attention=True)

@@ -62,6 +62,7 @@ class SkillTool(BaseModel):
     input: dict
     continuation: bool = Field(default=False, strict=True)
     timeout: int = Field(default=25, ge=5, le=300)
+    interruptible: bool = Field(default=True, strict=True)
 
 
 class SkillCommand(BaseModel):
@@ -109,7 +110,8 @@ class Manifest(BaseModel):
         probe = ToolRegistry()
         for tool in self.tools:
             probe.register(tool.name,lambda _:None,description=tool.description,input_schema=tool.input,
-                           continuation=tool.continuation,timeout=min(300, max(30, tool.timeout)))
+                           continuation=tool.continuation,timeout=min(300, max(30, tool.timeout)),
+                           interruptible=tool.interruptible)
         return self
 
 
@@ -230,7 +232,8 @@ class SkillPlugins:
                 handler = partial(self._run,row['digest'],manifest,config,tool.name)
                 reg_timeout = min(900, max(30, tool.timeout * (3 if has_limit else 1)))
                 self.tools.register(tool.name,handler,description=tool.description,input_schema=tool.input,
-                                    continuation=tool.continuation,timeout=reg_timeout)
+                                    continuation=tool.continuation,timeout=reg_timeout,
+                                    interruptible=tool.interruptible)
                 self._owned[row['id']].append(tool.name)
                 if not row['enabled']:
                     self.tools.disable(tool.name)
