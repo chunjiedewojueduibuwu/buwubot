@@ -253,8 +253,14 @@ class ModelClient:
                             is_last_candidate=(idx == len(candidates) - 1), **kwargs
                         )
                     except ModelUnavailable as exc:
-                        if not exc.shared:
+                        if exc.needs_attention:
                             raise
+                        if not exc.shared:
+                            if idx == len(candidates) - 1:
+                                raise
+                            logger.info("event=chat_gateway_fallback model=%s reason=%s", model, exc)
+                            last_error = exc
+                            continue
                         delay = min(300, 30 * 2 ** min(failures, 4))
                         self._chat_probe_at[model] = (failures + 1, time.monotonic() + max(delay, exc.retry_after))
                         logger.info("event=chat_gateway_fallback model=%s reason=%s", model, exc)
@@ -300,6 +306,7 @@ class ModelClient:
         protect_now = False
         deadline = (min(60, cfg.model_timeout_seconds) if (preferred and not is_last_candidate)
                     else max(cfg.model_timeout_seconds, minimum_timeout))
+        current_max_tokens = max_tokens
         for model in choices * 2:
             if model in cooling_models:
                 continue
@@ -314,7 +321,7 @@ class ModelClient:
                 + '。这是本次调用的当前时间，每次请求按系统时钟刷新，不属于会遗忘的个人记忆。'
                   '历史聊天、旧回复或记忆中出现的时间只属于当时，不能替代当前时间；'
                   '不要根据对方问候或旧记录猜测现在几点。')
-            body = {"model": model, "messages": messages, "stream": streaming, "max_tokens": max_tokens}
+            body = {"model": model, "messages": messages, "stream": streaming, "max_tokens": current_max_tokens}
             if json_mode:
                 body["response_format"] = {"type": "json_object"}
             started = time.monotonic()
@@ -416,6 +423,8 @@ class ModelClient:
                 errors.append((False, "model output reached its token limit" if output_limited
                                else "invalid or truncated model response"))
                 shared_errors.append(False)
+                if output_limited:
+                    current_max_tokens = min(8192, max(current_max_tokens * 2, 4096))
                 if json_mode:
                     payload = [*payload, {"role":"user", "content":"上一轮输出不是有效JSON，程序无法接收。"
                         "请重新执行原来的程序任务，只返回所要求的JSON对象或数组，"

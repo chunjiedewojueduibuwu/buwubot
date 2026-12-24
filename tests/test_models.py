@@ -579,3 +579,41 @@ async def test_primary_identity_uses_trusted_config_not_message_nickname():
     assert '\"bot_qq\": \"10002\"' in system
     assert '昵称' in system and '管理' in system
     assert '20001' not in system
+
+
+async def test_length_limit_expands_max_tokens_and_falls_back_to_next_chat_candidate():
+    seen = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        seen.append((body["model"], body["max_tokens"]))
+        if body["model"] == "gemini-helium":
+            if body["max_tokens"] < 4096:
+                return httpx.Response(200, json={"choices": [{"message": {"content": ""}, "finish_reason": "length"}]})
+            return httpx.Response(200, json={"choices": [{"message": {"content": '{"text":"ok"}'}, "finish_reason": "stop"}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"text":"fallback"}'}, "finish_reason": "stop"}]})
+
+    cfg = Settings(runtime_enabled=True, qq_enabled=True, workbuddy_key="k",
+                   chat_gateway_model="gemini-helium, deepseek-v4")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        client = ModelClient(cfg, http=http)
+        res = await client.call("chat", [{"role": "user", "content": "hi"}], json_mode=True, max_tokens=1500)
+    assert res.model == "gemini-helium"
+    assert seen == [("gemini-helium", 1500), ("gemini-helium", 4096)]
+
+    # When first candidate still truncates on every retry, fall back to second candidate without cooling first
+    seen.clear()
+
+    def always_length_on_first(request):
+        body = json.loads(request.content)
+        seen.append((body["model"], body["max_tokens"]))
+        if body["model"] == "gemini-helium":
+            return httpx.Response(200, json={"choices": [{"message": {"content": ""}, "finish_reason": "length"}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"text":"fallback"}'}, "finish_reason": "stop"}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(always_length_on_first)) as http:
+        client = ModelClient(cfg, http=http)
+        res = await client.call("chat", [{"role": "user", "content": "hi"}], json_mode=True, max_tokens=1500)
+        assert res.model == "deepseek-v4"
+        assert "gemini-helium" not in client._chat_probe_at
+    assert seen == [("gemini-helium", 1500), ("gemini-helium", 4096), ("deepseek-v4", 1500)]
