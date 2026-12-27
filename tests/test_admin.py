@@ -209,3 +209,24 @@ def test_memory_lineage_is_revision_bound_scoped_and_read_only(tmp_path):
         items=client.get('/api/memories?conversation_id=123').json()['items']
         source=next(x for x in items if x['id']==target)['distillation_sources'][0]
         assert source['current'] is False and source['content'] is None
+
+
+def test_members_paginate_after_combining_scopes(tmp_path):
+    with TestClient(create_app(tmp_path, run_bot=False), base_url="http://127.0.0.1:8765") as client:
+        revision = client.get("/api/config").json()["revision"]
+        response = client.patch("/api/config", json={"revision": revision, "changes": {
+            "group_id": "123", "group_ids": ["456"]}})
+        assert response.status_code == 200
+        state = client.app.state
+        settings, _ = state.store.settings()
+        state.memory.archive.sync_members([{"user_id": i} for i in range(100, 153)], settings)
+        state.memory.archive.sync_members([{"user_id": 200}], settings.model_copy(update={"group_id": "456"}))
+        first = client.get("/api/members?conversation_id=all").json()
+        last = client.get("/api/members?conversation_id=all&offset=50&limit=4").json()
+        assert first["total"] == last["total"] == 54
+        assert len(first["items"]) == 50
+        assert [row["user_id"] for row in last["items"]] == ["150", "151", "152", "200"]
+        group = client.get("/api/members?conversation_id=group:123&offset=50&limit=2").json()
+        assert group == {"total": 53, "items": last["items"][:2]}
+        assert client.get("/api/members?offset=-1").status_code == 422
+        assert client.get("/api/members?limit=201").status_code == 422

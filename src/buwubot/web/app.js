@@ -12,6 +12,9 @@ async function loadSiteConfig() {
       const data = await res.json();
       if (data && typeof data === "object") {
         siteConfig = { ...siteConfig, ...data };
+        const footer = $("#footer-note");
+        footer.textContent = siteConfig.footer_note || "";
+        footer.hidden = !footer.textContent;
         const brand = $("#brand-name");
         if (brand && siteConfig.brand_name) brand.textContent = siteConfig.brand_name;
         if (pages[page]) document.title = pages[page][0] + " · " + (siteConfig.site_title || "BuwuBot");
@@ -121,7 +124,8 @@ function formatEventDetails(details) {
   return h("details", {}, h("summary", {}, "查看详情"), h("ul", {}, lines));
 }
 let page = "overview", config = null, status = null, offset = 0, recordType = "events", qqTab = "sessions", pluginTab = "skills", dirty = false;
-let selectedConversation = "all";
+const scopes = {memories:"all", stickers:"all", records:"all"};
+const scopePages = {memories:"memories", stickers:"stickers", "sticker-categories":"stickers", members:"records", messages:"records"};
 let activityPlugins = {};
 let activityNavLoaded = false, coreLoadedAt = 0, navSeq = 0;
 let memoryQuery = "", memoryTier = "", showMood = false, stickerCollection = "curated", stickerCategory = "", jobState = "";
@@ -134,14 +138,14 @@ function conversationChoices(includePublic = false) {
   if (cfg.owner_private_enabled && cfg.owner_id) choices.push(["private:" + cfg.owner_id, "主号私聊 " + cfg.owner_id]);
   for (const id of cfg.private_ids || []) if (!choices.some(([key]) => key === "private:" + id)) choices.push(["private:" + id, "私聊 " + id]);
   if (includePublic) choices.push(["knowledge:public", "公开学习知识"]);
-  if (!choices.some(([id]) => id === selectedConversation)) selectedConversation = "all";
+  if (!choices.some(([id]) => id === scopes[page])) scopes[page] = "all";
   return choices;
 }
 function scopeSelect(includePublic = false, onReload = refresh) {
   const choices = conversationChoices(includePublic);
   return h("select", {"aria-label":"切换会话", onChange: event => {
-    selectedConversation = event.target.value; offset = 0; run(onReload);
-  }}, choices.map(([value, label]) => h("option", {value, selected: value === selectedConversation}, label)));
+    scopes[page] = event.target.value; offset = 0; run(onReload);
+  }}, choices.map(([value, label]) => h("option", {value, selected: value === scopes[page]}, label)));
 }
 function formatScope(groupId) {
   if (!groupId) return "";
@@ -205,13 +209,18 @@ function h(tag, attrs = {}, ...children) {
   }
   return node;
 }
+let toastTimer;
 function notify(message, error = false) {
-  const node = $("#notice"); node.textContent = message; node.hidden = false;
-  node.setAttribute("role", error ? "alert" : "status");
+  clearTimeout(toastTimer);
+  $("#notice").hidden = !error;
+  $("#notice").textContent = error ? message : "";
+  $("#toast").textContent = error ? "" : message;
+  if (!error) toastTimer = setTimeout(() => { $("#toast").textContent = ""; }, 3600);
 }
 async function api(path, method = "GET", body) {
-  if (selectedConversation && ["memories","stickers","sticker-categories","members","messages"].includes(path.split(/[?\/]/)[0])) {
-    path += (path.includes("?") ? "&" : "?") + "conversation_id=" + encodeURIComponent(selectedConversation);
+  const scopePage = scopePages[path.split(/[?/]/)[0]];
+  if (scopePage) {
+    path += (path.includes("?") ? "&" : "?") + "conversation_id=" + encodeURIComponent(scopes[scopePage]);
   }
   const response = await fetch("/api/" + path, {method, credentials:"same-origin",
     headers: method === "GET" ? {} : {"Content-Type":"application/json"},
@@ -232,7 +241,8 @@ async function run(action, button) {
   catch (error) { notify(error.message || "本机服务连接失败，请确认服务已启动。", true); }
   finally { if (button) button.disabled = false; }
 }
-const button = (title, action, className = "") => h("button", {type:"button", class:className,
+const button = (title, action, className = "", pressed) => h("button", {type:"button", class:className,
+  ...(pressed === undefined ? {} : {"aria-pressed":String(pressed)}),
   onClick: event => run(action, event.currentTarget)}, title);
 const panel = (...children) => h("section", {class:"panel"}, ...children);
 const empty = (message) => h("div", {class:"empty"}, h("span", {class:"symbol", "aria-hidden":"true"}, icon("file")), message);
@@ -268,11 +278,15 @@ function table(headings, rows, emptyText = "暂无记录") {
     h("tbody", {}, rows.length ? rows.map(cells => h("tr", {}, cells.map(cell => h("td", {}, cell)))) :
       h("tr", {}, h("td", {colSpan:headings.length}, empty(emptyText))))));
 }
-function pager(total, reload) {
+function pager(total, currentOffset) {
+  const turn = delta => {
+    if ($("#content").getAttribute("aria-busy") === "true") return;
+    run(() => refresh({viewOnly:true, nextOffset:Math.max(0, currentOffset + delta)}));
+  };
   return h("div", {class:"pager"}, h("span", {}, `共 ${total} 条`),
-    h("button", {type:"button", disabled:offset === 0, onClick:()=>run(async()=>{offset=Math.max(0,offset-50);await reload();})}, "上一页"),
-    h("span", {}, `第 ${Math.floor(offset / 50) + 1} 页`),
-    h("button", {type:"button", disabled:offset+50>=total, onClick:()=>run(async()=>{offset+=50;await reload();})}, "下一页"));
+    h("button", {type:"button", disabled:currentOffset === 0, onClick:()=>turn(-50)}, "上一页"),
+    h("span", {}, `第 ${Math.floor(currentOffset / 50) + 1} 页`),
+    h("button", {type:"button", disabled:currentOffset+50>=total, onClick:()=>turn(50)}, "下一页"));
 }
 function switchControl(name, checked, onChange, enabledText = "已开启", disabledText = "关闭") {
   const stateText = h("span", {}, checked ? enabledText : disabledText);
@@ -310,7 +324,12 @@ function confirmDialog(title, message, confirmLabel = "确认") {
   });
 }
 async function saveConfig(changes, revision = config.revision, confirmEvictions = false, evictionPreview = null, path = "config") {
-  try { config = await api(path, "PATCH", {revision, changes, confirm_evictions:confirmEvictions, eviction_preview:evictionPreview}); }
+  const seq = navSeq;
+  try {
+    const saved = await api(path, "PATCH", {revision, changes, confirm_evictions:confirmEvictions, eviction_preview:evictionPreview});
+    if (seq !== navSeq) return;
+    config = saved;
+  }
   catch (error) {
     if (error.detail?.eviction_count && !confirmEvictions && await confirmDialog("确认淘汰旧表情包", `此修改将删除 ${error.detail.eviction_count} 张旧表情包，确定保存？`, "确认保存"))
       return saveConfig(changes, revision, true, error.detail.eviction_preview, path);
@@ -324,8 +343,9 @@ function channelNotice() {
   if (!status.qq_connected && config.settings.qq_enabled) return h("div",{class:"connection-notice"},h("strong",{},"QQ 未连接"),"请检查 QQ 接入程序的登录状态和连接设置。");
   return document.createDocumentFragment();
 }
-async function loadPlugins() {
+async function renderPlugins(seq) {
   const [skills, activities] = await Promise.all([api("skill-plugins"), api("activity-plugins")]);
+  if (seq !== navSeq) return;
   const installedSkills = skills.items;
   const installedActivities = activities.items;
 
@@ -402,8 +422,8 @@ async function loadPlugins() {
     ["activities", `活动插件 (${installedActivities.length})`],
   ].map(([key, title]) => button(title, () => {
     pluginTab = key;
-    loadPlugins();
-  }, pluginTab === key ? "active" : "")));
+    return loadPlugins();
+  }, pluginTab === key ? "active" : "", pluginTab === key)));
 
   const body = pluginTab === "activities"
     ? [panel(activityUpload), ...(activityCards.length ? activityCards : [empty("暂无已安装的活动插件。")])]
@@ -451,16 +471,17 @@ async function loadActivity() {
   if(plugin.id==="qq")return loadChannels(plugin);
   $("#content").replaceChildren(activitySettingsForm(plugin));
 }
-async function loadActivityNavigation(force = false) {
+async function loadActivityNavigation(force = false, seq = navSeq) {
   if (!force && activityNavLoaded) return;
   const data=await api("plugins");
+  if (seq !== navSeq) return;
   const items=data.items.filter(item=>item.kind==="activity" && item.installed);
   activityPlugins=Object.fromEntries(items.map(item=>["activity-"+item.page_id,item]));
   activityNavLoaded = true;
   $("#activity-nav").replaceChildren(h("p",{class:"nav-heading"},"活动范围"),...items.map(item=>{
     const key="activity-"+item.page_id;
     pages[key]=[item.name,item.description || `管理「${item.name}」的连接和授权。`];
-    return h("a",{href:"#"+key,"data-page":key},h("span",{"aria-hidden":"true"},icon("connect")),item.name);
+    return h("a",{href:"#"+key,"data-page":key,...(page === key ? {"aria-current":"page"} : {})},h("span",{"aria-hidden":"true"},icon("connect")),item.name);
   }));
 }
 async function loadChannels(plugin) {
@@ -504,9 +525,12 @@ async function loadChannels(plugin) {
   }},h("label",{class:"field"},"类型",type),h("label",{class:"field"},targetLabel,target),h("button",{type:"submit",class:"primary"},"添加会话"));
   const tabs = h("div", {class:"record-tabs"}, [["sessions", "会话授权"], ["settings", "内部设置"]].map(([key, title]) =>
     button(title, async () => {
-      if (dirty && qqTab !== key && !await confirmDialog("放弃未保存的修改", "设置尚未保存，切换将放弃修改。是否继续？", "确认切换")) return;
-      dirty = false; qqTab = key; await loadChannels(plugin);
-    }, qqTab === key ? "active" : "")));
+      if (qqTab === key) return;
+      const seq = navSeq;
+      if (dirty && !await confirmDialog("放弃未保存的修改", "设置尚未保存，切换将放弃修改。是否继续？", "确认切换")) return;
+      if (seq !== navSeq) return;
+      dirty = false; qqTab = key; await refresh({viewOnly:true});
+    }, qqTab === key ? "active" : "", qqTab === key)));
   const summary = h("section", {class:"channel-summary"},
     h("div", {class:"channel-identity"}, icon("connect"), h("strong", {}, "QQ 聊天"),
       h("span", {}, cfg.qq_enabled ? "已启用" : "已停用"),
@@ -523,9 +547,10 @@ async function loadChannels(plugin) {
   $("#content").replaceChildren(channelNotice(), summary, ...body);
 }
 
-async function loadOverview() {
+async function loadOverview(seq) {
   const cfg = config.settings;
   const jobs = await api("jobs?limit=6&pending_only=true");
+  if (seq !== navSeq) return;
   const nodes = [];
   if (!status.configured) nodes.push(h("section", {class:"setup-banner"}, h("span", {class:"symbol", "aria-hidden":"true"}, "ⓘ"),
     h("div", {}, h("h3", {}, "尚未完成配置"), h("p", {}, "请先设置角色和模型连接，再添加会话授权。")), h("a", {href:"#config"}, "前往配置 →")));
@@ -552,7 +577,8 @@ async function loadOverview() {
       h("h2", {}, "记忆检索"),
       h("div", {class:"mood-summary-pills"}, h("span", {class:"badge"}, embState), h("a", {href:"#retrieval"}, "设置 →"))),
     kvStrip([
-      ["检索模式", cfg.embedding_provider === "none" ? "关键词 + 语言模型" : cfg.embedding_provider === "local" ? "本地向量模型" : "外部向量服务"],
+      ["检索策略", "本地关键词与规则检索"],
+      ["向量来源", cfg.embedding_provider === "none" ? "未启用" : cfg.embedding_provider === "local" ? "本地向量模型" : "外部向量服务"],
       ["索引状态", status.embedding?.error ? formatEmbeddingError(status.embedding.error) : embState],
     ]));
   const pending = jobs.items.filter(item=>["pending","running","retry_wait","needs_attention"].includes(item.state));
@@ -575,6 +601,14 @@ async function loadOverview() {
   $("#content").replaceChildren(...nodes);
 }
 
+const integerBounds = {
+  owner_initiative_interval_minutes:[15,1440], owner_initiative_unanswered_hours:[24,720],
+  active_poll_seconds:[5,3600], inactive_after_seconds:[30,86400], sleeping_poll_seconds:[30,86400],
+  qq_ambient_reply_delay_seconds:[0,300], history_reply_hours:[1,168], retention_days:[1,365],
+  embedding_dimensions:[1,16384], local_threads:[1,4], local_batch_size:[1,32],
+  background_concurrency:[1,4], model_timeout_seconds:[5,600], learning_segment_seconds:[10,300],
+  learning_sleep_max_seconds:[60,14400], drawing_daily_limit:[1],
+};
 function field(name, title, type = "text", hint = "", options = null) {
   let input;
   if (options) input = h("select", {name}, options.map(([value,label])=>h("option", {value, selected:String(config.settings[name])===value}, label)));
@@ -583,7 +617,14 @@ function field(name, title, type = "text", hint = "", options = null) {
   else input = h("input", {name, type, value:type==="password" ? "" : name === "aliases" ? config.settings.aliases.join("，") : config.settings[name] ?? "",
     autocomplete:type === "password" ? "new-password" : "off", placeholder:type==="password" ?
       (config.settings[name+"_set"] ? "已保存，留空保留" : "尚未设置") : ""});
-  if (type === "number") input.min = "1";
+  if (name === "mood_half_life_minutes") Object.assign(input, {min:1,max:10080,step:"any"});
+  if (type === "number" && integerBounds[name]) {
+    const [min,max] = integerBounds[name];
+    input.min = min;
+    if (max != null) input.max = max;
+    input.step = 1;
+    input.required = name !== "drawing_daily_limit";
+  }
   if (name === "group_id" || name === "self_id") { input.inputMode = "numeric"; input.pattern = "[0-9]*"; }
   return h("label", {class:"field" + (type==="textarea" ? " full" : "")}, title, input, hint && h("small", {}, hint));
 }
@@ -598,7 +639,7 @@ function configForm(saver=saveConfig) {
     event.preventDefault(); run(async()=>{
       const changes = {};
       for (const input of form.elements) {
-        if (!input.name) continue;
+        if (!input.name || input.disabled) continue;
         let value = input.type === "checkbox" ? input.checked : input.type === "number" ?
           (input.value === "" && input.name === "drawing_daily_limit" ? null : Number(input.value)) : input.value;
         if (input.type === "password" && value === "") continue;
@@ -606,15 +647,18 @@ function configForm(saver=saveConfig) {
         if (JSON.stringify(value) !== JSON.stringify(initial.settings[input.name])) changes[input.name] = value;
       }
       if (!Object.keys(changes).length) { notify("没有需要保存的修改。"); dirty=false; return; }
-      await saver(changes, initial.revision); dirty=false; await refresh(); notify(status.preview_mode ? "预览配置已保存。" : "配置已保存并将自动应用。密钥不会回显。");
+      await saver(changes, initial.revision);
+      if (!form.isConnected) return;
+      dirty=false; await refresh(); notify(status.preview_mode ? "预览配置已保存。" : "配置已保存并将自动应用。密钥不会回显。");
     }, event.submitter);
   }});
   return form;
 }
-async function loadConfig(mode = "config") {
+async function loadConfig(mode, seq) {
   const form=configForm();
   if (mode === "persona") {
     const profiles = await api("personas");
+    if (seq !== navSeq) return;
     const select = h("select", {"aria-label":"选择已有的人格", onInput: e => e.stopPropagation()}, profiles.items.map(p=>h("option", {value:p.id,selected:p.id===profiles.active_id},p.name)));
     const topBar = h("section", {class:"channel-summary"},
       h("div", {class:"header-actions"},
@@ -646,7 +690,7 @@ async function loadConfig(mode = "config") {
         field("primary_model","默认主模型","text"),
         field("chat_gateway_model","聊天模型（逗号分隔，按顺序回退）","text"),
         field("auxiliary_model","后台辅助模型"),
-        field("scene_analysis_enabled","启用辅助对话核对","checkbox"),field("reviewer_model","独立复核模型"),
+        field("scene_analysis_enabled","辅助场景分析与表达复核","checkbox","默认关闭。开启后会额外调用模型，增加响应时间和调用费用。"),field("reviewer_model","独立复核模型"),
         field("model_timeout_seconds","模型单次超时（秒）","number")]),
       configSection("本体运行与心跳", "", [
         field("runtime_enabled","允许运行","checkbox"),
@@ -655,12 +699,13 @@ async function loadConfig(mode = "config") {
         field("retention_days","原始聊天保留（天）","number")]) );
   } else {
     const embBadge = config.settings.embedding_provider === "none" ? "关闭" : textLabel(status.embedding?.state || "disabled");
-    setHeaderActions(
-      button("重新同步索引", async()=>{
-        if(!await confirmDialog("重新同步索引", "确定要重新同步全部记忆的向量索引？记忆较多时会占用数分钟，使用外部向量服务将重新计费。", "确认同步")) return;
-        await api("embedding/reindex","POST",{});notify("已安排重新同步索引。");
-      }),
-      h("button", {type:"submit", form:"page-form", class:"primary"}, "保存配置"));
+    const sync = button("重新同步索引", async()=>{
+      if(!await confirmDialog("重新同步索引", "确定要重新同步全部记忆的向量索引？记忆较多时会占用数分钟，使用外部向量服务将重新计费。", "确认同步")) return;
+      await api("embedding/reindex","POST",{});notify("已安排重新同步索引。");
+    });
+    const reason = h("small", {id:"sync-reason", class:"hint", "aria-live":"polite"});
+    sync.setAttribute("aria-describedby", "sync-reason");
+    setHeaderActions(sync, h("button", {type:"submit", form:"page-form", class:"primary"}, "保存配置"));
     form.append(
       configSection("语义检索", status.embedding?.error ? formatEmbeddingError(status.embedding.error) : "", [
         field("embedding_provider","语义检索方式","text","",[["none","关闭"],["local","本地轻量化模型"],["api","外部向量服务"]]),
@@ -668,6 +713,23 @@ async function loadConfig(mode = "config") {
         field("local_threads","本地运算线程数","number"),field("local_batch_size","本地批量大小","number"),
         field("embedding_url","外部向量服务地址","url"),field("embedding_model","外部向量模型名称"),
         field("embedding_key","外部向量服务密钥","password"),field("embedding_dimensions","外部向量维度","number")], embBadge));
+    form.querySelector(".form-section").append(reason);
+    const provider = form.elements.embedding_provider;
+    const updateProvider = () => {
+      for (const input of form.elements) {
+        if (!input.name || input === provider) continue;
+        const local = input.name.startsWith("local_") || input.name === "embedding_download_allowed";
+        input.disabled = provider.value !== (local ? "local" : "api");
+        input.closest(".field").hidden = input.disabled;
+      }
+      reason.textContent = status.preview_mode ? "预览模式下无法同步索引。" :
+        provider.value === "none" ? "语义检索已关闭，启用并保存后可同步索引。" :
+        provider.value !== config.settings.embedding_provider ? "请先保存向量来源，再同步索引。" : "";
+      sync.disabled = Boolean(reason.textContent);
+      reason.hidden = !sync.disabled;
+    };
+    provider.addEventListener("change", updateProvider);
+    updateProvider();
   }
   $("#content").replaceChildren(form);
 }
@@ -690,7 +752,7 @@ async function learningPanel() {
     h("p",{class:"hint"},"已读表示材料已保存，已学表示笔记已提交。字幕或少量抽帧不代表已完整理解声音与画面。"),add,
     table(["资料","状态","进度","操作"],data.items.map(item=>[
       h("a",{href:item.url+(item.part>1?`?p=${item.part}`:""),target:"_blank",rel:"noreferrer"},`${item.title || item.url} · P${item.part}`),
-      h("div",{},h("div",{style:"white-space:nowrap"},textLabel(item.state)),item.reason && h("p",{class:"hint"},item.reason)),
+      h("div",{},h("div",{class:"nowrap"},textLabel(item.state)),item.reason && h("p",{class:"hint"},item.reason)),
       `已读 ${Math.floor(item.read_seconds)} 秒 / 已学 ${Math.floor(item.cursor_seconds)} 秒`,
       ["completed","abandoned"].includes(item.state)?"—":h("div",{class:"item-actions"},
         control(item,"pause","暂停"),control(item,"resume","继续"),control(item,"abandon","放弃"))
@@ -722,30 +784,15 @@ function showEditor(title, fields, save, submitLabel="保存") {
 }
 const editorField = (name,title,value,type="text") => h("label", {class:"field"}, title,
   h(type==="textarea" ? "textarea" : "input",{name,value,required:name!=="tags",...(type==="textarea"?{rows:5}:{type})}));
-async function loadMemories() {
-  const v2=config.memory_schema_version===2;
-  const factualLayers=v2?["recent","long_term"]:["recent","secondary","important"];
-  const layerOptions=["core","feeling","context","recent_batches",...factualLayers];
-  const fractionField=(name,label,value,min=0,max=1)=>h("label",{class:"field"},label,
-    h("input",{name,type:"number",min,max,step:"any",value,required:true}));
-  const query = new URLSearchParams({query:memoryQuery, offset, limit:50}); if (memoryTier) query.set("tier",memoryTier);
-  const settingsOnly=page==="memory-settings";
-  const result = settingsOnly?{items:[],total:0}:await api("memories?"+query);
-  const mood=v2 && !settingsOnly?await api("mood"):null;
-  const emotionLabels=mood?.emotion_labels || {};
-  const profileFields=(values={},arousal=null)=>[
-    h("details",{},h("summary",{},"具体情绪分量"),
-      h("div",{class:"filter-bar"},Object.entries(emotionLabels).map(([key,label])=>fractionField(`emotion_${key}`,label,values[key]??0)))),
-    h("label",{class:"field"},"平静／激动程度",h("input",{name:"arousal",type:"number",min:0,max:1,step:"any",value:arousal??""}))];
-  const readProfile=form=>({emotions:Object.fromEntries(Object.keys(emotionLabels).map(key=>[key,Number(form.get(`emotion_${key}`))]).filter(([,value])=>value>0)),
-    arousal:form.get("arousal")===""?null:Number(form.get("arousal"))});
-  const describeEmotions=values=>Object.entries(values||{}).filter(([,value])=>value>=.005)
-    .map(([key,value])=>`${emotionLabels[key]||key} ${Math.round(value*100)}%`).join(" · ")||"未记录具体类别";
-  const search = h("form", {class:"filter-bar", onSubmit:event=>{event.preventDefault();showMood=false;memoryQuery=search.elements.query.value;memoryTier=search.elements.tier.value;offset=0;run(loadMemories);}},
-    h("label",{class:"field"},"会话",scopeSelect(true, loadMemories)),
-    h("label",{class:"field"},"检索内容",h("input",{name:"query",value:memoryQuery,placeholder:"关键词或群友记忆"})),
-    h("label",{class:"field"},"记忆层级",h("select",{name:"tier"}, [["","全部层级"],...layerOptions.map(value=>[value,textLabel(value)])].map(([value,label])=>h("option",{value,selected:value===memoryTier},label)))),
-    h("button",{type:"submit"},"筛选"));
+function dynamicsBounds(key) {
+  if (key.endsWith("half_life")) return {min:1,max:365000*86400};
+  if (key === "detail_ratio") return {min:.001,max:.999};
+  if (key.endsWith("detail_protection")) return {min:0,max:.999};
+  if (key === "recall_threshold") return {min:0,max:1};
+  if (key === "recall_bias") return {min:-32,max:32};
+  return {min:0,max:16};
+}
+function renderMemorySettings(v2, factualLayers) {
   const policies = config.settings.memory_policies || {};
   const visiblePolicyLayers = Object.entries(policies);
   const policyForm = h("form",{onInput:()=>{dirty=true;},onSubmit:event=>{event.preventDefault();run(async()=>{
@@ -805,17 +852,79 @@ async function loadMemories() {
             significance_weight:"检索意义权重",emotion_weight:"检索情绪权重",cue_weight:"检索线索权重",recency_weight:"检索时效权重",
             recall_weight:"检索巩固权重",interference_weight:"检索干扰权重",recall_bias:"检索门槛偏移",recall_threshold:"检索触发门槛"}).map(([key,label])=>
               h("label",{class:"field"},label,h("input",{type:"number",step:"any",required:true,
-                "data-dynamics-layer":layer,"data-key":key,value:value.dynamics?.[key]??config.memory_dynamics_defaults[key]}))))))]:[]),
+                ...dynamicsBounds(key),"data-dynamics-layer":layer,"data-key":key,value:value.dynamics?.[key]??config.memory_dynamics_defaults[key]}))))))]:[]),
     h("label",{class:"field"},"删除后正文保留天数",h("input",{name:"deleted_retention",type:"number",min:1,max:365,required:true,value:config.settings.memory_deleted_retention_days??7})),
     h("fieldset",{class:"panel"},h("legend",{},"关系与图谱检索"),
       h("label",{class:"check-field"},h("input",{name:"memory_relation_expansion",type:"checkbox",checked:config.settings.memory_relation_expansion}),"启用关系与图谱召回"),
       h("label",{class:"field"},"最大关联跳数",h("select",{name:"memory_relation_depth"},[1,2,3].map(value=>h("option",{value,selected:value===config.settings.memory_relation_depth},`${value} 跳`))))),
     h("div",{class:"form-actions"},h("button",{type:"submit",class:"primary"},"保存分层策略")));
-  if(settingsOnly){
-    $("#content").replaceChildren(h("p",{},h("a",{href:"#memories"},"← 返回记忆")),
-      panel(h("h2",{},"分层记忆策略"),policyForm));return;
+  $("#content").replaceChildren(h("p",{},h("a",{href:"#memories"},"← 返回记忆")),
+      panel(h("h2",{},"分层记忆策略"),policyForm));
+}
+
+function moodPanel(mood, fractionField) {
+  const emotionLabels=mood?.emotion_labels || {};
+  const profileFields=(values={},arousal=null)=>[
+    h("details",{},h("summary",{},"具体情绪分量"),
+      h("div",{class:"filter-bar"},Object.entries(emotionLabels).map(([key,label])=>fractionField(`emotion_${key}`,label,values[key]??0)))),
+    h("label",{class:"field"},"平静／激动程度",h("input",{name:"arousal",type:"number",min:0,max:1,step:"any",value:arousal??""}))];
+  const readProfile=form=>({emotions:Object.fromEntries(Object.keys(emotionLabels).map(key=>[key,Number(form.get(`emotion_${key}`))]).filter(([,value])=>value>0)),
+    arousal:form.get("arousal")===""?null:Number(form.get("arousal"))});
+  const describeEmotions=values=>Object.entries(values||{}).filter(([,value])=>value>=.005)
+    .map(([key,value])=>`${emotionLabels[key]||key} ${Math.round(value*100)}%`).join(" · ")||"未记录具体类别";
+  return panel(
+      h("div",{class:"panel-heading"},h("h2",{},"当前心情"),h("div",{class:"mood-summary-pills"},
+        h("span",{class:"metric-pill"},"方向",h("strong",{},mood.valence.toFixed(2))),
+        h("span",{class:"metric-pill"},"强度",h("strong",{},`${Math.round(mood.intensity*100)}%`)),
+        h("span",{class:"metric-pill"},"半衰期",h("strong",{},`${mood.half_life_minutes} 分钟`)))),
+      h("div",{class:"metric-grid"},
+        metricCard("正向情绪", mood.positive),
+        metricCard("负向情绪", mood.negative, mood.negative > 0.4 ? "low" : "calm"),
+        metricCard("整体强度", mood.intensity, "calm"),
+        ...(mood.arousal!=null ? [metricCard("激动程度", mood.arousal, "mid")] : [])),
+      h("div",{class:"metric-meta-row"},
+        h("span",{},`具体感受：${describeEmotions(mood.emotions)}`),
+        h("span",{},`最近变化：${date(mood.updated_at)}`)),
+      h("details",{class:"metrics-details",open:true},h("summary",{},"最近变化依据"),...(mood.changes?.length?mood.changes.map(change=>
+        h("div",{},h("p",{class:"item-text"},`${change.kind==="explicit_recall"?"主动回想：":change.kind==="chat"?"聊天互动：":""}${change.reason}`),
+          h("p",{class:"hint"},`${date(change.time)}${change.memory_id?` · 关联记忆 · 版本 ${change.memory_revision}`:""}`))):[h("p",{class:"hint"},"暂无近期变化依据")])),
+      h("div",{class:"item-actions"},
+        button("调整当前心情",()=>showEditor("调整当前心情",[fractionField("valence","方向（-1至1）",mood.valence,-1,1),fractionField("intensity","强度（0至1）",mood.intensity),...profileFields(mood.emotions,mood.arousal)],
+          form=>api("mood","POST",{revision:config.revision,operation_id:crypto.randomUUID(),valence:Number(form.get("valence")),intensity:Number(form.get("intensity")),...readProfile(form)}))),
+        button("恢复平静",async()=>{if(!await confirmDialog("恢复平静", "确定重置当前心情并恢复平静？", "确认重置"))return;await api("mood","POST",{revision:config.revision,operation_id:crypto.randomUUID(),reset:true});await loadMemories();})));
+}
+
+async function renderMemories(seq, nextOffset) {
+  const v2=config.memory_schema_version===2;
+  const factualLayers=v2?["recent","long_term"]:["recent","secondary","important"];
+  if (page === "memory-settings") return renderMemorySettings(v2, factualLayers);
+  const layerOptions=["core","feeling","context","recent_batches",...factualLayers];
+  const fractionField=(name,label,value,min=0,max=1)=>h("label",{class:"field"},label,
+    h("input",{name,type:"number",min,max,step:"any",value,required:true}));
+  const moodOnly = v2 && showMood;
+  let path = "mood";
+  if (!moodOnly) {
+    const query = new URLSearchParams({query:memoryQuery, offset:nextOffset, limit:50});
+    if (memoryTier) query.set("tier", memoryTier);
+    path = "memories?" + query;
   }
-  const items = result.items.map(item=>item.tier==="context"?h("article",{class:"panel memory-item"},
+  const data = await api(path);
+  if (seq !== navSeq) return;
+  const search = h("form", {class:"filter-bar", onSubmit:event=>{event.preventDefault();showMood=false;memoryQuery=search.elements.query.value;memoryTier=search.elements.tier.value;offset=0;run(loadMemories);}},
+    h("label",{class:"field"},"会话",scopeSelect(true, loadMemories)),
+    h("label",{class:"field"},"检索内容",h("input",{name:"query",value:memoryQuery,placeholder:"关键词或群友记忆"})),
+    h("label",{class:"field"},"记忆层级",h("select",{name:"tier"}, [["","全部层级"],...layerOptions.map(value=>[value,textLabel(value)])].map(([value,label])=>h("option",{value,selected:value===memoryTier},label)))),
+    h("button",{type:"submit"},"筛选"));
+  const toolbar = h("div",{class:"bar-split"},h("div",{class:"memory-toolbar"},search,
+      button("记忆设置",()=>{location.hash="#memory-settings";}),
+      button(!showMood && memoryTier==="core"?"查看全部记忆":"核心记忆",()=>{showMood=false;memoryTier=!moodOnly && memoryTier==="core"?"":"core";offset=0;return loadMemories();},"",!moodOnly && memoryTier==="core"),
+      ...(v2?[button("当前心情",()=>{showMood=!moodOnly;return loadMemories();},moodOnly?"primary":"",moodOnly)]:[])),
+      moodOnly ? null : pager(data.total, nextOffset));
+  if (moodOnly) {
+    $("#content").replaceChildren(toolbar, moodPanel(data, fractionField));
+    return;
+  }
+  const items = data.items.map(item=>item.tier==="context"?h("article",{class:"panel memory-item"},
     h("div",{class:"item-meta"},h("span",{class:"badge"},item.display_name||item.user_id),h("span",{},date(item.time)),
       item.role==="assistant"?h("span",{},"已发送"):null),
     h("p",{class:"item-text"},item.recalled?"[已撤回]":item.text||"[图片或其他消息]")):
@@ -831,7 +940,7 @@ async function loadMemories() {
     h("article",{class:"panel memory-item"},
     h("div",{class:"item-meta"},
       h("span",{class:"badge"},textLabel(item.tier)),
-      selectedConversation==="all" && item.tier!=="core" && item.group_id ? h("span",{class:"badge subtle"},formatScope(item.group_id)) : null,
+      scopes.memories==="all" && item.tier!=="core" && item.group_id ? h("span",{class:"badge subtle"},formatScope(item.group_id)) : null,
       h("span",{},item.tier==="core"?"角色共用":item.subject_id ? `QQ ${item.subject_id}` : "会话记忆"),
       h("span",{},`版本 ${item.revision}`),
       h("span",{},date(item.updated_at))),
@@ -871,40 +980,14 @@ async function loadMemories() {
         return api("memories/"+item.id,"PATCH",changes);
       })),
       button("删除",async()=>{if(await confirmDialog("删除记忆", "删除这条记忆？已删除内容不会被旧的后台结果恢复。", "确认删除")){await api(`memories/${item.id}?revision=${item.revision}`,"DELETE");await loadMemories();}},"danger"))));
-  const moodView = mood ? panel(
-      h("div",{class:"panel-heading"},h("h2",{},"当前心情"),h("div",{class:"mood-summary-pills"},
-        h("span",{class:"metric-pill"},"方向",h("strong",{},mood.valence.toFixed(2))),
-        h("span",{class:"metric-pill"},"强度",h("strong",{},`${Math.round(mood.intensity*100)}%`)),
-        h("span",{class:"metric-pill"},"半衰期",h("strong",{},`${mood.half_life_minutes} 分钟`)))),
-      h("div",{class:"metric-grid"},
-        metricCard("正向情绪", mood.positive),
-        metricCard("负向情绪", mood.negative, mood.negative > 0.4 ? "low" : "calm"),
-        metricCard("整体强度", mood.intensity, "calm"),
-        ...(mood.arousal!=null ? [metricCard("激动程度", mood.arousal, "mid")] : [])),
-      h("div",{class:"metric-meta-row"},
-        h("span",{},`具体感受：${describeEmotions(mood.emotions)}`),
-        h("span",{},`最近变化：${date(mood.updated_at)}`)),
-      h("details",{class:"metrics-details",open:true},h("summary",{},"最近变化依据"),...(mood.changes?.length?mood.changes.map(change=>
-        h("div",{},h("p",{class:"item-text"},`${change.kind==="explicit_recall"?"主动回想：":change.kind==="chat"?"聊天互动：":""}${change.reason}`),
-          h("p",{class:"hint"},`${date(change.time)}${change.memory_id?` · 关联记忆 · 版本 ${change.memory_revision}`:""}`))):[h("p",{class:"hint"},"暂无近期变化依据")])),
-      h("div",{class:"item-actions"},
-        button("调整当前心情",()=>showEditor("调整当前心情",[fractionField("valence","方向（-1至1）",mood.valence,-1,1),fractionField("intensity","强度（0至1）",mood.intensity),...profileFields(mood.emotions,mood.arousal)],
-          form=>api("mood","POST",{revision:config.revision,operation_id:crypto.randomUUID(),valence:Number(form.get("valence")),intensity:Number(form.get("intensity")),...readProfile(form)}))),
-        button("恢复平静",async()=>{if(!await confirmDialog("恢复平静", "确定重置当前心情并恢复平静？", "确认重置"))return;await api("mood","POST",{revision:config.revision,operation_id:crypto.randomUUID(),reset:true});await loadMemories();}))) : null;
   $("#content").replaceChildren(
-    h("div",{class:"bar-split"},h("div",{class:"memory-toolbar"},search,
-      button("记忆设置",()=>{location.hash="#memory-settings";}),
-      button(!showMood && memoryTier==="core"?"查看全部记忆":"核心记忆",()=>{showMood=false;memoryTier=memoryTier==="core"?"":"core";offset=0;run(loadMemories);}),
-      ...(mood?[button("当前心情",()=>{showMood=!showMood;run(loadMemories);},showMood?"primary":"")]:[])),
-      showMood ? null : pager(result.total,loadMemories)),
-    ...(showMood && moodView ? [moodView] : [
+    toolbar,
       ...(memoryTier==="core"?[panel(h("div",{class:"panel-heading"},h("h2",{},"核心记忆"),
         button("新增核心记忆",()=>showEditor("新增核心记忆",[editorField("content","记忆内容","","textarea")],
           form=>api("memories","POST",{config_revision:config.revision,content:form.get("content"),tier:"core"})))),
         h("a",{href:"#persona"},"修改固定核心人设 →"))]:[]),
       h("div",{class:"memory-list"},items.length?items:empty("尚无符合条件的记忆")),
-      pager(result.total,loadMemories),
-    ]));
+      pager(data.total, nextOffset));
 }
 function readFileAsBase64(file) {
   return new Promise((resolve, reject) => {
@@ -915,13 +998,14 @@ function readFileAsBase64(file) {
   });
 }
 async function importCuratedStickers(files) {
+  const seq = navSeq;
   const list = [...files].filter(Boolean);
   if (!list.length) return;
   let imported = 0;
   const failures = [];
   for (let i = 0; i < list.length; i++) {
     const file = list[i];
-    notice(`正在识别并导入第 ${i + 1}/${list.length} 张：${file.name}`);
+    if (seq === navSeq) notify(`正在识别并导入第 ${i + 1}/${list.length} 张：${file.name}`);
     try {
       const content_base64 = await readFileAsBase64(file);
       await api("stickers/import", "POST", {filename: file.name, content_base64});
@@ -930,24 +1014,26 @@ async function importCuratedStickers(files) {
       failures.push(`${file.name}：${formatError(error.message)}`);
     }
   }
+  if (seq !== navSeq) return;
   stickerCollection = "curated";
   stickerCategory = "";
   offset = 0;
   await loadStickers();
   if (failures.length) {
-    notice(`已导入 ${imported} 张，失败 ${failures.length} 张（${failures[0]}）`, true);
+    notify(`已导入 ${imported} 张，失败 ${failures.length} 张（${failures[0]}）`, true);
   } else {
-    notice(`已识别并导入 ${imported} 张精选表情包`);
+    notify(`已识别并导入 ${imported} 张精选表情包`);
   }
 }
-async function loadStickers() {
-  const params = new URLSearchParams({offset, limit:50, collection:stickerCollection});
+async function renderStickers(seq, nextOffset) {
+  const params = new URLSearchParams({offset:nextOffset, limit:50, collection:stickerCollection});
   if (stickerCategory) params.set("category", stickerCategory);
   const catParams = new URLSearchParams({collection:stickerCollection});
   const [result, categories] = await Promise.all([
     api("stickers?" + params),
     api("sticker-categories?" + catParams),
   ]);
+  if (seq !== navSeq) return;
   const counts = result.counts || {curated: 0, auto: 0};
   const tabs = h("div", {class:"record-tabs"}, [
     ["curated", `精选库（${counts.curated}）`],
@@ -958,7 +1044,7 @@ async function loadStickers() {
     stickerCategory = "";
     offset = 0;
     await loadStickers();
-  }, stickerCollection === key ? "active" : "")));
+  }, stickerCollection === key ? "active" : "", stickerCollection === key)));
   const select = h("select", {"aria-label":"表情包类别", onChange:() => {stickerCategory = select.value; offset = 0; run(loadStickers);}},
     h("option", {value:""}, "全部类别"),
     categories.items.map(item => h("option", {value:item.name, selected:item.name === stickerCategory}, `${item.name}（${item.count}）`)));
@@ -966,10 +1052,10 @@ async function loadStickers() {
     type: "file",
     accept: "image/png,image/jpeg,image/webp,image/gif",
     multiple: true,
-    style: "display:none",
+    hidden: true,
     onChange: async () => {
       const files = fileInput.files;
-      if (files && files.length) await importCuratedStickers(files);
+      if (files && files.length) await run(() => importCuratedStickers(files), importButton);
       fileInput.value = "";
     },
   });
@@ -992,7 +1078,7 @@ async function loadStickers() {
         })
       : button("加入精选", async () => {
           await api(`stickers/${item.id}/collection`, "POST", {revision: item.revision, collection: "curated"});
-          notice("已加入精选库");
+          notify("已加入精选库");
           await loadStickers();
         });
     return h("article", {class:"panel sticker"},
@@ -1026,16 +1112,17 @@ async function loadStickers() {
         tabs,
         h("label", {class:"field"}, "类别", select),
         stickerCollection === "curated" ? importButton : limitsButton),
-      pager(result.total, loadStickers)),
+      pager(result.total, nextOffset)),
     items.length ? h("div", {class:"sticker-grid"}, items) : panel(empty(stickerCollection === "curated" ? "精选库为空，点击「导入精选」添加" : "自动收集库为空")),
-    pager(result.total, loadStickers));
+    pager(result.total, nextOffset));
 }
-async function loadRecords() {
-  const params = new URLSearchParams({offset,limit:50}); if(recordType==="jobs" && jobState)params.set("state",jobState);
+async function renderRecords(seq, nextOffset) {
+  const params = new URLSearchParams({offset:nextOffset,limit:50}); if(recordType==="jobs" && jobState)params.set("state",jobState);
   const [result, summary] = await Promise.all([api(recordType+"?"+params),
     recordType==="jobs" ? api("jobs/summary") : null]);
+  if (seq !== navSeq) return;
   const tabs = h("div",{class:"record-tabs"},[["events","决定与操作"],["jobs","后台任务"],["messages","聊天记录"],["members","成员资料"]].map(([key,title])=>
-    button(title,async()=>{recordType=key;offset=0;await loadRecords();},recordType===key?"active":"")));
+    button(title,async()=>{recordType=key;offset=0;await loadRecords();},recordType===key?"active":"",recordType===key)));
   let headings, rows;
   if (recordType==="events") {
     headings=["时间","类型","简短说明","详情"];
@@ -1072,56 +1159,109 @@ async function loadRecords() {
     h("div",{class:"popover-panel"},table(["故障原因","等待重试","已停止"],
       summary.items.map(item=>[item.category,item.retrying,item.stopped])))) : null;
   const totalCount = result.total ?? result.items.length;
-  const topPager = pager(totalCount, loadRecords);
+  const topPager = pager(totalCount, nextOffset);
   const recordScope = ["messages", "members"].includes(recordType) ? h("div", {class:"scope-inline"}, scopeSelect(false, loadRecords)) : null;
   const topBar = h("div", {class:"bar-split bar-center"}, tabs, h("div", {class:"header-actions"}, recordScope, counts, ...jobControls, topPager));
-  $("#content").replaceChildren(topBar, table(headings, rows), pager(totalCount, loadRecords));
+  $("#content").replaceChildren(topBar, table(headings, rows), pager(totalCount, nextOffset));
 }
 const instantPages = new Set(["config", "retrieval", "memory-settings"]);
-async function refresh({force = true} = {}) {
+// All filter changes and page turns share the same generation as navigation.
+const loadMemories = () => ["memories","memory-settings"].includes(page) && refresh({viewOnly:true});
+const loadStickers = () => page === "stickers" && refresh({viewOnly:true});
+const loadRecords = () => page === "records" && refresh({viewOnly:true});
+const loadPlugins = () => page === "plugins" && refresh({viewOnly:true});
+
+async function refresh({force = true, viewOnly = false, nextOffset = offset} = {}) {
   const seq = ++navSeq;
+  for (const control of document.querySelectorAll(".pager button:enabled")) {
+    control.dataset.pending = "true";
+    control.disabled = true;
+  }
   $("#content").setAttribute("aria-busy","true");
   try {
     const fresh = !force && config && status && (Date.now() - coreLoadedAt < 8000);
-    if (!fresh) {
-      if (force) await loadActivityNavigation(true);
-      [config,status] = await Promise.all([api("config"),api("status")]);
+    if (!viewOnly && !fresh) {
+      const [nextConfig,nextStatus] = await Promise.all([
+        api("config"), api("status"), force ? loadActivityNavigation(true, seq) : null,
+      ]);
+      if (seq !== navSeq) return;
+      [config,status] = [nextConfig,nextStatus];
       coreLoadedAt = Date.now();
     }
     if (seq !== navSeq) return;
+    if (!viewOnly && ["memories","records"].includes(page)) conversationChoices(page === "memories");
     const environment=$("#environment"); environment.hidden=!status.preview_mode;
     environment.textContent=status.preview_mode?"独立预览：使用测试配置，不连接 QQ，也不会发送消息。":"";
     const controls=$("#scope-controls");
     controls.hidden=true;
     controls.replaceChildren();
     setHeaderActions();
-    if(page==="overview") await loadOverview(); else if(page==="persona")await loadConfig("persona"); else if(page==="config")await loadConfig("config");
-    else if(page==="retrieval")await loadConfig("retrieval"); else if(["memories","memory-settings"].includes(page))await loadMemories();
-    else if(page==="stickers")await loadStickers();else if(page==="plugins")await loadPlugins();else if(page.startsWith("activity-"))await loadActivity();else await loadRecords();
+    if (page === "overview") await loadOverview(seq);
+    else if (["config","persona","retrieval"].includes(page)) await loadConfig(page, seq);
+    else if (["memories","memory-settings"].includes(page)) await renderMemories(seq, nextOffset);
+    else if (page === "stickers") await renderStickers(seq, nextOffset);
+    else if (page === "plugins") await renderPlugins(seq);
+    else if (page.startsWith("activity-")) await loadActivity();
+    else await renderRecords(seq, nextOffset);
     if (seq !== navSeq) return;
+    offset = nextOffset;
     $("#updated").textContent = "最近刷新 "+new Date().toLocaleTimeString("zh-CN",{hour12:false});
-  } finally { if (seq === navSeq) $("#content").setAttribute("aria-busy","false"); }
+  } catch (error) {
+    if (seq === navSeq) throw error;
+  } finally {
+    if (seq === navSeq) {
+      $("#content").setAttribute("aria-busy","false");
+      for (const control of document.querySelectorAll(".pager button[data-pending]")) {
+        delete control.dataset.pending;
+        control.disabled = false;
+      }
+    }
+  }
 }
 async function navigate() {
+  if (location.hash === "#main") {
+    history.replaceState(null, "", "#" + page);
+    $("#main").focus();
+    if (activityNavLoaded) return;
+  }
   if (!siteConfigLoaded) loadSiteConfig();
-  if (!activityNavLoaded) await loadActivityNavigation();
+  const seq = activityNavLoaded ? navSeq : ++navSeq;
+  if (!activityNavLoaded) {
+    try { await loadActivityNavigation(false, seq); }
+    catch (error) { if (seq === navSeq) throw error; }
+    if (seq !== navSeq) return;
+  }
   if(location.hash==="#channels")history.replaceState(null,"","#activity-qq");
-  const next = location.hash.slice(1) in pages ? location.hash.slice(1) : "overview";
-  if(dirty && next!==page && !await confirmDialog("离开当前页面", "配置尚未保存，确定离开？", "确认离开")){history.replaceState(null,"","#"+page);return;}
+  const next = Object.hasOwn(pages, location.hash.slice(1)) ? location.hash.slice(1) : "overview";
+  if (dirty && next === page) return;
+  if (dirty) {
+    const leave = await confirmDialog("离开当前页面", "配置尚未保存，确定离开？", "确认离开");
+    if (seq !== navSeq) return;
+    if (!leave) { history.replaceState(null,"","#"+page); return; }
+  }
+  $("#toast").textContent = "";
   dirty=false;page=next;offset=0;$("#notice").hidden=true;
   $("#page-title").textContent=pages[page][0];
+  $("#main").focus();
   document.title=pages[page][0]+" · "+(siteConfig.site_title || "BuwuBot");
   for(const link of document.querySelectorAll("nav a")){if(link.dataset.page===(page==="memory-settings"?"memories":page))link.setAttribute("aria-current","page");else link.removeAttribute("aria-current");}
   const canInstant = config && status && (instantPages.has(page) || page.startsWith("activity-"));
-  if (!canInstant) {
+  if (!canInstant || Date.now() - coreLoadedAt >= 8000) {
     setHeaderActions();
     $("#content").replaceChildren(h("p", {class:"hint"}, "正在加载…"));
   }
   await refresh({force: false});
 }
+$(".skip").addEventListener("click", event => {
+  event.preventDefault();
+  $("#main").focus();
+  $("#main").scrollIntoView();
+});
 $("#refresh").addEventListener("click",event=>run(async()=>{
   if(dirty && !await confirmDialog("放弃未保存的修改", "配置尚未保存，刷新会放弃修改。确定刷新？", "确认刷新"))return;
-  dirty=false;$("#notice").hidden=true;await refresh();
+  dirty=false;$("#notice").hidden=true;
+  $("#refresh").setAttribute("aria-busy","true");
+  try { await refresh(); } finally { $("#refresh").removeAttribute("aria-busy"); }
 },event.currentTarget));
 $("#close-editor").addEventListener("click",()=>$("#editor").close());
 $("#cancel-editor").addEventListener("click",()=>$("#editor").close());

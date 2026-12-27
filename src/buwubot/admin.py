@@ -926,15 +926,18 @@ def register_admin(app: FastAPI):
         return {"items": request.app.state.tools.definitions()}
 
     @app.get("/api/members")
-    def members(request: Request, conversation_id: str | None = None):
+    def members(request: Request, conversation_id: str | None = None,
+                offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200)):
         state = request.app.state
         if conversation_id == "all":
             items = []
             for scope in all_scopes(state):
                 for member in state.memory.archive.members(scope):
                     items.append(member | {"group_id": scope})
-            return {"items": items}
-        return {"items": state.memory.archive.members(scope_key(state, conversation_id))}
+        else:
+            items = state.memory.archive.members(scope_key(state, conversation_id))
+        items.sort(key=lambda item: (item["group_id"], item["user_id"]))
+        return {"items": items[offset:offset + limit], "total": len(items)}
 
     @app.get("/api/{resource}")
     def records(resource: str, request: Request, kind: str | None = None,
