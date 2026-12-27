@@ -52,7 +52,7 @@ emotions（可选，多种感受及各自强度，不能超过 intensity）、ar
 """
 
 REPLY_STYLE_TASKS = {
-    'auto':'',  # Existing queued requests retain their original full task budget.
+    'auto':'\n按请求决定篇幅：日常闲聊简短自然；明确求助或要求成品时，给出完整、实用的回答或成品。',
     'casual':'\n本轮规划为casual：每条QQ消息最多50字符，不是全部消息合计；通常手机上一两行最好，允许几条自然短消息。自然地回应眼前的内容、情绪或梗。有话就说到位，没有必要就停；'
         '通常简洁，也允许有内容地多说一点，不刻意压成一个词或一句话。不把分享自动变成待解决的问题，'
         '不套客服式安慰、重复总结或固定追问。保持完整JSON，不编造经历。',

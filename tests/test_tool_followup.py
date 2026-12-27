@@ -111,7 +111,8 @@ async def test_repeated_call_holds_checkpoint_instead_of_looping(tmp_path):
         store.close()
 
 
-async def test_repeated_failed_tool_gets_primary_failure_reply_without_reinvocation(tmp_path):
+@pytest.mark.parametrize('model', ['cn:deepseek-v4.1-flash', 'chat-alternate'])
+async def test_repeated_failed_tool_gets_chat_failure_reply_without_reinvocation(tmp_path, model):
     class Models(FollowupModels):
         count = 0
         async def call(self, role, messages, **kwargs):
@@ -123,9 +124,11 @@ async def test_repeated_failed_tool_gets_primary_failure_reply_without_reinvocat
                 assert 'already_sent_for_request' in json.loads(self.material)
             data = ({'tool':'web_search','tool_args':{'query':'asyncio'}} if self.count == 1
                     else {'text':'这个地址暂时读不了，尚未取得视频内容'})
-            return Completion('', 'cn:deepseek-v4.1-flash', data)
+            return Completion('', model, data)
     calls = []
     store, engine, qq = setup(tmp_path, calls, Models())
+    engine.settings.chat_gateway_model = 'first,chat-alternate'
+    store.save_settings(engine.settings, store.settings()[1])
     async def failed(args):
         calls.append(('failed', args))
         return {'state':'failed','message':'unsupported URL'}

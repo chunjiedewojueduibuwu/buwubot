@@ -35,6 +35,14 @@ class ModelUnavailable(RuntimeError):
         self.lane = None
 
 
+class StreamCallbackError(RuntimeError):
+    """The caller failed while consuming visible output."""
+
+
+class PartialStreamError(ModelUnavailable):
+    """Retrying would replay output already delivered to the caller."""
+
+
 class IncompleteUpstreamStream(ValueError):
     pass
 
@@ -102,10 +110,15 @@ async def sse_choice(response, on_delta=None):
                     raise BadGatewayEnvelope('invalid content delta')
                 content.append(piece)
                 if piece and on_delta is not None:
-                    pending = on_delta(piece)
-                    if inspect.isawaitable(pending):
-                        await pending
+                    try:
+                        pending = on_delta(piece)
+                        if inspect.isawaitable(pending):
+                            await pending
+                    except Exception as exc:
+                        raise StreamCallbackError("stream callback failed") from exc
             finish = choice.get('finish_reason') or finish
+            if finish in ('sensitive', 'content_filter'):
+                raise ModelContentFiltered()
     if not finish:
         raise IncompleteUpstreamStream('unfinished upstream stream')
     return {'message': {'content': ''.join(content)}, 'finish_reason': finish}
@@ -158,6 +171,18 @@ def model_lane(role: str) -> str:
     raise ValueError("unknown model role")
 
 
+@dataclass
+class _StreamState:
+    """One request shares its delivery and fallback state across all attempts."""
+    enabled: bool
+    callback: Callable[[str], Any] | None
+    emitted: bool = False
+
+    def deliver(self, piece):
+        self.emitted = True
+        return self.callback(piece)
+
+
 class ModelClient:
     def __init__(self, settings: Settings, *, http: httpx.AsyncClient | None = None, allowed=None,
                  core_memory=None, before_primary=None):
@@ -173,6 +198,7 @@ class ModelClient:
         self._memory_lock = asyncio.Lock()
         self._requests = set()
         self._chat_probe_at = {}
+        self._nonstreaming_models = set()
 
     def prioritize(self, role):
         if model_lane(role) == 'primary' and role != 'primary' and self.before_primary:
@@ -238,7 +264,7 @@ class ModelClient:
                 # if the upstream transport ignores cancellation. Its late result is discarded.
                 task = asyncio.create_task(self._request(role, payload, json_mode=json_mode,
                                                         exclude_model=exclude_model, streaming=streaming, on_delta=on_delta,
-                                                        max_tokens=max_tokens, reply_style=reply_style,
+                                                        max_tokens=max_tokens,
                                                         minimum_timeout=minimum_timeout))
                 self._requests.add(task)
                 def done(request):
@@ -255,7 +281,9 @@ class ModelClient:
         return await self._request(role, payload, json_mode=json_mode, exclude_model=exclude_model,
                                    streaming=streaming, on_delta=on_delta, max_tokens=max_tokens, minimum_timeout=minimum_timeout)
 
-    async def _request(self, role, payload, *, reply_style='auto', **kwargs):
+    async def _request(self, role, payload, *, streaming=True, on_delta=None, max_tokens=3000, **kwargs):
+        stream = _StreamState(streaming, on_delta)
+        token_budget = [max_tokens]
         if role == 'chat':
             candidates = [m for m in self.settings.chat_models if m != kwargs.get('exclude_model')]
             if candidates:
@@ -269,9 +297,12 @@ class ModelClient:
                         continue
                     try:
                         result = await self._complete(
-                            role, payload, preferred_model=model,
-                            is_last_candidate=(idx == len(candidates) - 1), **kwargs
+                            role, payload, stream=stream, preferred_model=model,
+                            is_last_candidate=(idx == len(candidates) - 1),
+                            max_tokens=token_budget[0], token_budget=token_budget, **kwargs
                         )
+                    except (ModelContentFiltered, PartialStreamError):
+                        raise
                     except ModelUnavailable as exc:
                         if exc.needs_attention:
                             raise
@@ -296,11 +327,11 @@ class ModelClient:
                         retry_after=max(2, min(cooling_probes) - time.monotonic()),
                         circuit_open=True,
                     )
-        return await self._complete(role, payload, **kwargs)
+        return await self._complete(role, payload, stream=stream, max_tokens=token_budget[0],
+                                    token_budget=token_budget, **kwargs)
 
-    async def _complete(self, role, payload, *, json_mode, exclude_model, streaming: bool = True,
-                        on_delta: Callable[[str], Any] | None = None,
-                        max_tokens=3000, preferred_model='', is_last_candidate=True, minimum_timeout=0):
+    async def _complete(self, role, payload, *, json_mode, exclude_model, stream: _StreamState,
+                        max_tokens=3000, token_budget=None, preferred_model='', is_last_candidate=True, minimum_timeout=0):
         cfg = self.settings
         preferred = bool(preferred_model)
         use_chat_gw = preferred and bool(cfg.chat_gateway_url)
@@ -329,6 +360,8 @@ class ModelClient:
                     else max(cfg.model_timeout_seconds, minimum_timeout))
         current_max_tokens = max_tokens
         for model in choices * 2:
+            if stream.emitted:
+                break
             if model in cooling_models:
                 continue
             if asyncio.current_task().cancelling():
@@ -342,7 +375,9 @@ class ModelClient:
                 + '。这是本次调用的当前时间，每次请求按系统时钟刷新，不属于会遗忘的个人记忆。'
                   '历史聊天、旧回复或记忆中出现的时间只属于当时，不能替代当前时间；'
                   '不要根据对方问候或旧记录猜测现在几点。')
-            body = {"model": model, "messages": messages, "stream": streaming, "max_tokens": current_max_tokens}
+            endpoint = (url.rstrip("/"), model)
+            body = {"model": model, "messages": messages, "max_tokens": current_max_tokens,
+                    "stream": stream.enabled and endpoint not in self._nonstreaming_models}
             if json_mode:
                 body["response_format"] = {"type": "json_object"}
             started = time.monotonic()
@@ -357,12 +392,13 @@ class ModelClient:
                         ) as response:
                             if (response.status_code == 200 and
                                     'text/event-stream' in response.headers.get('content-type', '').lower()):
-                                choice = await sse_choice(response, on_delta)
+                                choice = await sse_choice(response, stream.deliver if stream.callback is not None else None)
                             else:
                                 await response.aread()
                                 if (body['stream'] and response.status_code in {400, 422}
                                         and re.search(r'\bstream(?:ing)?\b', response.text[:8000], re.IGNORECASE)):
-                                    body['stream'] = False
+                                    self._nonstreaming_models.add(endpoint)
+                                    stream.enabled = body['stream'] = False
                                     continue
                                 choice = None
                             break
@@ -454,7 +490,9 @@ class ModelClient:
                                else "invalid or truncated model response"))
                 shared_errors.append(False)
                 if output_limited:
-                    current_max_tokens = min(8192, max(current_max_tokens * 2, 4096))
+                    current_max_tokens = max(current_max_tokens, min(16384, max(current_max_tokens * 2, 4096)))
+                    if token_budget is not None:
+                        token_budget[0] = max(token_budget[0], current_max_tokens)
                 if json_mode:
                     payload = [*payload, {"role":"user", "content":"上一轮输出不是有效JSON，程序无法接收。"
                         "请重新执行原来的程序任务，只返回所要求的JSON对象或数组，"
@@ -463,9 +501,10 @@ class ModelClient:
                 continue
             self.last_model = model
             return Completion(content, model, data)
-        raise ModelUnavailable("; ".join(dict.fromkeys(error for _, error in errors)),
-                               needs_attention=bool(errors) and all(fatal for fatal, _ in errors),
-                               retry_after=retry_after, shared=any(shared_errors), protect_now=protect_now)
+        failure = PartialStreamError if stream.emitted else ModelUnavailable
+        raise failure("; ".join(dict.fromkeys(error for _, error in errors)),
+                      needs_attention=bool(errors) and all(fatal for fatal, _ in errors),
+                      retry_after=retry_after, shared=any(shared_errors), protect_now=protect_now)
 
 
 class HealthModelClient:

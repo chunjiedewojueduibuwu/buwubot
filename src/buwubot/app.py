@@ -167,6 +167,7 @@ def main():
         app = create_app(data_dir,port=args.port)
         server = uvicorn.Server(uvicorn.Config(app,host="127.0.0.1",port=args.port,workers=1,
                                                log_config=None,access_log=False))
+        app.state.shutdown_requested = False
         app.state.shutdown = lambda:setattr(server,"should_exit",True)
         server.run()
     except KeyboardInterrupt:
@@ -180,8 +181,9 @@ def main():
         raise
     else:
         logger.info("event=service_exit pid=%s reason=%s", os.getpid(),
-                    "management_stop" if getattr(app.state, "shutdown_requested", False)
-                    else "server_returned")
+                    "management_stop" if app.state.shutdown_requested else "server_returned")
+        if not app.state.shutdown_requested:
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":

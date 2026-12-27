@@ -95,10 +95,14 @@ async def test_tool_followup_retains_expression_style_and_actual_evidence_after_
             packet=json.loads(contents[-1]['content'])
             assert role == 'chat'
             packets.append((packet,kwargs,contents[0]['content']))
-            return await super().call(role,contents,**kwargs)
+            result = await super().call(role,contents,**kwargs)
+            return Completion('', 'chat-alternate', result.data)
     calls=[]
     store,engine,qq=setup(tmp_path,calls,Models())
     marker=[{'id':'growth-tool','kind':'view','content':'AI助手对并发有自己的看法。','revision':1}]
+    engine.settings.chat_gateway_model = 'first,chat-alternate'
+    store.save_settings(engine.settings, store.settings()[1])
+    engine.memory.expression_habits = lambda **kwargs: ['habit'] if kwargs['selected_ids'] is None else []
     engine.memory.growth_context=lambda **kwargs:marker
     jid=enqueue(engine)
     payload=engine.queue.get(jid)['payload']
@@ -111,6 +115,9 @@ async def test_tool_followup_retains_expression_style_and_actual_evidence_after_
     assert not qq.sent
     store.close()
     store,engine,qq=setup(tmp_path,calls,Models())
+    engine.settings.chat_gateway_model = 'first,chat-alternate'
+    store.save_settings(engine.settings, store.settings()[1])
+    engine.memory.expression_habits = lambda **kwargs: ['habit'] if kwargs['selected_ids'] is None else []
     engine.memory.growth_context=lambda **kwargs:marker
     try:
         await engine.process(engine.queue.get(jid))
@@ -119,6 +126,7 @@ async def test_tool_followup_retains_expression_style_and_actual_evidence_after_
         assert len(qq.sent)==1 and qq.sent[0][2]=='100'
         assert 'https://docs.python.org/3/library/asyncio.html' in qq.sent[0][1][0]['data']['text']
         for packet,kwargs,system in packets:
+            assert packet['active_expression_habits'] == ['habit']
             assert packet['persona_growth']==marker
             assert packet['reply_style']==style and kwargs['max_tokens']==budget
             assert packet['reply_purpose']=='查阅实际文档，回答当前请求'
@@ -126,3 +134,10 @@ async def test_tool_followup_retains_expression_style_and_actual_evidence_after_
         assert packets[1][0]['result']['data']['text']=='asyncio suits IO-bound concurrency'
     finally:
         store.close()
+
+
+def test_auto_style_distinguishes_conversation_from_explicit_tasks():
+    from buwubot.chat_prompts import REPLY_STYLE_TASKS
+
+    prompt = REPLY_STYLE_TASKS['auto']
+    assert all(word in prompt for word in ('闲聊', '简短', '求助', '成品', '完整'))

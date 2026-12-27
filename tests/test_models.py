@@ -5,7 +5,7 @@ import httpx
 import pytest
 
 from buwubot.config import Settings
-from buwubot.models import HealthModelClient, ModelClient, ModelUnavailable
+from buwubot.models import HealthModelClient, ModelClient, ModelContentFiltered, ModelUnavailable
 
 
 async def test_chat_sequential_fallback_on_single_gateway_and_recovery(monkeypatch):
@@ -418,7 +418,8 @@ async def test_stream_interruption_and_output_budget_have_distinct_retry_policie
 
 
 @pytest.mark.parametrize('finish', ['sensitive', 'content_filter'])
-async def test_content_filter_is_not_retried_as_invalid_model_output(finish):
+@pytest.mark.parametrize('role', ['vision', 'chat'])
+async def test_content_filter_is_not_retried_as_invalid_model_output(finish, role):
     from buwubot.models import ModelContentFiltered
 
     calls = []
@@ -429,9 +430,11 @@ async def test_content_filter_is_not_retried_as_invalid_model_output(finish):
         ]})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        model = ModelClient(Settings(runtime_enabled=True, qq_enabled=True, workbuddy_key='fixture'), http=http)
+        model = ModelClient(Settings(runtime_enabled=True, qq_enabled=True, workbuddy_key='fixture',
+                                     chat_gateway_model='first,second'), http=http)
         with pytest.raises(ModelContentFiltered):
-            await model.call('vision', [], json_mode=True)
+            await model.call(role, [], json_mode=True)
+        assert not model._chat_probe_at
     assert len(calls) == 1
 
 
@@ -616,4 +619,25 @@ async def test_length_limit_expands_max_tokens_and_falls_back_to_next_chat_candi
         res = await client.call("chat", [{"role": "user", "content": "hi"}], json_mode=True, max_tokens=1500)
         assert res.model == "deepseek-v4"
         assert "gemini-helium" not in client._chat_probe_at
-    assert seen == [("gemini-helium", 1500), ("gemini-helium", 4096), ("deepseek-v4", 1500)]
+    assert seen == [("gemini-helium", 1500), ("gemini-helium", 4096), ("deepseek-v4", 8192)]
+
+
+async def test_sse_content_filter_aborts_before_trailing_malformed_frame():
+    seen = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        seen.append(body["model"])
+        sse = (
+            'data: {"choices":[{"index":0,"delta":{"content":"partial"},"finish_reason":"content_filter"}]}\n\n'
+            'data: {malformed-json\n\n'
+        )
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode("utf-8"))
+
+    cfg = Settings(runtime_enabled=True, qq_enabled=True, workbuddy_key="k",
+                   chat_gateway_model="gemini-helium, deepseek-v4")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        client = ModelClient(cfg, http=http)
+        with pytest.raises(ModelContentFiltered):
+            await client.call("chat", [{"role": "user", "content": "hi"}], json_mode=False)
+    assert seen == ["gemini-helium"]

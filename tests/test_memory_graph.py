@@ -373,3 +373,20 @@ async def test_network_mode_traverses_typed_entities_even_when_both_share_one_me
         assert not graph.entity_path_current(path)
     finally:
         store.close()
+
+
+async def test_chinese_sentence_recalls_embedded_reviewed_name(tmp_path):
+    store, memory, coordinator = setup_memory(tmp_path)
+    try:
+        fact = proposal().model_copy(update={'content':'小明喜欢茶', 'tier':'important'})
+        mid = await coordinator.commit(lambda: memory.commit(fact, reviewed=True))
+        graph = MemoryGraph(memory)
+        await coordinator.commit(lambda: graph.apply([mention(mid, name='小明', aliases=[])],
+            origin_model=memory.settings.primary_model, reviewed=True))
+        memory.search_text = lambda *args, **kwargs: []
+        found = await memory.retrieve('你还记得小明上次说了什么吗')
+        assert [item['id'] for item in found] == [mid]
+        assert found[0]['entity_recall']['matched_name'] == '小明'
+        assert not await memory.retrieve('你还记得小王上次说了什么吗')
+    finally:
+        store.close()

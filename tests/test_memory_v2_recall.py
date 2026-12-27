@@ -356,3 +356,40 @@ async def test_v2_speaker_hint_does_not_hide_older_lexical_hit_behind_recent_fil
     found=await memory.retrieve('服务本机端口8123访问限制',subjects=['22'])
     assert original in {item['id'] for item in found}
     store.close()
+
+
+async def test_irrelevant_candidate_cannot_spend_fragment_budget(tmp_path, monkeypatch):
+    from buwubot.memory_recall import MemoryRecall
+
+    store, memory, _, _, summary = await remembered(tmp_path, monkeypatch)
+    monkeypatch.setattr('buwubot.memory.time.time', lambda: 100)
+    def annotate(self, items, **kwargs):
+        return [item | {'recall_signals': {'triggered': True, 'cue': int(item['id'] == summary)}}
+                for item in sorted(items, key=lambda item: item['id'] == summary)]
+
+    def project(self, item, *, fragment_chars, **kwargs):
+        return item | {'recall_fragments': [{'content': 'x' * fragment_chars}]}
+
+    monkeypatch.setattr(MemoryRecall, 'annotate', annotate)
+    monkeypatch.setattr(MemoryRecall, 'project', project)
+    try:
+        found = await memory.retrieve('服务', subjects=['22'])
+        assert [item['id'] for item in found] == [summary]
+        assert len(found[0]['recall_fragments'][0]['content']) == 4000
+    finally:
+        store.close()
+
+
+async def test_first_local_projection_respects_serialized_budget(tmp_path):
+    store, memory, coordinator = setup_memory(tmp_path)
+    try:
+        content = '项目参数' + '"' * 5996
+        fact = proposal().model_copy(update={'content': content, 'tier':'important'})
+        mid = await coordinator.commit(lambda: memory.commit(fact, reviewed=True))
+        found = await memory.retrieve('项目参数', subjects=['22'])
+        assert len(json.dumps(found, ensure_ascii=False)) <= 12000
+        assert found[0]['id'] == mid and found[0]['truncated']
+        assert found[0]['content'].startswith('项目参数') and content.startswith(found[0]['content'])
+        assert memory.get(mid)['content'] == content
+    finally:
+        store.close()

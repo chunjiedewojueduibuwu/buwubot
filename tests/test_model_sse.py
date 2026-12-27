@@ -4,7 +4,7 @@ import httpx
 import pytest
 
 from buwubot.config import Settings
-from buwubot.models import ModelClient, ModelUnavailable
+from buwubot.models import ModelClient, ModelUnavailable, PartialStreamError, StreamCallbackError
 
 
 def event(delta, finish=None):
@@ -103,8 +103,70 @@ async def test_stream_rejection_retries_with_json(status):
         flags.append(json.loads(request.content)['stream'])
         if flags[-1]:
             return httpx.Response(status, json={'error': 'stream unsupported'})
+        if len(flags) == 2:
+            return httpx.Response(200, json={'choices': [{'message': {}, 'finish_reason': 'length'}]})
         return httpx.Response(200, json={'choices': [{'message': {'content': 'ok'}}]})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        result = await ModelClient(Settings(), http=http).call('chat', [])
-    assert result.content == 'ok' and flags == [True, False]
+        client = ModelClient(Settings(), http=http)
+        for _ in range(2):
+            assert (await client.call('chat', [])).content == 'ok'
+    assert flags == [True, False, False, False]
+
+
+@pytest.mark.parametrize('budget,expected', [(12000, 16384), (20000, 20000)])
+async def test_truncation_never_reduces_large_budget(budget, expected):
+    limits = []
+    async def handler(request):
+        limits.append(json.loads(request.content)['max_tokens'])
+        return httpx.Response(200, json={'choices': [{'message': {'content': 'ok'},
+            'finish_reason': 'length' if len(limits) == 1 else 'stop'}]})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        await ModelClient(Settings(), http=http).call('memory', [], max_tokens=budget)
+    assert limits == [budget, expected]
+
+
+@pytest.mark.parametrize('mode', ['sync', 'async', 'partial', 'length'])
+@pytest.mark.parametrize('role', ['chat', 'memory'])
+async def test_visible_stream_never_replays_or_blames_gateway_for_callback_errors(mode, role):
+    calls, seen = [], []
+    async def handler(request):
+        calls.append(request)
+        body = event({'content':'visible'}, 'length' if mode == 'length' else None)
+        return httpx.Response(200, text=body, headers={'content-type':'text/event-stream'})
+
+    def consume(piece):
+        seen.append(piece)
+        if mode in {'sync', 'async'}:
+            raise ValueError('consumer error')
+
+    async def consume_async(piece):
+        consume(piece)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = ModelClient(Settings(chat_gateway_model='first,second'), http=http)
+        error = StreamCallbackError if mode in {'sync', 'async'} else PartialStreamError
+        with pytest.raises(error) as caught:
+            await client.call(role, [], on_delta=consume_async if mode == 'async' else consume)
+        if error is StreamCallbackError:
+            assert isinstance(caught.value.__cause__, ValueError)
+            assert not client._chat_probe_at
+    assert len(calls) == 1 and seen == ['visible']
+
+
+async def test_nonstreaming_retry_follows_call_but_cache_is_model_specific():
+    attempts = []
+    async def handler(request):
+        body = json.loads(request.content)
+        attempts.append((body['model'], body['stream']))
+        if len(attempts) == 1:
+            return httpx.Response(422, text='stream unsupported')
+        if len(attempts) == 2:
+            return httpx.Response(503)
+        return httpx.Response(200, json={'choices': [{'message': {'content':'ok'}}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = ModelClient(Settings(chat_gateway_model='first,second'), http=http)
+        await client.call('chat', [])
+        await client.call('chat', [])
+    assert attempts == [('first', True), ('first', False), ('second', False), ('second', True)]

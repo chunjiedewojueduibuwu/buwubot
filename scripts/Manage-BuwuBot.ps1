@@ -100,11 +100,15 @@ switch ($Action) {
             ('"{0}"' -f $self),'-Action','Run','-DataDir',('"{0}"' -f $DataDir),'-Port',"$Port")
         if ($SkipDependencies) { $arguments += '-SkipDependencies' }
         if ($PythonPath) { $arguments += @('-PythonPath', ('"{0}"' -f $python)) }
-        Start-Process -FilePath 'powershell.exe' -ArgumentList $arguments -WindowStyle Hidden
-        for ($attempt = 0; $attempt -lt 20; $attempt++) {
+        $launcher = Start-Process -FilePath 'powershell.exe' -ArgumentList $arguments -WindowStyle Hidden -PassThru
+        $startup = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($startup.Elapsed.TotalSeconds -lt 30) {
             Start-Sleep -Milliseconds 250
             $snapshot = & $python -m buwubot.runtime --data-dir $DataDir --status
             if ($LASTEXITCODE -eq 0) { Write-Output $snapshot; return }
+            if ($launcher.HasExited) {
+                throw ('Launcher exited before startup with code {0}.' -f $launcher.ExitCode)
+            }
         }
         throw ('Service did not start. Inspect {0}\logs\service.log.' -f $DataDir)
     }

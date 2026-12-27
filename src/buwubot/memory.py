@@ -114,6 +114,28 @@ class MemoryProposal(BaseModel):
                                       '。按原文填写，significance 与 confidence 含义独立。')
 
 
+def _local_excerpt(item, budget):
+    """Keep a prefix and its provenance when a full projection exceeds the JSON budget."""
+    fields = ('id', 'revision', 'tier', 'group_id', 'subject_id', 'confidence', 'event_time', 'kind')
+    excerpt = {key: item[key] for key in fields if key in item}
+    if 'recall_representation' in item:
+        excerpt['recall_representation'] = item['recall_representation'] | {
+            'fragment_budget': 0, 'provided_fragments': 0}
+    excerpt.update(content='', truncated=True)
+    content = item.get('content', '')
+    available = budget - len(json.dumps(excerpt, ensure_ascii=False))
+    # Escaped characters can take multiple positions in the serialized prompt.
+    low, high = 0, min(len(content), available)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if len(json.dumps(content[:mid], ensure_ascii=False)) - 2 <= available:
+            low = mid
+        else:
+            high = mid - 1
+    excerpt['content'] = content[:low]
+    return excerpt
+
+
 def content_key(group_id: str, subject_id: str, content: str, persona_id: str | None = None) -> str:
     normalized = " ".join(content.split()).casefold()
     if persona_id is not None:
@@ -736,7 +758,7 @@ class MemoryService:
                 [group_id, self.settings.persona_id, *subjects, limit],
             )
             streams.append(rows)
-        # Share the bounded candidate budget across terms and people; DS ranks the union.
+        # Share the bounded candidate budget across terms and people before local or model ranking.
         for batch in zip_longest(*streams):
             for row in batch:
                 if row is not None:
@@ -909,6 +931,10 @@ class MemoryService:
                         graph_query = GraphQuery.model_validate(expanded.data['graph_query']).model_dump()
                     except ValueError:
                         self.store.event('memory', '实体检索参数无效，保留普通检索', {})
+        def local_matches(items):
+            return [item for item in items if not v2 or (item['recall_signals']['triggered']
+                    and item['recall_signals']['cue'] > 0)]
+
         async def collect(lookup_terms):
             if not scope_current():
                 return []
@@ -976,6 +1002,8 @@ class MemoryService:
             views=[item for item in views if item.get("memory_remaining",1)>0]
             if v2:
                 views=reader.annotate(views,query=query,lookup=lookup_terms,vector_hits=vector_hits)
+                if not use_model_ranking:
+                    views = local_matches(views)
                 projected=[];fragment_chars=4000
                 for item in views:
                     view=reader.project(item,query=query,detail=detail_mode,fragment_chars=fragment_chars)
@@ -985,21 +1013,20 @@ class MemoryService:
                 return projected
             return sorted(views, key=lambda item: -item['source_weight'])
         candidates = await collect(terms)
-        def local_matches():
-            return [item for item in candidates if not v2 or (item['recall_signals']['triggered']
-                    and item['recall_signals']['cue']>0)]
-
         if not use_model:
             selected = []
-            remaining = 12000
-            for item in local_matches()[:10]:
+            remaining = 12000 - 2  # JSON array brackets
+            for item in candidates[:10]:
                 size = len(json.dumps(item, ensure_ascii=False))
-                if selected and size > remaining:
-                    continue
-                selected.append(item)
-                remaining -= size
+                if not selected and size > remaining:
+                    item = _local_excerpt(item, remaining)
+                    size = len(json.dumps(item, ensure_ascii=False))
+                size += 2 if selected else 0
+                if size <= remaining:
+                    selected.append(item)
+                    remaining -= size
             return selected
-        selected = [] if use_model_ranking else local_matches()[:6]
+        selected = [] if use_model_ranking else candidates[:6]
         detail_ids=set()
         recollection=None
         for recall_round in range(2 if use_model_ranking else 0):
@@ -1040,7 +1067,7 @@ class MemoryService:
             ], stage='retrieval_ranking')
             if result is None:
                 if recall_round == 0:
-                    selected = local_matches()[:6]
+                    selected = local_matches(candidates)[:6]
                 break
             data = result.data if isinstance(result.data, dict) else {}
             recollection=data.get('recollection')

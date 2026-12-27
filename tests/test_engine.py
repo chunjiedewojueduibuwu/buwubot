@@ -1614,14 +1614,14 @@ async def test_recall_uses_nested_quote_topic_and_reports_internal_memory(tmp_pa
         dedupe_key='recall-quote-topic',priority=0,source_time=target.time)
     try:
         await engine.process(engine.queue.get(jid))
-        assert queries and '打多少兆帕' in queries[0] and '给花妈打气' in queries[0]
+        assert queries == [f'{target.text} 打多少兆帕 给花妈打气']
         assert not scenes
         assert len(qq.sent) == 1
     finally:
         store.close()
 
 
-async def test_name_substring_bypasses_scan(tmp_path):
+async def test_name_substring_allows_planner_silence(tmp_path):
     now = datetime(2026,10,22,13,tzinfo=ZoneInfo("Asia/Shanghai"))
     store, engine, qq, _ = build(tmp_path,lambda:now)
     engine._last_scan = now.timestamp()
@@ -1638,11 +1638,10 @@ async def test_name_substring_bypasses_scan(tmp_path):
     assert engine.status()["mode"] == "active"
     await engine.plan_pending()
     scan = engine.queue.claim(now.timestamp(),kinds=["scan"])
-    assert scan is None
-    reply = engine.queue.claim(now.timestamp(), kinds=["reply"])
-    assert reply["payload"]["source_message_ids"] == [message.id]
-    await engine.process(reply)
-    assert qq.sent
+    assert scan and scan['payload']['messages'][0]['id'] == message.id
+    await engine.process(scan)
+    assert engine.queue.claim(now.timestamp(), kinds=["reply"]) is None
+    assert not qq.sent
     store.close()
 
 
@@ -2187,5 +2186,25 @@ async def test_memory_candidate_correction_preserves_manual_edits_and_committed_
         assert 'content_feedback' not in engine.queue.get(jid)['payload']
         assert engine.memory.get(mid) == before
         assert calls == (['review','auxiliary','memory'] if protected == 'partial' else ['review'])
+    finally:
+        store.close()
+
+
+def test_direct_groups_split_at_time_gaps_and_target_changes(tmp_path):
+    now = datetime(2026, 10, 22, 13, tzinfo=ZoneInfo("Asia/Shanghai"))
+    store, engine, _, _ = build(tmp_path, lambda: now)
+    try:
+        messages = []
+        for mid, (age, target) in enumerate([(650, 11), (649, None), (340, 11), (339, 33)], 1):
+            segments = [{'type':'at','data':{'qq':target}}] if target else []
+            messages.append(engine.memory.archive.accept({'post_type':'message','message_type':'group',
+                'group_id':123,'self_id':11,'user_id':22,'message_id':mid,'time':now.timestamp()-age,
+                'message':segments + [{'type':'text','data':{'text':'hello'}}]}, engine.settings))
+        engine._schedule_chat(messages, engine.memory)
+        jobs = [engine.queue.get(row['id']) for row in store.rows("SELECT id FROM jobs WHERE kind='reply'")]
+        assert sorted(job['payload']['source_message_ids'] for job in jobs) == sorted([
+            [messages[0].id, messages[1].id], [messages[2].id]])
+        scan = engine.queue.claim(now.timestamp(), kinds=['scan'])
+        assert [m['id'] for m in scan['payload']['messages']] == [messages[3].id]
     finally:
         store.close()

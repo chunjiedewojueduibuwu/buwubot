@@ -59,6 +59,8 @@ async def test_two_short_messages_have_distinct_real_receipts_and_original_nativ
 @pytest.mark.parametrize('field',['acknowledgement','text'])
 async def test_model_acknowledgement_is_sent_once_before_tool_starts(tmp_path,field):
     store, engine, qq, jid, models = setup_reply(tmp_path)
+    engine.settings.chat_gateway_model = 'first,chat-alternate'
+    store.save_settings(engine.settings, store.settings()[1])
     calls = []
     async def read(arguments):
         calls.append(arguments)
@@ -69,7 +71,7 @@ async def test_model_acknowledgement_is_sent_once_before_tool_starts(tmp_path,fi
         if role != 'chat':
             return Completion('',engine.settings.auxiliary_model,{'terms':[],'ids':[]})
         if isinstance(payload[-1]['content'], list):
-            return Completion('',engine.settings.primary_model,{'tool':'read','tool_args':{},
+            return Completion('','chat-alternate',{'tool':'read','tool_args':{},
                 field:'收到，我看看'})
         data = json.loads(payload[-1]['content'])
         assert data['already_sent_for_request'][0]['segments'][0]['data']['text'] == '收到，我看看'
@@ -433,5 +435,20 @@ async def test_partial_reply_tool_handoff_preserves_prefix_across_transport_alia
         assert [r[1][0]['data']['text'] for r in qq.sent]==['来啦','查到的补充']
         assert qq.sent[-1][2]=='101'
         assert engine.queue.get(tool['id'])['state']=='succeeded'
+    finally:
+        store.close()
+
+
+async def test_stale_tool_ack_can_be_regenerated_by_configured_chat_model(tmp_path):
+    store, engine, qq, jid, calls = queued_ack(tmp_path)
+    try:
+        engine.settings.chat_gateway_model = 'first,chat-alternate'
+        store.save_settings(engine.settings, store.settings()[1])
+        async def call(*args, **kwargs):
+            return Completion('', 'chat-alternate', {'text':'我去看看'})
+        engine.models.call = call
+        engine.queue.payload(jid, engine.queue.get(jid)['payload'] | {'tool_ack_stamp':'stale'})
+        await engine.process(engine.queue.get(jid))
+        assert qq.sent[0][1][0]['data']['text'] == '我去看看' and not calls
     finally:
         store.close()

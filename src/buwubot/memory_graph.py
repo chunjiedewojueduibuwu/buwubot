@@ -250,6 +250,17 @@ class MemoryGraph:
 
     def recall(self, query, *, max_chars=12000):
         terms = list(dict.fromkeys([query, *re.findall(r'[\w\u4e00-\u9fff]+', query)]))[:13]
+        sentence = normalize_name(query[:2800])
+        if re.search(r'[\u4e00-\u9fff]', sentence):
+            cfg = self.memory.settings
+            names = self.store.rows("""SELECT DISTINCT a.normalized_name AS name
+                FROM memory_graph_mentions a JOIN memory_graph_entities e ON e.id=a.entity_id
+                JOIN memories m ON m.id=a.memory_id AND m.revision=a.revision AND m.deleted=0
+                WHERE e.group_id=? AND e.persona_id=? AND length(a.normalized_name)>=2
+                AND a.normalized_name GLOB '*[一-鿿]*' AND instr(?,a.normalized_name)>0
+                ORDER BY length(a.normalized_name) DESC, name LIMIT 12""",
+                (cfg.group_id, cfg.persona_id, sentence))
+            terms = list(dict.fromkeys([query, *(row['name'] for row in names), *terms]))[:13]
         result, seen = [], set()
         budget = min(max_chars, 12000)
         for term in terms:

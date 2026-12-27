@@ -44,7 +44,11 @@ def test_main_logs_exit_reason_and_preserves_exceptions(tmp_path, monkeypatch, c
         monkeypatch.setattr(faulthandler, "enable", lambda **kwargs: pytest.fail("existing handler replaced"))
     caplog.set_level(logging.INFO, logger="buwubot.app")
     expected = {"exception": RuntimeError, "interrupt": KeyboardInterrupt, "system_exit": SystemExit}
-    if outcome in expected:
+    if outcome == "returned":
+        with pytest.raises(SystemExit) as caught:
+            app.main()
+        assert caught.value.code == 1
+    elif outcome in expected:
         with pytest.raises(expected[outcome]):
             app.main()
     else:
@@ -162,3 +166,32 @@ def test_launcher_records_child_exit_and_preserves_stop_flag_semantics(tmp_path,
     assert records[0]["event"] == "stale_stop_cleared"
     if exit_code:
         assert records[-1]["event"] == "stop_requested"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows managed launcher")
+@pytest.mark.parametrize("early_exit", [False, True])
+def test_start_waits_past_twenty_polls_or_reports_launcher_exit(tmp_path, early_exit):
+    script = Path(__file__).parents[1] / "scripts/Manage-BuwuBot.ps1"
+    executable = tmp_path / "status.cmd"
+    executable.write_text('@if exist "%~dp0ready" (exit /b 0) else (exit /b 1)\n', encoding='ascii')
+    wrapper = tmp_path / "start.ps1"
+    wrapper.write_text("""
+$global:polls = 0
+$global:early = $args[2] -eq 'True'
+$global:ready = Join-Path $PSScriptRoot 'ready'
+function Start-Process {
+    param([switch]$PassThru)
+    if ($PassThru) { [pscustomobject]@{ HasExited = $global:early; ExitCode = 7 } }
+}
+function Start-Sleep {
+    $global:polls++
+    if ($global:polls -eq 21) { New-Item -Path $global:ready -ItemType File | Out-Null }
+}
+& $args[0] -Action Start -DataDir $PSScriptRoot -PythonPath $args[1]
+""", encoding='ascii')
+    result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+        '-File', str(wrapper), str(script), str(executable), str(early_exit)], check=False, capture_output=True, timeout=15)
+    if early_exit:
+        assert result.returncode != 0 and b'code 7' in result.stderr
+    else:
+        assert result.returncode == 0 and (tmp_path / 'ready').exists()

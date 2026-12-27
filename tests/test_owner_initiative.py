@@ -98,11 +98,12 @@ async def test_new_owner_input_during_generation_cancels_optional_message(tmp_pa
         store.close()
 
 
-async def test_silence_is_successful_decision_without_send(tmp_path):
+@pytest.mark.parametrize('silence', [None, ' null '])
+async def test_silence_is_successful_decision_without_send(tmp_path, silence):
     store, engine, qq, now, _ = prepared(tmp_path)
     class Models:
         async def call(self,*args,**kwargs):
-            return Completion('',engine.settings.primary_model,{'text':None})
+            return Completion('',engine.settings.primary_model,{'text':silence})
     engine.models = Models()
     try:
         job = due(engine,now)
@@ -242,5 +243,32 @@ def test_private_messages_batch_without_planning(tmp_path):
         job = engine.queue.claim(now[0].timestamp(), kinds=['reply'])
         assert len(job['payload']['source_message_ids']) == 2
         assert job['payload']['source_message_ids'][-1] == latest.id
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize('change', ['input', 'busy'])
+async def test_initiative_rechecks_after_retrieval_before_generation(tmp_path, change):
+    from buwubot.coordinator import WorkPaused
+
+    store, engine, qq, now, incoming = prepared(tmp_path)
+    try:
+        job = due(engine, now)
+        memory, _ = engine.services_for(job['payload']['group_id'])
+        async def retrieve(*args, **kwargs):
+            if change == 'input':
+                incoming(2)
+            else:
+                engine.owner_initiative_allowed = lambda: False
+            return []
+        memory.retrieve = retrieve
+        engine.models.call = lambda *args, **kwargs: pytest.fail('stale initiative called model')
+        if change == 'busy':
+            with pytest.raises(WorkPaused):
+                await engine.process(job)
+        else:
+            await engine.process(job)
+            assert engine.queue.get(job['id'])['state'] == 'skipped_expired'
+        assert not qq.sent
     finally:
         store.close()

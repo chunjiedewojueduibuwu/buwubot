@@ -137,12 +137,15 @@ def test_existing_uncertain_receipt_goes_to_reconciliation_without_new_review(tm
 
 
 async def test_tool_ack_review_finishes_before_send_or_tool_execution(tmp_path):
+    from unittest.mock import Mock
+
     from test_reply_batches import queued_ack
 
     store,engine,qq,jid,calls=queued_ack(tmp_path)
     engine.settings=engine.settings.model_copy(update={'scene_analysis_enabled':True})
     payload=engine.queue.get(jid)['payload']
     engine.queue.payload(jid,payload|{'tool_ack':'已经私聊你了'})
+    engine.memory.expression_habits = Mock(return_value=[])
     async def analyze(role,*args,**kwargs):
         assert role=='auxiliary'
         return Completion('','glm',{'texts':['收到，我看看'],'issues':['unperformed_action']})
@@ -150,6 +153,7 @@ async def test_tool_ack_review_finishes_before_send_or_tool_execution(tmp_path):
     try:
         await engine.process(engine.queue.get(jid))
         assert not qq.sent and not calls
+        engine.memory.expression_habits.assert_called_once_with(subjects=[], selected_ids=None)
         child=engine.queue.get(store.rows("SELECT id FROM jobs WHERE kind='scene'")[0]['id'])
         await engine.process(child)
         await engine.process(engine.queue.get(jid))
