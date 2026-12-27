@@ -358,7 +358,7 @@ async def test_sent_commitment_survives_raw_retention_and_persona_switch(tmp_pat
     reopened.close()
 
 
-async def test_received_call_goes_through_durable_scan_and_native_reply(tmp_path):
+async def test_received_call_bypasses_scan_and_uses_native_reply(tmp_path):
     now = datetime(2026, 10, 21, 9, tzinfo=ZoneInfo("Asia/Shanghai"))
     store, engine, qq, _models = build(tmp_path, lambda: now)
     engine.ingest({"post_type": "message", "message_type": "group", "group_id": 123,
@@ -369,8 +369,7 @@ async def test_received_call_goes_through_durable_scan_and_native_reply(tmp_path
     await engine.plan_pending()
     queue = JobQueue(store)
     scan = queue.claim(now.timestamp(), kinds=["scan"])
-    assert scan is not None
-    await engine.process(scan)
+    assert scan is None
     reply = queue.claim(now.timestamp(), kinds=["reply"])
     assert reply["priority"] == 0
     await engine.process(reply)
@@ -379,7 +378,45 @@ async def test_received_call_goes_through_durable_scan_and_native_reply(tmp_path
     store.close()
 
 
-async def test_explicit_recall_reply_continues_when_optional_gateway_recall_fails(tmp_path, monkeypatch):
+async def test_mixed_batch_routes_each_live_source_once(tmp_path):
+    now = datetime(2026, 10, 21, 9, tzinfo=ZoneInfo("Asia/Shanghai"))
+    store, engine, _, _ = build(tmp_path, lambda: now)
+    cfg = engine.settings
+
+    def incoming(mid, author, *, called=False, age=0):
+        parts = [{'type':'at', 'data':{'qq':cfg.self_id}}] if called else []
+        parts.append({'type':'text', 'data':{'text':'fixture'}})
+        return engine.ingest({'post_type':'message', 'message_type':'group',
+            'group_id':cfg.group_id, 'self_id':cfg.self_id, 'user_id':author,
+            'message_id':mid, 'time':now.timestamp()-age, 'message':parts})
+
+    try:
+        incoming(1, 22, called=True, age=cfg.history_reply_hours*3600+1)
+        first = incoming(2, 22, called=True)
+        followup = incoming(3, 22)
+        ambient = incoming(4, 33)
+        recalled = incoming(5, 22, called=True)
+        with store.transaction() as db:
+            db.execute('UPDATE messages SET recalled=1 WHERE id=?', (recalled.id,))
+        engine._enqueue_conversation(cfg.group_id)
+        engine._enqueue_conversation(cfg.group_id)
+        reply = engine.queue.claim(now.timestamp(), kinds=['reply'])
+        payload = reply['payload']
+        assert payload['source_message_ids'] == [first.id, followup.id]
+        assert payload['reply_source_id'] == first.id and payload['reply_style'] == 'auto'
+        assert not payload['ambient_participation'] and payload['observation_until'] == 0
+        scan = engine.queue.claim(now.timestamp(), kinds=['scan'])
+        assert [m['id'] for m in scan['payload']['messages']] == [ambient.id]
+        assert engine.queue.claim(now.timestamp(), kinds=['scan','reply']) is None
+        await engine.process(reply)
+        batches = engine.memory.context_memory(now=now.timestamp())
+        assert any(r['job_id'] == reply['id'] and r['send_status'] == 'sent'
+                   for batch in batches for r in batch['replies'])
+    finally:
+        store.close()
+
+
+async def test_explicit_recall_reply_uses_only_local_memory(tmp_path, monkeypatch):
     from buwubot.memory import MemoryProposal
     from buwubot.models import ModelUnavailable
 
@@ -406,7 +443,7 @@ async def test_explicit_recall_reply_continues_when_optional_gateway_recall_fail
         await engine.process(engine.queue.get(jid))
         assert engine.queue.get(jid)["state"] == "succeeded"
         assert "chat" in models.calls and qq.sent
-        assert store.rows("SELECT 1 FROM events WHERE summary='辅助回忆未完成，使用已取得的记忆'")
+        assert not store.rows("SELECT 1 FROM events WHERE summary='辅助回忆未完成，使用已取得的记忆'")
     finally:
         store.close()
 
@@ -1172,7 +1209,7 @@ async def test_partial_scan_replay_reuses_its_durable_plan_and_receipt_order(tmp
     for number in (1,2):
         engine.ingest({"post_type":"message","message_type":"group","group_id":123,
             "self_id":11,"user_id":22,"message_id":number,"time":now.timestamp(),
-            "message":[{"type":"at","data":{"qq":"11"}},{"type":"text","data":{"text":f"话题{number}"}}]})
+            "message":[{"type":"text","data":{"text":f"话题{number}"}}]})
     calls=0
     async def planning(*args,**kwargs):
         nonlocal calls
@@ -1481,7 +1518,7 @@ async def test_reply_without_at_wakes_and_planner_sees_original_but_may_stay_sil
     ('我要哭哭了', 11, 1),
     ('我要哭哭了', 33, 2),
 ])
-async def test_pending_scan_uses_the_message_address_and_help_cue(tmp_path, text, quoted_author, priority):
+async def test_chat_routing_uses_the_message_address_and_help_cue(tmp_path, text, quoted_author, priority):
     now = datetime(2026, 11, 23, 20, tzinfo=ZoneInfo("Asia/Shanghai"))
     store, engine, _, _ = build(tmp_path, lambda: now)
     def event(mid, author, segments):
@@ -1501,8 +1538,8 @@ async def test_pending_scan_uses_the_message_address_and_help_cue(tmp_path, text
         segments.append({'type':'reply','data':{'id':'1'}})
     engine.ingest(event(2, 22, [*segments, {'type':'text','data':{'text':text}}]))
     await engine.plan_pending()
-    scan = engine.queue.claim(now.timestamp(), kinds=['scan'])
-    assert scan['priority'] == priority
+    job = engine.queue.claim(now.timestamp(), kinds=['reply' if quoted_author == 11 else 'scan'])
+    assert job['priority'] == priority
     store.close()
 
 
@@ -1578,13 +1615,13 @@ async def test_recall_uses_nested_quote_topic_and_reports_internal_memory(tmp_pa
     try:
         await engine.process(engine.queue.get(jid))
         assert queries and '打多少兆帕' in queries[0] and '给花妈打气' in queries[0]
-        assert scenes[0]['internal_memory_retrieval'] == 'automatic_before_reply'
+        assert not scenes
         assert len(qq.sent) == 1
     finally:
         store.close()
 
 
-async def test_name_substring_wakes_scan_but_ds_may_choose_silence(tmp_path):
+async def test_name_substring_bypasses_scan(tmp_path):
     now = datetime(2026,10,22,13,tzinfo=ZoneInfo("Asia/Shanghai"))
     store, engine, qq, _ = build(tmp_path,lambda:now)
     engine._last_scan = now.timestamp()
@@ -1601,10 +1638,11 @@ async def test_name_substring_wakes_scan_but_ds_may_choose_silence(tmp_path):
     assert engine.status()["mode"] == "active"
     await engine.plan_pending()
     scan = engine.queue.claim(now.timestamp(),kinds=["scan"])
-    assert scan is not None
-    await engine.process(scan)
-    assert not store.rows("SELECT id FROM jobs WHERE kind='reply'")
-    assert not qq.sent
+    assert scan is None
+    reply = engine.queue.claim(now.timestamp(), kinds=["reply"])
+    assert reply["payload"]["source_message_ids"] == [message.id]
+    await engine.process(reply)
+    assert qq.sent
     store.close()
 
 

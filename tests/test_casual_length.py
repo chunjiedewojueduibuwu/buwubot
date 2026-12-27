@@ -30,19 +30,18 @@ async def test_shortening_can_rephrase_without_cutting_and_serious_help_is_exemp
         assert (await review_reply(Unchanged(),{'reply_style':style,'texts':[text]})).texts==[text]
 
 
-async def test_long_casual_still_uses_durable_shortening_when_optional_scene_is_off(tmp_path):
+async def test_long_casual_sends_without_forced_review(tmp_path):
     from test_reply_batches import setup_reply
-    store,engine,_,jid,_=setup_reply(tmp_path)
+    store,engine,qq,jid,_=setup_reply(tmp_path)
     try:
         job=engine.queue.get(jid)
         job['payload'].update(reply_style='casual',persona_hash=engine.draft_fingerprint(),
                               segments=[{'type':'text','data':{'text':'闲聊内容'*20}}])
         engine.queue.payload(jid,job['payload'])
         assert engine.settings.scene_analysis_enabled is False
-        assert engine.review_reply_ready(engine.queue.get(jid),engine.memory) is False
-        scene=store.rows("SELECT id FROM jobs WHERE kind='scene'")
-        assert len(scene)==1
-        assert engine.queue.get(scene[0]['id'])['payload']['packet']['reply_style']=='casual'
+        await engine.process(engine.queue.get(jid))
+        assert qq.sent[0][1] == job['payload']['segments']
+        assert not store.rows("SELECT id FROM jobs WHERE kind='scene'")
     finally:store.close()
 
 

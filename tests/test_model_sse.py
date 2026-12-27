@@ -56,7 +56,7 @@ async def test_streaming_request_accepts_gateway_json_compatibility_response():
         return httpx.Response(200, json={'choices': [{'message': {'content': '{"relations":[]}'}, 'finish_reason': 'stop'}]})
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
         client = ModelClient(Settings(runtime_enabled=True, qq_enabled=True, owner_private_enabled=True, owner_id='10001', persona_name='助手', aliases=['助手']), http=http)
-        assert (await client.call('memory', [{'role': 'user', 'content': '材料'}], json_mode=True, streaming=True)).data == {'relations': []}
+        assert (await client.call('memory', [{'role': 'user', 'content': '材料'}], json_mode=True)).data == {'relations': []}
 
 
 @pytest.mark.parametrize('role,budget', [('auxiliary', 12000), ('memory', 12000), ('chat', 3000)])
@@ -68,3 +68,43 @@ async def test_request_output_budget_is_scoped_to_call(role, budget):
         client = ModelClient(Settings(runtime_enabled=True, qq_enabled=True, owner_private_enabled=True, owner_id='10001', persona_name='助手', aliases=['助手']), http=http)
         kwargs = {'max_tokens': budget} if budget != 3000 else {}
         await client.call(role, [{'role': 'user', 'content': '材料'}], json_mode=True, **kwargs)
+
+
+@pytest.mark.parametrize('asynchronous', [False, True])
+async def test_default_stream_delivers_visible_deltas_before_next_chunk(asynchronous):
+    seen = []
+
+    async def collect(piece):
+        seen.append(piece)
+
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield event({'reasoning_content': 'hidden'}).encode()
+            yield event({'content': 'first'}).encode()
+            assert seen == ['first']
+            yield event({'content': 'second'}, 'stop').encode()
+
+    async def handler(request):
+        assert json.loads(request.content)['stream'] is True
+        return httpx.Response(200, stream=Stream(), headers={'content-type': 'text/event-stream'})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        result = await ModelClient(Settings(), http=http).call(
+            'chat', [], on_delta=collect if asynchronous else seen.append)
+    assert seen == ['first', 'second']
+    assert result.content == 'firstsecond'
+
+
+@pytest.mark.parametrize('status', [400, 422])
+async def test_stream_rejection_retries_with_json(status):
+    flags = []
+
+    async def handler(request):
+        flags.append(json.loads(request.content)['stream'])
+        if flags[-1]:
+            return httpx.Response(status, json={'error': 'stream unsupported'})
+        return httpx.Response(200, json={'choices': [{'message': {'content': 'ok'}}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        result = await ModelClient(Settings(), http=http).call('chat', [])
+    assert result.content == 'ok' and flags == [True, False]

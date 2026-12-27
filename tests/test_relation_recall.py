@@ -67,11 +67,11 @@ async def test_retrieval_supplies_linked_fact_to_model_and_switch_disables_expan
             return Completion('', 'helper', {'ids': [ids[1]]})
     memory.models = Models()
     try:
-        found = await memory.retrieve('茶叶在哪')
+        found = await memory.retrieve('茶叶在哪', use_model=True)
         assert [item['id'] for item in found] == [ids[1]]
         assert next(item for item in packets[-1] if item['id'] == ids[1])['relation_recall']['seed_id'] == ids[0]
         memory.settings = memory.settings.model_copy(update={'memory_relation_expansion': False})
-        assert await memory.retrieve('茶叶在哪') == []
+        assert await memory.retrieve('茶叶在哪', use_model=True) == []
         assert ids[1] not in {item['id'] for item in packets[-1]}
     finally:
         store.close()
@@ -88,7 +88,7 @@ async def test_memory_changed_while_selection_waits_is_not_returned(tmp_path, re
             return Completion('', 'helper', {'ids': [ids[1] if return_neighbor else ids[0]]})
     memory.models = Models()
     try:
-        assert await memory.retrieve('茶叶在哪') == []
+        assert await memory.retrieve('茶叶在哪', use_model=True) == []
     finally:
         store.close()
 
@@ -127,7 +127,7 @@ async def test_multihop_selection_rechecks_intermediate_node_after_model_wait(tm
     original_search = memory.search_text
     memory.search_text = lambda *args, **kwargs: [memory.get(ids[0])]
     try:
-        assert await memory.retrieve('tea') == []
+        assert await memory.retrieve('tea', use_model=True) == []
     finally:
         memory.search_text = original_search
         store.close()

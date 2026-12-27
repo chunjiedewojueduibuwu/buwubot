@@ -117,11 +117,11 @@ async def test_retrieval_uses_exact_entity_alias_and_preserves_graph_toggle(tmp_
     memory.models = Models()
     memory.search_text = lambda *args, **kwargs: []
     try:
-        found = await memory.retrieve('Alpha')
+        found = await memory.retrieve('Alpha', use_model=True)
         assert [item['id'] for item in found] == [ids[0]]
         assert packets[-1][0]['entity_recall']['identity_key'] == 'qq:22'
         memory.settings = memory.settings.model_copy(update={'memory_relation_expansion': False})
-        assert await memory.retrieve('Alpha') == []
+        assert await memory.retrieve('Alpha', use_model=True) == []
     finally:
         store.close()
 
@@ -235,11 +235,11 @@ async def test_retrieval_routes_entity_timeline_from_existing_keyword_call(tmp_p
     memory.models = Models()
     memory.search_text = lambda *args, **kwargs: []
     try:
-        found = await memory.retrieve('What happened to Alpha over time?')
+        found = await memory.retrieve('What happened to Alpha over time?', use_model=True)
         assert {item['id'] for item in found} == set(ids)
         assert all(item['entity_recall']['mode'] == 'timeline' for item in packets[-1])
         memory.settings = memory.settings.model_copy(update={'memory_relation_expansion': False})
-        assert await memory.retrieve('What happened to Alpha over time?') == []
+        assert await memory.retrieve('What happened to Alpha over time?', use_model=True) == []
     finally:
         store.close()
 
@@ -334,7 +334,7 @@ async def test_typed_edge_evidence_changed_during_selection_is_removed(tmp_path)
     memory.models = Models()
     memory.search_text = lambda *args, **kwargs: []
     try:
-        found = await memory.retrieve('Alpha')
+        found = await memory.retrieve('Alpha', use_model=True)
         assert len(found) == 1 and not found[0].get('entity_relations')
     finally:
         store.close()

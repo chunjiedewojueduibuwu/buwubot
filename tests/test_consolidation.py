@@ -180,12 +180,12 @@ async def test_retrieval_receives_only_current_relations_and_original_evidence(t
             selections.append(data['candidates'])
             return Completion('', 'ds', {'ids': ids})
     memory.models = Models()
-    selected = await memory.retrieve('甲现在喝什么', subjects=['22'])
+    selected = await memory.retrieve('甲现在喝什么', subjects=['22'], use_model=True)
     assert len(selected) == 2
     item = next(row for row in selections[0] if row['id'] == ids[1])
     assert item['relations'][0]['target_content'] == '甲以前喜欢茶'
     await coordinator.commit(lambda: memory.edit(ids[0], content='人工修正', expected_revision=1))
-    await memory.retrieve('甲现在喝什么', subjects=['22'])
+    await memory.retrieve('甲现在喝什么', subjects=['22'], use_model=True)
     assert all(not row['relations'] for row in selections[-1])
     store.close()
 

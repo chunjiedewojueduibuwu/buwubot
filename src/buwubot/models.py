@@ -1,12 +1,16 @@
 """Explicit role-separated WorkBuddy calls and sanitized error classification."""
 
 import asyncio
+import inspect
 import json
 import logging
+import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from typing import Any
 
 import httpx
 
@@ -52,11 +56,22 @@ def historical_gateway_failure(reason: str) -> bool:
     ))
 
 
-def sse_choice(text):
+async def _sse_events(response):
+    lines = []
+    async for line in response.aiter_lines():
+        if line.startswith('data:'):
+            lines.append(line[5:].lstrip(' '))
+        elif not line and lines:
+            yield '\n'.join(lines)
+            lines.clear()
+    if lines:
+        yield '\n'.join(lines)
+
+
+async def sse_choice(response, on_delta=None):
     """Reconstruct visible choice zero only; reasoning and unrequested tools are not answers."""
     content, finish = [], None
-    for block in text.replace('\r\n', '\n').split('\n\n'):
-        data = '\n'.join(line[5:].lstrip(' ') for line in block.splitlines() if line.startswith('data:'))
+    async for data in _sse_events(response):
         if not data:
             continue
         if data == '[DONE]':
@@ -86,6 +101,10 @@ def sse_choice(text):
                 if not isinstance(piece, str):
                     raise BadGatewayEnvelope('invalid content delta')
                 content.append(piece)
+                if piece and on_delta is not None:
+                    pending = on_delta(piece)
+                    if inspect.isawaitable(pending):
+                        await pending
             finish = choice.get('finish_reason') or finish
     if not finish:
         raise IncompleteUpstreamStream('unfinished upstream stream')
@@ -168,7 +187,8 @@ class ModelClient:
             await self.http.aclose()
 
     async def call(self, role: str, payload: list[dict], *, json_mode: bool = False,
-                   exclude_model: str | None = None, streaming: bool = False, max_tokens: int = 3000,
+                   exclude_model: str | None = None, streaming: bool = True, max_tokens: int = 3000,
+                   on_delta: Callable[[str], Any] | None = None,
                    reply_style: str = 'auto', minimum_timeout: int = 0) -> Completion:
         lane = model_lane(role)
         self.prioritize(role)
@@ -217,7 +237,7 @@ class ModelClient:
                 # Cancelling a local learning wait must release the decision slot even
                 # if the upstream transport ignores cancellation. Its late result is discarded.
                 task = asyncio.create_task(self._request(role, payload, json_mode=json_mode,
-                                                        exclude_model=exclude_model, streaming=streaming,
+                                                        exclude_model=exclude_model, streaming=streaming, on_delta=on_delta,
                                                         max_tokens=max_tokens, reply_style=reply_style,
                                                         minimum_timeout=minimum_timeout))
                 self._requests.add(task)
@@ -233,7 +253,7 @@ class ModelClient:
                     task.cancel()
                     raise
         return await self._request(role, payload, json_mode=json_mode, exclude_model=exclude_model,
-                                   streaming=streaming, max_tokens=max_tokens, minimum_timeout=minimum_timeout)
+                                   streaming=streaming, on_delta=on_delta, max_tokens=max_tokens, minimum_timeout=minimum_timeout)
 
     async def _request(self, role, payload, *, reply_style='auto', **kwargs):
         if role == 'chat':
@@ -278,7 +298,8 @@ class ModelClient:
                     )
         return await self._complete(role, payload, **kwargs)
 
-    async def _complete(self, role, payload, *, json_mode, exclude_model, streaming=False,
+    async def _complete(self, role, payload, *, json_mode, exclude_model, streaming: bool = True,
+                        on_delta: Callable[[str], Any] | None = None,
                         max_tokens=3000, preferred_model='', is_last_candidate=True, minimum_timeout=0):
         cfg = self.settings
         preferred = bool(preferred_model)
@@ -325,65 +346,54 @@ class ModelClient:
             if json_mode:
                 body["response_format"] = {"type": "json_object"}
             started = time.monotonic()
-            try:
-                async with asyncio.timeout(deadline):
-                    response = await self.http.post(
-                        url.rstrip("/") + "/chat/completions", json=body,
-                        headers={"Authorization": "Bearer " + key.get_secret_value()},
-                        timeout=deadline + 5,
-                    )
-                if asyncio.current_task().cancelling():
-                    raise asyncio.CancelledError
-            except asyncio.CancelledError:
-                logger.info("event=model_request_cancelled role=%s model=%s elapsed_ms=%.0f",
-                            role, model, (time.monotonic() - started) * 1000)
-                raise
-            except TimeoutError:
-                logger.info("event=model_request_deadline role=%s model=%s elapsed_ms=%.0f timeout_seconds=%s",
-                            role, model, (time.monotonic() - started) * 1000, deadline)
-                errors.append((False, "gateway response deadline exceeded"))
-                shared_errors.append(True)
-                if minimum_timeout or deadline >= 60:
-                    cooling_models.add(model)
-                if preferred:
-                    break
-                continue
-            except httpx.HTTPError:
-                errors.append((False, "gateway transport unavailable"))
-                shared_errors.append(True)
-                if preferred:
-                    break
-                continue
-            if response.status_code != 200:
-                status = response.status_code
-                detail = response.text[:8000].casefold()
-                busy = any(mark in detail for mark in (
-                    '当前使用人数较多', '系统繁忙', 'server busy', 'system is busy', 'overloaded', 'too many requests'))
-                quota = any(mark in detail for mark in (
-                    '积分不足', '积分已用完', '余额不足', '额度不足',
-                    'insufficient credits', 'insufficient_quota', 'quota exceeded',
-                    'resource_exhausted', 'billing hard limit'))
-                cause = '上游繁忙' if busy else '额度或余额不足' if quota else ''
-                fatal = not cause and status in {400, 401, 403, 404, 422}
-                errors.append((fatal, f"gateway HTTP {status}" + (f" ({cause})" if cause else '')))
-                region_blocked = (preferred and response.status_code == 400
-                                  and 'location is not supported' in detail)
-                shared_errors.append(bool(cause) or region_blocked or response.status_code in {401,403,404,408,429}
-                                     or response.status_code>=500)
-                server_wait = retry_after_seconds(response.headers.get("retry-after"))
-                protect_now |= bool(server_wait or quota)
-                retry_after = max(retry_after, server_wait,
-                                  900 if quota else 60 if busy else 0)
-                if busy:
-                    cooling_models.add(model)
-                if preferred and shared_errors[-1]:
-                    break
-                continue
             output_limited = False
             try:
-                if 'text/event-stream' in response.headers.get('content-type', ''):
-                    choice = sse_choice(response.text)
-                else:
+                async with asyncio.timeout(deadline):
+                    while True:
+                        async with self.http.stream(
+                            "POST", url.rstrip("/") + "/chat/completions", json=body,
+                            headers={"Authorization": "Bearer " + key.get_secret_value()},
+                            timeout=deadline + 5,
+                        ) as response:
+                            if (response.status_code == 200 and
+                                    'text/event-stream' in response.headers.get('content-type', '').lower()):
+                                choice = await sse_choice(response, on_delta)
+                            else:
+                                await response.aread()
+                                if (body['stream'] and response.status_code in {400, 422}
+                                        and re.search(r'\bstream(?:ing)?\b', response.text[:8000], re.IGNORECASE)):
+                                    body['stream'] = False
+                                    continue
+                                choice = None
+                            break
+                if asyncio.current_task().cancelling():
+                    raise asyncio.CancelledError
+                if response.status_code != 200:
+                    status = response.status_code
+                    detail = response.text[:8000].casefold()
+                    busy = any(mark in detail for mark in (
+                        '当前使用人数较多', '系统繁忙', 'server busy', 'system is busy', 'overloaded', 'too many requests'))
+                    quota = any(mark in detail for mark in (
+                        '积分不足', '积分已用完', '余额不足', '额度不足',
+                        'insufficient credits', 'insufficient_quota', 'quota exceeded',
+                        'resource_exhausted', 'billing hard limit'))
+                    cause = '上游繁忙' if busy else '额度或余额不足' if quota else ''
+                    fatal = not cause and status in {400, 401, 403, 404, 422}
+                    errors.append((fatal, f"gateway HTTP {status}" + (f" ({cause})" if cause else '')))
+                    region_blocked = (preferred and response.status_code == 400
+                                      and 'location is not supported' in detail)
+                    shared_errors.append(bool(cause) or region_blocked or response.status_code in {401,403,404,408,429}
+                                         or response.status_code>=500)
+                    server_wait = retry_after_seconds(response.headers.get("retry-after"))
+                    protect_now |= bool(server_wait or quota)
+                    retry_after = max(retry_after, server_wait,
+                                      900 if quota else 60 if busy else 0)
+                    if busy:
+                        cooling_models.add(model)
+                    if preferred and shared_errors[-1]:
+                        break
+                    continue
+                if choice is None:
                     try:
                         choice = response.json()["choices"][0]
                     except (ValueError, KeyError, IndexError, TypeError) as exc:
@@ -407,6 +417,26 @@ class ModelClient:
                     data = json.loads(clean)
                     if not isinstance(data, (dict, list)):
                         raise ValueError("expected JSON object or array")
+            except asyncio.CancelledError:
+                logger.info("event=model_request_cancelled role=%s model=%s elapsed_ms=%.0f",
+                            role, model, (time.monotonic() - started) * 1000)
+                raise
+            except TimeoutError:
+                logger.info("event=model_request_deadline role=%s model=%s elapsed_ms=%.0f timeout_seconds=%s",
+                            role, model, (time.monotonic() - started) * 1000, deadline)
+                errors.append((False, "gateway response deadline exceeded"))
+                shared_errors.append(True)
+                if minimum_timeout or deadline >= 60:
+                    cooling_models.add(model)
+                if preferred:
+                    break
+                continue
+            except httpx.HTTPError:
+                errors.append((False, "gateway transport unavailable"))
+                shared_errors.append(True)
+                if preferred:
+                    break
+                continue
             except IncompleteUpstreamStream:
                 errors.append((False, "gateway stream ended before completion"))
                 shared_errors.append(True)

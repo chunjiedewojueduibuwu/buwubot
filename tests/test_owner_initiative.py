@@ -51,13 +51,19 @@ async def test_owner_initiative_sends_once_through_coordinator_and_does_not_nudg
     store, engine, qq, now, _ = prepared(tmp_path)
     marker=[{'id':'growth-private','kind':'habit','content':'助手喜欢分享实际读到的发现。','revision':1}]
     engine.memory.growth_context=lambda **kwargs:marker
+    store.set_state('memory_schema_version', 2)
+    async def retrieve(query, *, subjects, **kwargs):
+        assert subjects == [engine.settings.owner_id] and 'hello' in query
+        return [{'content':'fixture'}]
+    engine.memory.retrieve = retrieve
     class Models:
         async def call(self,role,payload,**kwargs):
             assert role == 'chat'
             data = json.loads(payload[-1]['content'])
             assert data['persona_growth']==marker
+            assert data['memory'] == [{'content':'fixture'}] and data['current_mood'] is not None
             assert all(row['group_id'] == 'private:22' for row in data['context'])
-            return Completion('',engine.settings.primary_model,{'text':'想和你聊会儿'})
+            return Completion('','gateway-candidate',{'text':'想和你聊会儿'})
     engine.models = Models()
     try:
         job = due(engine,now)
@@ -223,5 +229,18 @@ async def test_foreground_arriving_during_generation_defers_saved_optional_draft
         assert not qq.sent
         assert engine.queue.get(job['id'])['state'] == 'pending'
         assert engine.queue.get(job['id'])['payload']['segments'][0]['data']['text'] == 'wait until quiet'
+    finally:
+        store.close()
+
+
+def test_private_messages_batch_without_planning(tmp_path):
+    store, engine, _, now, incoming = prepared(tmp_path)
+    try:
+        latest = incoming(2)
+        engine._enqueue_conversation(latest.group_id)
+        assert engine.queue.claim(now[0].timestamp(), kinds=['scan']) is None
+        job = engine.queue.claim(now[0].timestamp(), kinds=['reply'])
+        assert len(job['payload']['source_message_ids']) == 2
+        assert job['payload']['source_message_ids'][-1] == latest.id
     finally:
         store.close()

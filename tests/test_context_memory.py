@@ -181,7 +181,7 @@ async def test_elliptical_retrieval_reads_same_context_and_speaker_identity(tmp_
                 return Completion('fixture', 'ds', {'terms':['茶']})
             return Completion('fixture', 'ds', {'ids':[mid]})
     service.models = Models()
-    result = await service.retrieve('那我之前喜欢的那个呢', subjects=['22'])
+    result = await service.retrieve('那我之前喜欢的那个呢', subjects=['22'], use_model=True)
     assert [item['id'] for item in result] == [mid]
     assert len(calls) == 2
     store.close()

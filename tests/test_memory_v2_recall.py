@@ -58,7 +58,7 @@ async def test_any_visible_memory_preserves_model_expansion_even_without_a_text_
     memory.models = Models()
     try:
         with pytest.raises(RuntimeError, match='expansion reached'):
-            await memory.retrieve('completely unrelated query')
+            await memory.retrieve('completely unrelated query', use_model=True)
     finally:
         store.close()
 
@@ -72,7 +72,7 @@ async def test_learning_experience_alone_preserves_model_expansion(tmp_path, mon
     memory.models = Models()
     try:
         with pytest.raises(RuntimeError, match='expansion reached'):
-            await memory.retrieve('学习过什么')
+            await memory.retrieve('学习过什么', use_model=True)
     finally:
         store.close()
 
@@ -181,7 +181,7 @@ async def test_model_can_request_stored_detail_without_promoting_inference_to_fa
             packets.append(data)
             return Completion('','helper',{'ids':[original],'detail_ids':[original,'not-visible-id']})
     memory.models=Models()
-    selected=await memory.retrieve('服务情况',subjects=['22'])
+    selected=await memory.retrieve('服务情况',subjects=['22'], use_model=True)
     assert packets[0]['candidates'][0].get('recall_signals') is not None
     assert selected[0]['content']==memory.get(original)['content']
     assert selected[0]['recall_representation']['evidence_kind']=='stored_fact'
@@ -199,7 +199,7 @@ async def test_changed_outline_and_recalled_source_are_not_exposed_after_model_w
             await coordinator.commit(lambda:memory.edit(summary,content='人工已修订要点',expected_revision=1))
             return Completion('','helper',{'ids':[original]})
     memory.models=Models()
-    result=await memory.retrieve('服务情况',subjects=['22'])
+    result=await memory.retrieve('服务情况',subjects=['22'], use_model=True)
     assert result[0]['content']==memory.get(original)['content']
     assert result[0]['recall_representation']['mode']=='stored_record'
     store.connection.execute('UPDATE messages SET recalled=1')
@@ -253,7 +253,7 @@ async def test_reviewed_correction_adds_competition_without_erasing_historical_f
     store.close()
 
 
-async def test_v2_recall_has_no_final_twelve_record_cap(tmp_path,monkeypatch):
+async def test_v2_local_recall_is_bounded(tmp_path,monkeypatch):
     store,memory,coordinator=setup_memory(tmp_path)
     store.set_state('memory_schema_version',2)
     monkeypatch.setattr('buwubot.memory.time.time',lambda:100)
@@ -262,7 +262,7 @@ async def test_v2_recall_has_no_final_twelve_record_cap(tmp_path,monkeypatch):
                                        'content':f'项目参数{number}需要保留。'})
         await coordinator.commit(lambda p=p:memory.commit(p,reviewed=True))
     result=await memory.retrieve('项目参数',subjects=['22'])
-    assert len(result)==16
+    assert 0 < len(result) <= 10
     store.close()
 
 
@@ -292,7 +292,7 @@ async def test_v2_retrieval_rechecks_live_conversation_permission_after_await(tm
             return Completion('','helper',{'ids':[item['id'] for item in packet.get('candidates',[])],
                                            'terms':['服务']})
     memory.models=Models()
-    assert await memory.retrieve('服务')==[]
+    assert await memory.retrieve('服务', use_model=True)==[]
     store.close()
 
 

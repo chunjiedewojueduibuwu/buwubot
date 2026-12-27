@@ -31,6 +31,9 @@ def test_bare_mention_quotes_same_author_request_without_redirecting_other_conte
         expected=request.id if variant in {'request_before','request_after'} else anchor.id
         assert len(plan)==1 and plan[0]['reply_source_id']==expected
         assert plan[0]['source_message_ids']==[m.id for m in messages]
+        engine._schedule_chat(messages, engine.memory)
+        reply = engine.queue.claim(now.timestamp(), kinds=['reply'])
+        assert reply['payload']['reply_source_id'] == expected
     finally:
         store.close()
 

@@ -130,7 +130,7 @@ async def test_timeline_selection_refreshes_relation_closed_during_model_wait(tm
     memory.models = Models()
     memory.search_text = lambda *args, **kwargs: []
     try:
-        found = await memory.retrieve('Alpha history')
+        found = await memory.retrieve('Alpha history', use_model=True)
         assert len(found) == 1
         relation = next(item for item in found[0]['entity_relations'] if item['id'] == old['id'])
         assert relation['is_current'] is False and relation['valid_to'] == 200

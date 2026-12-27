@@ -93,9 +93,7 @@ async def test_tool_followup_retains_expression_style_and_actual_evidence_after_
     class Models(FollowupModels):
         async def call(self,role,contents,**kwargs):
             packet=json.loads(contents[-1]['content'])
-            if role=='auxiliary':
-                return Completion('','helper',{'texts':['并发：https://docs.python.org/3/library/asyncio.html'],
-                    'issues':['casual_length']})
+            assert role == 'chat'
             packets.append((packet,kwargs,contents[0]['content']))
             return await super().call(role,contents,**kwargs)
     calls=[]
@@ -116,15 +114,10 @@ async def test_tool_followup_retains_expression_style_and_actual_evidence_after_
     engine.memory.growth_context=lambda **kwargs:marker
     try:
         await engine.process(engine.queue.get(jid))
-        if style=='casual':
-            assert not qq.sent
-            scene=engine.queue.get(store.rows("SELECT id FROM jobs WHERE kind='scene'")[0]['id'])
-            await engine.process(scene)
-            await engine.process(engine.queue.get(jid))
+        assert not store.rows("SELECT id FROM jobs WHERE kind='scene'")
         assert [item[0] for item in calls]==['search','read']
         assert len(qq.sent)==1 and qq.sent[0][2]=='100'
-        if style=='casual':
-            assert sum(len(p['data']['text']) for p in qq.sent[0][1] if p['type']=='text')<=50
+        assert 'https://docs.python.org/3/library/asyncio.html' in qq.sent[0][1][0]['data']['text']
         for packet,kwargs,system in packets:
             assert packet['persona_growth']==marker
             assert packet['reply_style']==style and kwargs['max_tokens']==budget

@@ -172,7 +172,7 @@ async def test_retrieval_reranker_receives_speaker_identity_for_first_person_que
             assert data["speaker_ids"] == ["22"]
             return Completion("", "ds", {"ids":[mid]})
     service.models = Model()
-    assert [item["id"] for item in await service.retrieve("我平时喝什么？", subjects=["22"])] == [mid]
+    assert [item["id"] for item in await service.retrieve("我平时喝什么？", subjects=["22"], use_model=True)] == [mid]
     store.close()
 
 
@@ -190,7 +190,7 @@ async def test_interactive_retrieval_uses_local_evidence_after_model_timeout(tmp
 
     service.models = SlowModel()
     try:
-        results = await asyncio.wait_for(service.retrieve("茶", subjects=["22"], latency_budget=.02), timeout=1)
+        results = await asyncio.wait_for(service.retrieve("茶", subjects=["22"], latency_budget=.02, use_model=True), timeout=1)
         assert [item["id"] for item in results] == [mid]
         assert calls == ["retrieval"]
     finally:
@@ -332,7 +332,7 @@ async def test_retrieval_shares_explicit_time_without_rewriting_event_dates(tmp_
             assert data["candidates"][0]["event_time"] == 100.0
             return Completion("", "ds", {"ids": [mid]})
     service.models = Model()
-    assert [x["id"] for x in await service.retrieve("以前喜欢什么", subjects=["22"])] == [mid]
+    assert [x["id"] for x in await service.retrieve("以前喜欢什么", subjects=["22"], use_model=True)] == [mid]
     assert len(seen) == 2 and service.get(mid)["event_time"] == 100.0
     store.close()
 
@@ -362,7 +362,7 @@ async def test_active_recall_one_followup_is_bounded_and_scoped(tmp_path, empty_
             return Completion("", "ds", {"ids": [mid, "invented"], "need_more": True,
                                           "followup_terms": ["再查一次"]})
     service.models = Model()
-    assert [x["id"] for x in await service.retrieve("偏好")] == [mid]
+    assert [x["id"] for x in await service.retrieve("偏好", use_model=True)] == [mid]
     assert len(calls) == 3
     assert calls[1]["current_time"] == calls[2]["current_time"]
     assert not store.rows("SELECT id FROM jobs")
@@ -386,13 +386,13 @@ async def test_active_recall_stops_without_valid_new_evidence(tmp_path, more, te
             return Completion("", "ds", {"terms": ["茶"]} if "candidates" not in data else
                 {"ids": [mid, mid, {}, "invented"], "need_more": more, "followup_terms": terms})
     service.models = Model()
-    assert [x["id"] for x in await service.retrieve("我爱喝什么", subjects=["22"])] == [mid]
+    assert [x["id"] for x in await service.retrieve("我爱喝什么", subjects=["22"], use_model=True)] == [mid]
     assert len(calls) == 2
     store.close()
 
 
 @pytest.mark.parametrize("use_model", [False, True])
-async def test_recall_has_no_twelve_record_cutoff(tmp_path, use_model):
+async def test_only_local_recall_limits_result_size(tmp_path, use_model):
     import json
 
     from buwubot.models import Completion
@@ -412,8 +412,11 @@ async def test_recall_has_no_twelve_record_cutoff(tmp_path, use_model):
             return Completion("", "ds", {"ids": ids, "need_more": False})
     if use_model:
         service.models = Model()
-    found = await service.retrieve("约定", subjects=["22"])
-    assert {x["id"] for x in found} == set(ids)
+    found = await service.retrieve("约定", subjects=["22"], use_model=use_model)
+    if use_model:
+        assert {x["id"] for x in found} == set(ids)
+    else:
+        assert 0 < len(found) <= 10 and {x["id"] for x in found} <= set(ids)
     store.close()
 
 

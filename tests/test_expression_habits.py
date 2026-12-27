@@ -73,8 +73,7 @@ async def test_synthetic_image_description_cannot_be_direct_owner_teaching(tmp_p
         store.close()
 
 
-@pytest.mark.parametrize('select_habit', [False, True])
-async def test_teaching_reaches_reply_and_expression_review_only_when_selected(tmp_path, select_habit):
+async def test_teaching_reaches_reply_without_scene_or_review(tmp_path, monkeypatch):
     from datetime import datetime
     from zoneinfo import ZoneInfo
 
@@ -84,6 +83,7 @@ async def test_teaching_reaches_reply_and_expression_review_only_when_selected(t
     from buwubot.models import Completion
 
     now = datetime(2026,11,6,22,tzinfo=ZoneInfo('Asia/Shanghai'))
+    monkeypatch.setattr('buwubot.memory.time.time', now.timestamp)
     store, engine, qq, _ = build(tmp_path,lambda:now)
     cfg = engine.settings.model_copy(update={'owner_id':'22','scene_analysis_enabled':True})
     store.save_settings(cfg,store.settings()[1])
@@ -105,23 +105,16 @@ async def test_teaching_reaches_reply_and_expression_review_only_when_selected(t
         'teaching_scope':'general','teaching_source_ids':[teaching.id]}]}
     await engine.coordinator.commit(lambda:service.commit(snapshot,output,reviewed=True))
     target = incoming(81,'今天终于把东西弄好了')
-    expected = engine.memory.expression_habits(subjects=['22']) if select_habit else []
+    expected = engine.memory.expression_habits(subjects=['22'])
+    assert expected
     seen = []
-    def scene(job, packet, *, stage='scene'):
-        if stage == 'scene':
-            assert len(packet['expression_habits']) == 1
-            return SceneBrief.accept(valid() | {'target_ids':[target.id],
-                'expression_habit_ids':[item['id'] for item in expected]},packet).model_dump()
-        assert packet['active_expression_habits'] == expected
-        seen.append('review')
-        return {'texts':packet['texts'],'issues':[],'silence_reason':None}
-    engine.scene_material = scene
     async def retrieve(*args, **kwargs):
         return []
     engine.memory.retrieve = retrieve
     async def call(role, messages, **kwargs):
         assert role == 'chat'
         packet = json.loads(messages[-1]['content'][0]['text'])
+        assert 'scene_brief' not in packet
         assert packet['active_expression_habits'] == expected
         seen.append('reply')
         return Completion('',cfg.primary_model,{'text':'终于弄好了！'})
@@ -131,7 +124,7 @@ async def test_teaching_reaches_reply_and_expression_review_only_when_selected(t
         dedupe_key='learned-expression-reply',priority=0,source_time=target.time)
     try:
         await engine.process(engine.queue.get(jid))
-        assert seen == ['reply','review'] and len(qq.sent) == 1
+        assert seen == ['reply'] and len(qq.sent) == 1
         assert engine.queue.get(jid)['state'] == 'succeeded'
     finally:
         store.close()
