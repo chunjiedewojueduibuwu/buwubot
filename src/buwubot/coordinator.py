@@ -265,8 +265,6 @@ class JobQueue:
         kinds = []
         if primary:
             kinds.extend(('scan', 'reply', 'tool', 'initiative'))
-        if auxiliary:
-            kinds.extend(('context', 'scene'))
         if vision:
             kinds.append('image')
             if auxiliary:

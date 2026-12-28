@@ -1,13 +1,6 @@
-"""Shared expression examples and a deliberately narrow empty-footer filter."""
+"""Shared anti-cliche expression guidance used by chat prompts."""
 
 # Counterexample phrases adapted from fishtalk; see licenses/fishtalk-MIT.txt.
-
-CLICHE_FOOTERS = (
-    '希望这能帮到你', '希望对你有所帮助', '希望这些信息对你有帮助',
-    '如果你还有其他问题，随时问我', '如有其他问题，随时问我',
-    '有需要随时告诉我',
-)
-CLICHE_OPENINGS = ('这是一个很好的问题', '这个问题问得很好')
 
 CLICHE_GUIDANCE = '''【具体套话核对】
 以下表达不能作为自行附加的空泛填充：
@@ -30,7 +23,7 @@ CLICHE_GUIDANCE = '''【具体套话核对】
 空泛称量情绪：“比之前的都重/轻”“比刚才稳/平”“xx比xx沉”“很真”。
 无端摆出守候或裁决姿态：“睡吧，我守着”“你去，我跟”“认你”“认下来”“你自己掂量”。
 把普通接话变成审视：“问别人还是问自己”“这话是ta告诉你的，还是你自己想明白的”。
-没有声音材料却说“声音没抖”，或没交代比较对象就说“比之前都强”，还属于无依据的断言。
+没有声音材料却说“声音没抖”，或没交代比较对象就说“比之前都强”，还属于无依据断言。
 这些样本在没有具体内容、反复盖章/掂量/宣誓时才算套话；不要用它们替代对事情本身的回应。
 正常的“行”“稳”“我跟”“不催”、游戏评价、确有必要的比较/澄清和真实陪伴均可保留。
 先实际回应对方在说的事，不固定走“复述→认同→升华→追问”整套流程。
@@ -39,38 +32,3 @@ CLICHE_GUIDANCE = '''【具体套话核对】
 这些条目针对客服填充和固定模板，不是删除正常词语的黑名单。
 用户明确要求的引用/文案、代码与网址逐字保留；真正的理解、总结、关心和有必要的追问照常表达。
 发现问题直接去掉多余句或用当前具体内容表达，不替换成另一句同义套话，不补新事实或动作。'''
-
-
-def strip_cliche_footer(text, *, source_texts):
-    # ponytail: only exact sentence/paragraph tails; semantic rewriting stays with the helper.
-    if '```' in text or '~~~' in text:
-        return text
-    result=text
-    for _ in range(3):
-        trimmed=result.rstrip('。！!？? \t\r\n')
-        phrase=next((item for item in CLICHE_FOOTERS if trimmed.endswith(item)),None)
-        if not phrase or any(phrase in source for source in source_texts):
-            break
-        prefix=trimmed[:-len(phrase)]
-        substantive=prefix.rstrip()
-        if not substantive or not (substantive.endswith(('。','！','？','.','!','?'))
-                                   or prefix.rstrip(' \t').endswith('\n')):
-            break
-        result=substantive
-    return result
-
-
-def strip_cliche_opening(text, *, source_texts):
-    if '```' in text or '~~~' in text:
-        return text
-    for phrase in CLICHE_OPENINGS:
-        if text.startswith(phrase) and not any(phrase in source for source in source_texts):
-            rest=text[len(phrase):]
-            if rest and rest[0] in '。！!\n' and rest.lstrip('。！! \t\r\n'):
-                return rest.lstrip('。！! \t\r\n')
-    return text
-
-
-def deletion_only(original, proposed):
-    remaining=iter(original)
-    return all(any(char==current for current in remaining) for char in proposed)

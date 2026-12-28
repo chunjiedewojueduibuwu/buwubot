@@ -343,6 +343,15 @@ class BotEngine:
                        "payload=json_set(payload,'$.audit_closure',?) WHERE kind='context' "
                        "AND state IN ('pending','running','retry_wait','needs_attention','failed_review')",
                        (self.clock().timestamp(), '已停用自动摘要，动态上下文直接读取原文和发送回执'))
+            db.execute("UPDATE jobs SET state='skipped_expired',updated_at=?,next_attempt=0,last_error=NULL,"
+                       "payload=json_set(payload,'$.audit_closure',?) WHERE kind='scene' "
+                       "AND state IN ('pending','running','retry_wait','needs_attention','failed_review')",
+                       (self.clock().timestamp(), '已移除辅助场景分析与表达审核'))
+            db.execute("UPDATE jobs SET state='pending',next_attempt=0,updated_at=?,"
+                       "payload=json_remove(payload,'$.waiting_scene_id') "
+                       "WHERE state IN ('pending','retry_wait') "
+                       "AND json_extract(payload,'$.waiting_scene_id') IS NOT NULL",
+                       (self.clock().timestamp(),))
         self._workers = [asyncio.create_task(self._worker(["scan", "reply"]),
                                              name="bot-chat"),
                          asyncio.create_task(self._index_loop(), name="bot-index"),

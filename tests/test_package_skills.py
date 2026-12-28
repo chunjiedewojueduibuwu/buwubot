@@ -32,7 +32,9 @@ def test_bundled_skill_build_is_repeatable_and_excludes_local_files(tmp_path):
         with ZipFile(package) as archive:
             manifest = Manifest.model_validate_json(archive.read('plugin.json'))
             skill_ids.append(manifest.id)
-            expected = {'plugin.json', 'main.py', 'README.md', *module.EXTRA_FILES.get(manifest.id, ())}
+            expected = {'plugin.json', 'main.py', 'README.md'}
+            if manifest.id == 'bilibili_video':
+                expected.add('asr_worker.py')
             assert set(archive.namelist()) == expected
             assert manifest.entrypoint in expected
     assert sorted(skill_ids) == expected_skill_ids
