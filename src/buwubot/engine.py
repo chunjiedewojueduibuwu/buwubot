@@ -645,7 +645,10 @@ class BotEngine:
                     ack_msg_id = ''
             if not can_send(message.group_id):
                 return
-            if getattr(match['command'], 'uses_reference_images', False):
+            wants_refs = (getattr(match['command'], 'uses_reference_images', False)
+                          or any('reference_images' in (tool.input.get('properties') or {})
+                                 for tool in getattr(match.get('manifest'), 'tools', ())))
+            if wants_refs:
                 try:
                     ref_hashes = await self._collect_command_reference_images(message, adapter)
                 except (ChannelError, httpx.HTTPError, ValueError, OSError, sqlite3.Error):
