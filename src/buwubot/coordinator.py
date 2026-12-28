@@ -92,7 +92,12 @@ class JobQueue:
 
     def get(self, jid: str) -> dict | None:
         rows = self.store.rows("SELECT * FROM jobs WHERE id=?", (jid,))
-        return dict(rows[0]) | {"payload": json.loads(rows[0]["payload"])} if rows else None
+        if not rows:
+            return None
+        job = dict(rows[0])
+        job["payload"] = json.loads(job["payload"])
+        job["claim_token"] = job["payload"].pop("claim_token", None)
+        return job
 
     def promote(self, jid: str, priority: int):
         with self.store.transaction() as db:
@@ -127,9 +132,10 @@ class JobQueue:
             if kinds == ['memory']:
                 self._merge_memory_batches(db, row[0], now)
             db.execute("UPDATE jobs SET state='running',attempts=attempts+1,updated_at=?,"
-                       "payload=CASE WHEN state='retry_wait' AND json_extract(payload,'$.gateway_wait_lane') IS NOT NULL "
-                       "THEN json_remove(payload,'$.gateway_wait_lane') ELSE payload END WHERE id=?",
-                       (now, row[0]))
+                       "payload=json_set(CASE WHEN state='retry_wait' "
+                       "THEN json_remove(payload,'$.gateway_wait_lane') ELSE payload END, "
+                       "'$.claim_token',?) WHERE id=?",
+                       (now, uuid.uuid4().hex, row[0]))
             job = self.get(row[0])
             if job is None:
                 raise RuntimeError("claimed job disappeared before commit")
@@ -137,13 +143,14 @@ class JobQueue:
                 job['replay'] = bool(row['replay'])
             return job
 
-    def release_claim(self, jid: str):
+    def release_claim(self, jid: str, *, claim_token: str):
         """Retry interrupted work, leaving ambiguous sends to reconciliation."""
         with self.store.transaction() as db:
             changed = db.execute(
                 "UPDATE jobs SET state='pending',updated_at=? WHERE id=? AND state='running' "
+                "AND json_extract(payload,'$.claim_token')=? "
                 "AND NOT EXISTS (SELECT 1 FROM outgoing WHERE job_id=jobs.id "
-                "AND status IN ('inflight','uncertain'))", (time.time(), jid))
+                "AND status IN ('inflight','uncertain'))", (time.time(), jid, claim_token))
         if changed.rowcount:
             self._notify()
 
@@ -154,7 +161,7 @@ class JobQueue:
         if prefix not in limits or job['state'] != 'pending' or job['attempts'] or job['last_error']:
             return
         payload = job['payload']
-        fields = {'group_id', 'messages', 'context_ids'}
+        fields = {'group_id', 'messages', 'context_ids', 'claim_token'}
         if payload.keys() - fields or not payload.get('group_id') or not payload.get('messages'):
             return
         messages = {message['id']: message for message in payload['messages']}
@@ -203,7 +210,10 @@ class JobQueue:
     def payload(self, jid: str, payload: dict):
         with self.store.transaction() as db:
             self._record_retry_threshold(jid, payload)
-            db.execute("UPDATE jobs SET payload=?,updated_at=? WHERE id=?",
+            # Checkpoints replace the business payload, never the current worker's claim.
+            db.execute("UPDATE jobs SET payload=CASE WHEN state='running' "
+                       "THEN json_set(?1,'$.claim_token',json_extract(payload,'$.claim_token')) "
+                       "ELSE ?1 END,updated_at=?2 WHERE id=?3",
                        (json.dumps(payload, ensure_ascii=False), time.time(), jid))
 
     def _record_retry_threshold(self, jid, payload):
@@ -433,7 +443,11 @@ class Coordinator:
                 self.queue.defer(jid, child['last_error'] or '分条回复重试耗尽', now=now,
                                  review_only=True, count_failure=False)
                 return True
-            if self.refresh_ambient(root):
+            if child and child['state'].startswith('skipped_'):
+                if finish_root or child['state'] != 'skipped_uncertain':
+                    self.queue.finish(jid, child['state'])
+                    return True
+            elif self.refresh_ambient(root):
                 return False
             if not self.allowed() or not self.send_allowed(payload.get('group_id')):
                 self.queue.finish(jid,'pending')
@@ -443,13 +457,14 @@ class Coordinator:
             terminal = bool(child and delivery_terminal(child['state']))
             if (not ambiguous and not terminal and self.draft_fingerprint
                     and payload.get('persona_hash') != self.draft_fingerprint()):
-                if child:
-                    self.queue.finish(child['id'],'skipped_expired')
-                    payload['delivery_serial'] = payload.get('delivery_serial',0) + 1
-                for key in ('delivery_job_id','response_batches','segments','persona_hash'):
-                    payload.pop(key,None)
-                self.queue.payload(jid,payload)
-                self.queue.finish(jid,'pending')
+                with self.store.transaction():
+                    if child:
+                        self.queue.finish(child['id'],'skipped_expired')
+                        payload['delivery_serial'] = payload.get('delivery_serial',0) + 1
+                    for key in ('delivery_job_id','response_batches','segments','persona_hash'):
+                        payload.pop(key,None)
+                    self.queue.payload(jid,payload)
+                    self.queue.finish(jid,'pending')
                 return False
             if not child:
                 if not payload['response_batches']:
@@ -471,7 +486,8 @@ class Coordinator:
             if child['state']=='retry_wait' and child['next_attempt'] > now:
                 self.queue.finish(jid,'retry_wait',ready_at=child['next_attempt'])
                 return True
-        await self.send(child['id'],child['payload']['segments'],now=now)
+        if not delivery_terminal(child['state']):
+            await self.send(child['id'],child['payload']['segments'],now=now)
         async with self.lock:
             child = self.queue.get(child['id'])
             root = self.queue.get(jid)
@@ -480,8 +496,10 @@ class Coordinator:
                 return True  # The final send check already invalidated this child.
             if child['state'] == 'succeeded' or (child['state'] == 'skipped_uncertain' and not finish_root):
                 if child['state'] == 'succeeded':
-                    payload['response_batches'] = payload['response_batches'][1:]
-                    for part in child['payload']['segments']:
+                    batches = payload['response_batches']
+                    confirmed = batches[0] if batches else child['payload'].get('segments', [])
+                    payload['response_batches'] = batches[1:]
+                    for part in confirmed:
                         if part['type'] in {'image', 'video'} and (uri := part['data'].get('file')):
                             payload.setdefault('confirmed_attachments', []).append(uri)
                 else:

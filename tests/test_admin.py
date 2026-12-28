@@ -22,12 +22,24 @@ def test_memory_search_filters_before_limit_and_uses_result_scope(tmp_path, monk
             )
         monkeypatch.setattr(MemoryConsolidation, "relations",
                             lambda self, mid: [self.memory.settings.group_id])
+        statements = []
+        store.connection.set_trace_callback(statements.append)
         for query in ("needle", "茶"):
+            statements.clear()
             result = client.get("/api/memories", params={"query": query, "conversation_id": "all",
                                 "tier": "important", "subject": "22"}).json()
+            page_index = next(i for i, sql in enumerate(statements)
+                              if sql.startswith("SELECT * FROM memories WHERE group_id IN"))
+            count_index = next(i for i, sql in enumerate(statements)
+                               if sql.startswith("SELECT count(*) n FROM memories WHERE group_id IN"))
+            assert statements[page_index - 1].startswith("BEGIN")
+            assert count_index > page_index
+            assert "COMMIT" not in statements[page_index:count_index]
+            assert any(s == "COMMIT" for s in statements[count_index + 1:])
             assert result["total"] == 1
             assert result["items"][0]["id"] == "target"
             assert result["items"][0]["relations"] == ["456"]
+        store.connection.set_trace_callback(None)
         with store.transaction() as db:
             db.execute("UPDATE memories SET group_id='123' WHERE id='target'")
         page = client.get("/api/memories", params={"query": "needle 茶", "conversation_id": "all",

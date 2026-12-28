@@ -478,3 +478,40 @@ async def test_admin_curated_sticker_import_and_collection_endpoints(tmp_path):
         assert moved.json()["item"]["collection"] == "auto"
         assert client.get("/api/stickers?collection=curated").json()["total"] == 0
         assert client.get("/api/stickers?collection=auto").json()["total"] == 1
+
+
+@pytest.mark.parametrize(("initial", "current", "status"), [
+    ("", "11", 200), ("", "", 409), ("11", "22", 409),
+])
+def test_sticker_import_rechecks_account_at_commit(tmp_path, monkeypatch, initial, current, status):
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    from buwubot.app import create_app
+
+    async def classify(*args, **kwargs):
+        return SimpleNamespace(category="happy", meaning="cat", tags=[])
+
+    async def close():
+        pass
+
+    monkeypatch.setattr("buwubot.admin.classify", classify)
+    with TestClient(create_app(tmp_path, run_bot=False), base_url="http://127.0.0.1:8765") as client:
+        state = client.app.state
+        state.bot = SimpleNamespace(settings=Settings(self_id=initial), models=object(), close=close)
+        commit = state.coordinator.commit
+
+        async def login_then_commit(operation):
+            state.bot.settings.self_id = current
+            return await commit(operation)
+
+        monkeypatch.setattr(state.coordinator, "commit", login_then_commit)
+        response = client.post("/api/stickers/import", json={
+            "filename": "cat.png", "content_base64": base64.b64encode(image_bytes("red")).decode(),
+        }, headers={"Origin": "http://127.0.0.1:8765"})
+        assert response.status_code == status
+        if status == 200:
+            assert response.json()["item"]["bot_id"] == current
+        else:
+            assert not state.store.rows("SELECT id FROM stickers")

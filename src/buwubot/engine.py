@@ -41,6 +41,7 @@ from .coordinator import (
     MAX_JOB_RETRIES,
     Coordinator,
     WorkPaused,
+    delivery_terminal,
     failure_detail,
     job_failures,
     record_failure,
@@ -1956,6 +1957,10 @@ class BotEngine:
         if payload.get('tool_ack') and not payload.get('tool_ack_done'):
             await self._tool_acknowledgement(job)
             return
+        if (payload.get('tool_ack_done') and not payload.get('response_batches')
+                and self._detach_consumed_ack(payload)):
+            payload.pop('response_batches', None)
+            self.queue.payload(job['id'], payload)
         if 'response_batches' in payload:
             await self.coordinator.continue_response(job['id'], now=self.clock().timestamp())
             return
@@ -2031,7 +2036,13 @@ class BotEngine:
                 self.queue.defer(job['id'],'工具媒体较多，保留结果等待检查',
                                  now=self.clock().timestamp(),needs_attention=True)
                 return
+            parent = payload.get('delivery_parent') or job['id']
+            sent = self.coordinator.response_history(parent)
+            if parent != job['id']:
+                sent.extend(self.coordinator.response_history(job['id']))
             confirmed = set(payload.get('confirmed_attachments', ()))
+            confirmed.update(part['data'].get('file') for entry in sent for part in entry['segments']
+                             if part['type'] in {'image', 'video'})
             attachments = [
                 {"type": kind, "data": {"file": uri}}
                 for kind, items in (("image", assets), ("video", video_assets))
@@ -2043,10 +2054,7 @@ class BotEngine:
                 {"role":"user", "content":json.dumps({"request":[message_context(raw) for raw in payload.get("messages", [])],
                     "quoted_messages":[message_context(raw) for raw in payload.get('quoted_messages', [])],
                     "image_analyses":payload.get('image_analyses', []),
-                    "already_sent_for_request":self.coordinator.response_history(
-                        payload.get('delivery_parent',job['id']))
-                        + (self.coordinator.response_history(job['id'])
-                           if payload.get('delivery_parent') not in (None,job['id']) else []),
+                    "already_sent_for_request":sent,
                     "context_memory":self.services_for(payload.get('group_id', self.settings.group_id))[0].context_memory(
                         now=self.clock().timestamp()),
                     "persona_growth":self.services_for(payload.get('group_id', self.settings.group_id))[0].growth_context(
@@ -2118,6 +2126,17 @@ class BotEngine:
             self.queue.payload(job["id"], payload)
         await self._deliver_response(job['id'], payload)
 
+    def _detach_consumed_ack(self, payload):
+        """Older checkpoints kept the acknowledgement child after consuming its batch."""
+        if not (cid := payload.get('delivery_job_id')):
+            return False
+        child = self.queue.get(cid)
+        if not child or not delivery_terminal(child['state']):
+            return False
+        payload.pop('delivery_job_id')
+        payload['delivery_serial'] = payload.get('delivery_serial', 0) + 1
+        return True
+
     async def _tool_acknowledgement(self, job):
         """Reuse durable multipart delivery without completing the tool's root job."""
         payload = job['payload']
@@ -2130,6 +2149,7 @@ class BotEngine:
             payload.pop('response_batches',None)
             payload.pop('segments',None)
             with self.store.transaction():
+                self._detach_consumed_ack(payload)
                 self.queue.payload(job['id'],payload)
                 self.queue.finish(job['id'],'pending',ready_at=self.clock().timestamp()+.5)
             return
@@ -2849,7 +2869,7 @@ class BotEngine:
         fresh_streak = 0
         fresh_turns = {'scan': 4, 'image': 1, 'memory': 1}.get(kinds[0], 0)
         next_memory = None
-        active_id = None
+        active_claim = None
 
         def prefetch_next():
             nonlocal next_memory
@@ -2871,7 +2891,7 @@ class BotEngine:
             next_memory['_prefetched'] = self._memory_prefetch
 
         async def iteration():
-            nonlocal next_kind, next_memory, fresh_streak, active_id
+            nonlocal next_kind, next_memory, fresh_streak, active_claim
             changed = self.queue.changed
             if (not self.settings.ready or not self.settings.runtime_enabled
                 or self.configuration_changed.is_set()):
@@ -2923,7 +2943,8 @@ class BotEngine:
                 except TimeoutError:
                     pass
                 return
-            active_id = job['id']
+            claim_token = job.get('claim_token')
+            active_claim = (job['id'], claim_token) if claim_token else None
             try:
                 await self.process(job)
             except asyncio.CancelledError:
@@ -3007,11 +3028,11 @@ class BotEngine:
 
         while not self._stopping:
             try:
-                if active_id is not None:
-                    self.queue.release_claim(active_id)
-                    active_id = None
+                if active_claim is not None:
+                    self.queue.release_claim(active_claim[0], claim_token=active_claim[1])
+                    active_claim = None
                 await iteration()
-                active_id = None
+                active_claim = None
             except asyncio.CancelledError:
                 raise
             except Exception:

@@ -760,9 +760,10 @@ def register_admin(app: FastAPI):
             if value:
                 where += f" AND {field}=?"
                 args.append(value)
-        rows = state.store.rows(f"SELECT * FROM memories WHERE {where} ORDER BY updated_at DESC, id "
-                                "LIMIT ? OFFSET ?", [*args, limit, offset])
-        count = state.store.rows(f"SELECT count(*) n FROM memories WHERE {where}", args)[0]["n"]
+        with state.store.transaction():
+            rows = state.store.rows(f"SELECT * FROM memories WHERE {where} ORDER BY updated_at DESC, id "
+                                    "LIMIT ? OFFSET ?", [*args, limit, offset])
+            count = state.store.rows(f"SELECT count(*) n FROM memories WHERE {where}", args)[0]["n"]
         return {"items": [view(state.memory.decode(row)) for row in rows], "total": count,
                 "core": settings.persona, "config_revision": revision}
 
@@ -888,8 +889,17 @@ def register_admin(app: FastAPI):
             category = "精选"
         stem = Path(body.filename).stem.strip()[:40] if body.filename else ""
         meaning = assessment.meaning.strip() or stem or "手动精选表情包"
-        saved = await state.coordinator.commit(lambda: selected.import_curated(
-            asset["hash"], category=category, meaning=meaning, tags=assessment.tags))
+
+        def save():
+            _, current = scoped_services(state, selected.settings.group_id)
+            if not current.settings.self_id:
+                raise HTTPException(409, "尚未确认 QQ 账号，请登录后重试")
+            if selected.settings.self_id and selected.settings.self_id != current.settings.self_id:
+                raise HTTPException(409, "QQ 账号已变化，请刷新后重试")
+            return current.import_curated(
+                asset["hash"], category=category, meaning=meaning, tags=assessment.tags)
+
+        saved = await state.coordinator.commit(save)
         return {"item": saved}
 
     @app.post("/api/stickers/{digest}/collection")

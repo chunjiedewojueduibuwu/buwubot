@@ -200,6 +200,66 @@ async def test_model_acknowledgement_is_sent_once_before_tool_starts(tmp_path,fi
         store.close()
 
 
+def attach_delivery(engine, jid, state, **fields):
+    queue = engine.queue
+    cid = queue.enqueue('delivery', {}, dedupe_key=f'delivery:{jid}:0', priority=0, source_time=1)
+    queue.finish(cid, state)
+    payload = queue.get(jid)['payload']
+    payload.update(delivery_job_id=cid, **fields)
+    queue.payload(jid, payload)
+    return cid
+
+
+@pytest.mark.parametrize('state', [
+    'skipped_uncertain', 'skipped_ineligible', 'skipped_silent', 'failed_review',
+])
+async def test_ambient_refresh_preserves_terminal_child(tmp_path, state):
+    store, engine, qq, jid, models = setup_reply(tmp_path)
+    try:
+        cid = attach_delivery(engine, jid, state, ambient_participation=True, ambient_order='old',
+                              response_batches=[[{'type': 'text', 'data': {'text': 'old'}}]])
+        await engine.process(engine.queue.get(jid))
+        assert engine.queue.get(jid)['state'] == engine.queue.get(cid)['state'] == state
+        assert not qq.sent and not models.calls
+    finally:
+        store.close()
+
+
+async def test_recover_confirmed_child_after_retention(tmp_path):
+    store, engine, qq, jid, _ = setup_reply(tmp_path)
+    try:
+        video = [{'type': 'video', 'data': {'file': 'file:///clip'}}]
+        remaining = [{'type': 'text', 'data': {'text': 'next'}}]
+        attach_delivery(engine, jid, 'succeeded', response_batches=[video, remaining])
+        await engine.coordinator.continue_response(jid, now=100)
+        payload = engine.queue.get(jid)['payload']
+        assert payload['confirmed_attachments'] == ['file:///clip']
+        assert payload['response_batches'] == [remaining] and not qq.sent
+    finally:
+        store.close()
+
+
+async def test_persona_change_rolls_back_child_expiry_with_parent(tmp_path, monkeypatch):
+    store, engine, _, jid, _ = setup_reply(tmp_path)
+    try:
+        cid = attach_delivery(engine, jid, 'held', persona_hash='stale', response_batches=[[]])
+        before = engine.queue.get(jid)
+        finish = engine.queue.finish
+
+        def interrupt(key, *args, **kwargs):
+            if key == jid:
+                raise OSError('interrupted requeue')
+            finish(key, *args, **kwargs)
+
+        monkeypatch.setattr(engine.queue, 'finish', interrupt)
+        with pytest.raises(OSError, match='interrupted requeue'):
+            await engine.coordinator.continue_response(jid, now=100)
+        assert engine.queue.get(cid)['state'] == 'held'
+        assert engine.queue.get(jid) == before
+    finally:
+        store.close()
+
+
 def queued_ack(tmp_path):
     now = datetime(2026,10,24,13,tzinfo=ZoneInfo('Asia/Shanghai'))
     store, engine, qq, models = build(tmp_path,lambda:now)
@@ -325,6 +385,25 @@ async def test_entire_batch_is_validated_before_any_send(tmp_path,messages):
         store.close()
 
 
+@pytest.mark.parametrize('done', [False, True])
+async def test_legacy_consumed_ack_does_not_own_result_batches(tmp_path, done):
+    store, engine, qq, jid, _ = queued_ack(tmp_path)
+    engine.media.path = lambda asset: tmp_path / asset
+    try:
+        checkpoint = {'tool_ack_done': True} if done else {'response_batches': []}
+        cid = attach_delivery(engine, jid, 'skipped_uncertain', response_unconfirmed=True,
+                              tool_result={'state': 'succeeded', 'images': [], 'videos': ['clip']},
+                              **checkpoint)
+        for _ in range(2 if done else 3):
+            await engine.process(engine.queue.get(jid))
+        assert engine.queue.get(cid)['state'] == 'skipped_uncertain'
+        assert [parts[0]['type'] for _, parts, _ in qq.sent] == ['text', 'video']
+        assert engine.queue.get(jid)['payload']['delivery_serial'] == 3
+        assert engine.queue.get(jid)['state'] == 'succeeded'
+    finally:
+        store.close()
+
+
 def change_core(store,engine):
     cfg, rev = store.settings()
     cfg = cfg.model_copy(update={'persona':'新的核心设定'})
@@ -370,6 +449,10 @@ async def test_core_change_regenerates_only_unsent_tool_attachments(tmp_path):
     try:
         for _ in range(2):
             await engine.process(engine.queue.get(jid))
+        # Simulate a pre-upgrade job with only the durable outgoing receipts.
+        checkpoint = engine.queue.get(jid)["payload"]
+        assert len(checkpoint.pop("confirmed_attachments")) == 2
+        engine.queue.payload(jid, checkpoint)
         change_core(store, engine)
         for _ in range(3):
             await engine.process(engine.queue.get(jid))

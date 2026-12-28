@@ -183,6 +183,24 @@ def test_retry_rebuilds_rejected_consolidation_but_preserves_transport_progress(
         store.close()
 
 
+def test_stale_worker_cannot_release_a_new_claim(tmp_path):
+    store = Store(tmp_path / "bot.db")
+    Coordinator(store, QQFixture(), Settings())
+    queue = JobQueue(store)
+    try:
+        jid = queue.enqueue("tool", {}, dedupe_key="tool", priority=0, source_time=1)
+        first = queue.claim(100)
+        queue.finish(jid, "pending")
+        second = queue.claim(100)
+        queue.payload(jid, {"tool_call_started": True})
+        queue.release_claim(jid, claim_token=first["claim_token"])
+        assert queue.claim(100) is None
+        queue.release_claim(jid, claim_token=second["claim_token"])
+        assert queue.get(jid)["state"] == "pending"
+    finally:
+        store.close()
+
+
 class QQFixture:
     def __init__(self, result="ok", history=None):
         self.result = result
@@ -279,8 +297,9 @@ async def test_reconciliation_preserves_review_during_history(tmp_path, matched)
         return [{"user_id": 11, "time": 101, "message_id": 1, "message": segments}] if matched else []
 
     try:
+        claim = queue.claim(100)
         await coordinator.send(jid, segments, now=100)
-        queue.release_claim(jid)
+        queue.release_claim(jid, claim_token=claim["claim_token"])
         assert queue.get(jid)["state"] == "running"
         qq.history = history
         await coordinator.recover()
