@@ -50,6 +50,32 @@ class FollowupModels(ModelsFixture):
         return Completion('', 'cn:deepseek-v4.1-flash', result)
 
 
+async def test_followup_separates_later_chat_and_resolves_mentions(tmp_path):
+    packets = []
+    class Models(FollowupModels):
+        async def call(self, role, contents, **kwargs):
+            packets.append(json.loads(contents[-1]['content']))
+            return await super().call(role, contents, **kwargs)
+
+    store, engine, _ = setup(tmp_path, [], Models())
+    try:
+        archive = engine.memory.archive
+        archive.set_preferred_name('123', '33', 'Alex')
+        event = {'post_type':'message', 'message_type':'group', 'self_id':11, 'group_id':123, 'user_id':22}
+        target = archive.accept(event | {'message_id':100, 'time':NOW.timestamp()-1,
+            'message':[{'type':'text', 'data':{'text':'asyncio'}}]}, engine.settings)
+        later = archive.accept(event | {'message_id':101, 'time':NOW.timestamp(),
+            'message':[{'type':'at', 'data':{'qq':'33'}}]}, engine.settings)
+        jid = enqueue(engine)
+        engine.queue.payload(jid, engine.queue.get(jid)['payload'] | {'messages':[vars(target)]})
+        await engine.process(engine.queue.get(jid))
+        assert [row['id'] for row in packets[0]['recent_chat']] == [target.id]
+        assert [row['id'] for row in packets[0]['later_chat']] == [later.id]
+        assert packets[0]['member_names']['33'] == 'Alex'
+    finally:
+        store.close()
+
+
 async def test_followup_survives_restart_with_single_final_send(tmp_path):
     calls = []
     store, engine, qq = setup(tmp_path, calls)

@@ -51,6 +51,7 @@ async def test_owner_initiative_sends_once_through_coordinator_and_does_not_nudg
     store, engine, qq, now, _ = prepared(tmp_path)
     marker=[{'id':'growth-private','kind':'habit','content':'助手喜欢分享实际读到的发现。','revision':1}]
     engine.memory.growth_context=lambda **kwargs:marker
+    engine.memory.archive.set_preferred_name('123', '22', 'Alex')
     store.set_state('memory_schema_version', 2)
     async def retrieve(query, *, subjects, **kwargs):
         assert subjects == [engine.settings.owner_id] and 'hello' in query
@@ -61,6 +62,8 @@ async def test_owner_initiative_sends_once_through_coordinator_and_does_not_nudg
             assert role == 'chat'
             data = json.loads(payload[-1]['content'])
             assert data['persona_growth']==marker
+            assert data['member_names']['22'] == 'Alex'
+            assert data['recent_chat'] == data['context']
             assert data['memory'] == [{'content':'fixture'}] and data['current_mood'] is not None
             assert all(row['group_id'] == 'private:22' for row in data['context'])
             return Completion('','gateway-candidate',{'text':'想和你聊会儿'})
