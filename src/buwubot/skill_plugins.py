@@ -71,6 +71,7 @@ class SkillCommand(BaseModel):
     prefixes: list[str] = Field(min_length=1, max_length=16)
     description: str = Field(min_length=1, max_length=300)
     direct_reply: bool = Field(default=True, strict=True)
+    uses_reference_images: bool = Field(default=False, strict=True)
     timeout: int = Field(default=8, ge=3, le=900)
     ack_reply: str = Field(default='', max_length=200)
 

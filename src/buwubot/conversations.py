@@ -204,13 +204,14 @@ class MessageArchive:
         jid = uuid.uuid4().hex
         payload = {"group_id": source.group_id, "persona_id": settings.persona_id,
                    "source_message_ids": [source.id]}
+        reply_id = None if segments and all(seg.get("type") == "video" for seg in segments) else source.message_id
         with self.store.transaction() as db:
             db.execute("INSERT INTO jobs(id,dedupe_key,kind,priority,source_time,payload,state,"
                        "created_at,updated_at) VALUES(?,?,'command',0,?,?,'succeeded',?,?)",
                        (jid, "command:" + jid, source.time, json.dumps(payload), started_at, started_at))
             db.execute("INSERT INTO outgoing(job_id,group_id,reply_id,segments,started_at,status,"
                        "qq_message_id) VALUES(?,?,?,?,?,'sent',?)",
-                       (jid, source.group_id, source.message_id, json.dumps(segments, ensure_ascii=False),
+                       (jid, source.group_id, reply_id, json.dumps(segments, ensure_ascii=False),
                         started_at, sent_id))
 
     @staticmethod

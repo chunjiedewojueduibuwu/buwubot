@@ -20,7 +20,7 @@ import httpx
 import psutil
 from pydantic import ValidationError
 
-from .channels import ChannelError, ChannelRegistry, builtin_channels
+from .channels import ChannelError, ChannelRegistry, SendUncertain, builtin_channels
 from .chat_prompts import (
     MOOD_SIGNAL_PROMPT,
     PLAN_PROMPT,
@@ -599,13 +599,19 @@ class BotEngine:
 
     async def _collect_command_reference_images(self, message: Message, adapter) -> list[str]:
         quotes = self.memory.archive.quoted([message], limit=1, settings=self.settings)
-        images = [(source, seg) for source in [message, *quotes] for seg in (source.segments or [])
+        images = [(source, position, seg) for source in [message, *quotes]
+                  for position, seg in image_segments(source)
                   if isinstance(seg, dict) and seg.get('type') == 'image']
         hashes: list[str] = []
-        for source, seg in images[:4]:
+        for source, position, seg in images[:4]:
             if self.media is None:
                 raise ValueError("media storage unavailable")
-            saved = self._sent_image_asset(source, seg) or await self.media.acquire(seg, adapter)
+            cached_row = self.store.rows("SELECT payload FROM jobs WHERE dedupe_key=?",
+                                         (f"image:{source.id}:{position}",))
+            cached_payload = json.loads(cached_row[0]["payload"]) if cached_row else {}
+            saved = (self.media.cached_asset(cached_payload.get('asset_hash'))
+                     or self._sent_image_asset(source, seg)
+                     or await self.media.acquire(seg, adapter))
             if saved['hash'] not in hashes:
                 hashes.append(saved['hash'])
         return hashes
@@ -639,11 +645,14 @@ class BotEngine:
                     ack_msg_id = ''
             if not can_send(message.group_id):
                 return
-            try:
-                ref_hashes = await self._collect_command_reference_images(message, adapter)
-            except (ChannelError, httpx.HTTPError, ValueError, OSError, sqlite3.Error):
-                await report_error('参考图片获取失败，未提交指令。请重新发送图片后再试。')
-                return
+            if getattr(match['command'], 'uses_reference_images', False):
+                try:
+                    ref_hashes = await self._collect_command_reference_images(message, adapter)
+                except (ChannelError, httpx.HTTPError, ValueError, OSError, sqlite3.Error):
+                    await report_error('参考图片获取失败，未提交指令。请重新发送图片后再试。')
+                    return
+            else:
+                ref_hashes = []
             if not can_send(message.group_id):
                 return
             result = await self.skill_plugins.run_command(
@@ -671,6 +680,9 @@ class BotEngine:
                     if not private_id:
                         await report_error('未能确认暗骰结果是否已通过私聊送达。')
                         return
+                except SendUncertain:
+                    await report_error('未能确认暗骰结果是否已通过私聊送达，请先查看私聊再决定是否重掷。')
+                    return
                 except (ChannelError, httpx.HTTPError, ValueError, OSError):
                     await report_error('暗骰结果私聊发送失败，请检查私聊设置。')
                     return

@@ -343,7 +343,8 @@ async def test_command_missing_reference_never_runs_generation(command_engine, q
         images = [{"type": "reply", "data": {"id": "1"}}]
     qq.fetch_image = AsyncMock(side_effect=ChannelError("download failed"))
     qq.delete_msg = AsyncMock()
-    match = {"command": SimpleNamespace(ack_reply="生成中"), "plugin_id": "media_gen", "args_text": "cat"}
+    match = {"command": SimpleNamespace(ack_reply="生成中", uses_reference_images=True),
+             "plugin_id": "media_gen", "args_text": "cat"}
     await engine._run_direct_command(command_message(engine, 2, ".img cat", images), match)
     engine.skill_plugins.run_command.assert_not_awaited()
     assert "参考图片获取失败" in qq.sent[-1][1][0]["data"]["text"]

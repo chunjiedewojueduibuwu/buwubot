@@ -68,6 +68,7 @@
       "prefixes": [".img", "。img", ".draw", "。draw", ".画图", "。画图", ".生图", "。生图"],
       "description": "直接根据提示词生成图片（例如 .img 戴宇航员头盔的橘猫）",
       "direct_reply": true,
+      "uses_reference_images": true,
       "timeout": 660,
       "ack_reply": "🎨 正在生成图片，请稍等~"
     },
@@ -76,6 +77,7 @@
       "prefixes": [".vid", "。vid", ".video", "。video", ".视频", "。视频", ".生视频", "。生视频"],
       "description": "直接根据提示词生成视频（例如 .video 宇航员橘猫在月球漫步）",
       "direct_reply": true,
+      "uses_reference_images": true,
       "timeout": 660,
       "ack_reply": "🎬 正在生成视频，大约需要 1~2 分钟，请稍等~"
     }
