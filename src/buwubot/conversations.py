@@ -111,11 +111,10 @@ def message_context(message: Message | dict) -> dict:
         for node in material['nodes']]}}
 
 
-def reply_context(context: list[dict], targets: list[Message | dict]) -> list[dict]:
-    """Later incoming messages have their own tasks; keep real sent replies for continuity."""
+def _split_reply_context(context: list[dict], targets: list[Message | dict]):
     targets=[vars(item) if isinstance(item,Message) else item for item in targets]
     if not targets or any('time' not in item for item in targets):
-        return context
+        return context, []
     last=max(targets,key=lambda item:(item['time'],item.get('source_order') or 0))
     ids={item['id'] for item in targets}
     def included(item):
@@ -130,7 +129,26 @@ def reply_context(context: list[dict], targets: list[Message | dict]) -> list[di
                 and item.get('source_provider')==last.get('source_provider')):
             return item['source_order']<=last['source_order']
         return True  # Same-second messages without a comparable order remain available.
-    return [item for item in context if included(item)]
+    recent, later = [], []
+    for item in context:
+        (recent if included(item) else later).append(item)
+    return recent, later
+
+
+def reply_context(context: list[dict], targets: list[Message | dict]) -> list[dict]:
+    """Keep real sent replies for continuity, even after the target."""
+    return _split_reply_context(context, targets)[0]
+
+
+def later_chat_context(context: list[dict], targets: list[Message | dict], limit: int = 12) -> list[dict]:
+    """Keep immediate follow-ups and the latest incoming messages in chronological order."""
+    if limit <= 0:
+        return []
+    later = _split_reply_context(context, targets)[1]
+    if len(later) <= limit:
+        return later
+    first = min(4, limit // 2)
+    return later[:first] + later[-(limit - first):]
 
 
 def resolve_source_ids(values: list, messages: list[Message]) -> list[str]:
@@ -168,10 +186,6 @@ class MessageArchive:
             CREATE TABLE IF NOT EXISTS message_aliases(
                 alias_id TEXT PRIMARY KEY, canonical_id TEXT NOT NULL,
                 provider TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS members(
-                group_id TEXT NOT NULL, user_id TEXT NOT NULL, display_name TEXT NOT NULL,
-                aliases TEXT NOT NULL, updated_at REAL NOT NULL,
-                PRIMARY KEY(group_id,user_id));
         """)
 
     @staticmethod
@@ -182,7 +196,8 @@ class MessageArchive:
         display_name = card or nickname or user
         if row and row["updated_at"] > observed_at:
             display_name, observed_at = row["display_name"], row["updated_at"]
-        db.execute("INSERT INTO members VALUES(?,?,?,?,?) ON CONFLICT(group_id,user_id) "
+        db.execute("INSERT INTO members(group_id,user_id,display_name,aliases,updated_at) "
+                   "VALUES(?,?,?,?,?) ON CONFLICT(group_id,user_id) "
                    "DO UPDATE SET display_name=excluded.display_name,aliases=excluded.aliases,"
                    "updated_at=excluded.updated_at", (group,user,display_name,
                    json.dumps(aliases,ensure_ascii=False),observed_at))
@@ -418,6 +433,19 @@ class MessageArchive:
     def members(self, group_id: str) -> list[dict]:
         rows = self.store.rows("SELECT * FROM members WHERE group_id=?", (group_id,))
         return [dict(row) | {"aliases": json.loads(row["aliases"])} for row in rows]
+
+    def preferred_names(self, group_id: str, user_ids: set[str]) -> dict[str, str]:
+        """Prefer this conversation's name. A QQ account may also have a name elsewhere."""
+        if not user_ids:
+            return {}
+        rows = self.store.rows(
+            "SELECT user_id,preferred_name FROM members WHERE preferred_name<>'' "
+            "AND user_id IN (SELECT value FROM json_each(?)) "
+            "ORDER BY (group_id=?) DESC, group_id", (json.dumps(sorted(user_ids)), group_id))
+        names = {}
+        for row in rows:
+            names.setdefault(row["user_id"], row["preferred_name"])
+        return names
 
     def tag_self_replies(self, settings: Settings):
         # Migrate legacy drafts before a persona edit changes their fingerprint.

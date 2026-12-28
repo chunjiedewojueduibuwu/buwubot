@@ -2,11 +2,27 @@ import json
 
 from test_reply_batches import setup_reply
 
+from buwubot.conversations import later_chat_context, reply_context
 from buwubot.models import Completion
 
 
+def test_later_chat_keeps_followups_and_latest_only():
+    target = {"id": "target", "time": 10, "source_order": 3}
+    first = {"id": "clarification", "time": 10, "source_order": 4}
+    later = [first, *({"id": str(i), "time": i} for i in range(11, 30))]
+    before = [{"id": "before", "time": 8}, target, {"id": "ambiguous", "time": 10}]
+    sent = {"id": "sent", "time": 31, "role": "assistant"}
+    chat = [*before, *later, sent]
+    targets = [target, before[0]]
+    assert reply_context(chat, targets) == [*before, sent]
+    assert later_chat_context(chat, targets, 30) == later
+    assert later_chat_context(chat, targets) == later[:4] + later[-8:]
+    assert later_chat_context(chat, targets, 1) == later[-1:]
+    assert later_chat_context(chat, targets, 0) == []
+    assert later_chat_context(chat, []) == []
+
+
 def test_context_excludes_later_incoming_but_keeps_actual_self_replies():
-    from buwubot.conversations import reply_context
     target={'id':'old','time':10,'source_order':5,'user_id':'22'}
     context=[target,{'id':'later','time':10,'source_order':6,'user_id':'22'},
              {'id':'own','time':12,'role':'assistant','user_id':'11','text':'已实际回复别的话题'}]
@@ -28,6 +44,8 @@ async def test_old_reply_generation_does_not_receive_later_call_as_context(tmp_p
     try:
         await engine.process(engine.queue.get(jid))
         assert seen and future.id not in {m['id'] for m in seen[0]['recent_chat']}
+        assert [m['id'] for m in seen[0]['later_chat']] == [future.id]
+        assert 'member_names' not in seen[0]
         assert seen[0]['targets'][0]['id']!=future.id
     finally:store.close()
 

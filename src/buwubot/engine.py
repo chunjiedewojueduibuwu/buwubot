@@ -33,6 +33,7 @@ from .conversations import (
     ConversationRef,
     Message,
     RecallEvent,
+    later_chat_context,
     message_context,
     reply_context,
     resolve_source_ids,
@@ -1593,7 +1594,6 @@ class BotEngine:
                     "batch_id":jid, "persona_id":self.settings.persona_id,
                     "reply_style":topic.get('reply_style','auto'),
                     "mood_validation_feedback":payload.get('mood_validation_feedback'),
-                    "reply_purpose":topic.get('reason','')[:300] if isinstance(topic.get('reason',''),str) else '',
                     "ambient_participation": ambient,
                     "observation_until": self.clock().timestamp() + self.settings.qq_ambient_reply_delay_seconds
                     if ambient and priority != HELP_PRIORITY else 0,
@@ -1761,15 +1761,25 @@ class BotEngine:
             memories = await memory.retrieve(query,
                 subjects=list({m.user_id for m in messages}),
                 latency_budget=12 if quick_recall else 20)
-            context = reply_context(memory.archive.context(memory.settings),messages)
-            targets = [{**message_context(item), "local_time": datetime.fromtimestamp(item["time"], SHANGHAI).isoformat()}
-                       for item in payload["messages"]]
-            context = [{**message_context(item), "local_time": datetime.fromtimestamp(item["time"], SHANGHAI).isoformat()}
-                       for item in context]
+            chat = memory.archive.context(memory.settings)
+            targets = [message_context(item) for item in messages]
+            context = [message_context(item) for item in reply_context(chat, messages)]
+            later = [message_context(item) for item in later_chat_context(chat, messages)]
+            quoted_messages = [message_context(item) for item in quoted]
+            user_ids = set()
+            for item in (*targets, *context, *later, *quoted_messages):
+                if item.get("user_id"):
+                    user_ids.add(str(item["user_id"]))
+                user_ids.update(item["addressing"]["mentioned_user_ids"])
+            member_names = memory.archive.preferred_names(memory.settings.group_id, user_ids)
+            growth = memory.growth_context(now=self.clock().timestamp(), include_core=False)
+            optional = {key: value for key, value in {
+                "later_chat": later, "member_names": member_names,
+                "active_expression_habits": active_habits, "persona_growth": growth,
+            }.items() if value}
             current_mood = memory.mood.view(now=self.clock().timestamp()) if memory.schema_version()==2 else None
             sticker_query = " ".join(part for part in (
                 query,
-                str(payload.get("reply_purpose", "")),
                 json.dumps(current_mood.get("emotions", {}), ensure_ascii=False) if isinstance(current_mood, dict) else "",
             ) if part)
             stickers = stickers.select_for_reply(query_text=sticker_query, limit=40, curated_weight=0.6)
@@ -1790,13 +1800,11 @@ class BotEngine:
                         if memory.settings.group_id == 'private:' + self.settings.owner_id else None,
                     "current_mood":current_mood,
                     "mood_validation_feedback":payload.get('mood_validation_feedback'),
-                    "persona_growth":memory.growth_context(now=self.clock().timestamp(),include_core=False),
+                    **optional,
                     "ambient_participation":payload.get('ambient_participation',False),
-                    "reply_style":style,"reply_purpose":payload.get('reply_purpose',''),
+                    "reply_style":style,
                     "reply_destination":memory.settings.group_id,
-                    "active_expression_habits":active_habits,
-                    "quoted_messages":[message_context(m) | {'local_time':datetime.fromtimestamp(m.time, SHANGHAI).isoformat()}
-                                       for m in quoted],
+                    "quoted_messages":quoted_messages,
                     "already_sent_for_request":already_sent,
                     "image_analyses":image_analyses,"image_coverage":image_coverage,"stickers": stickers,
                     "tools": self.tools.definitions()}, ensure_ascii=False)}]},

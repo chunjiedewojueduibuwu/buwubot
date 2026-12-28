@@ -180,7 +180,8 @@ def test_sql_sticker_and_member_pages(tmp_path):
                            (digest, cfg.group_id, category, cfg.self_id, collection))
             db.execute("INSERT INTO stickers VALUES('a',?,'other','meaning','[]',1,1,?,'auto')",
                        (cfg.group_id, cfg.self_id + "9"))
-            db.executemany("INSERT INTO members VALUES('123',?,'name','[]',1)",
+            db.executemany("INSERT INTO members(group_id,user_id,display_name,aliases,updated_at) "
+                           "VALUES('123',?,'name','[]',1)",
                            [(uid,) for uid in ("2", "10", "3")])
         statements = []
         state.store.connection.set_trace_callback(statements.append)

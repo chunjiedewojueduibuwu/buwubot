@@ -155,12 +155,11 @@ async def test_structured_task_reaches_gateway_with_data_and_without_exposing_re
     async def handler(request):
         body = json.loads(request.content)
         content = body["messages"][-1]["content"]
-        contract = content[0].get("text", "") if isinstance(content,list) else ""
-        if '"terms"' not in contract:
-            return httpx.Response(200,json={"choices":[{"message":{"content":"ordinary chat"},"finish_reason":"stop"}]})
+        assert payload[0]["content"] in body["messages"][0]["content"]
+        assert '"terms"' not in "".join(block.get("text", "") for block in content)
         assert body["response_format"] == {"type":"json_object"}
-        assert content[1:-1] == (data if multimodal else [{"type":"text", "text":data}])
-        assert "只输出任务规定的JSON" in content[-1]["text"]
+        assert content[:-1] == (data if multimodal else [{"type":"text", "text":data}])
+        assert "JSON" in content[-1]["text"] and len(content[-1]["text"]) < 100
         assert ("AI助手" in body["messages"][0]["content"]) == (role == "chat")
         return httpx.Response(200,json={"choices":[{"message":{"content":'{"terms":[]}',
             "reasoning_content":"private-reasoning-fixture"},"finish_reason":"stop"}]})

@@ -1134,6 +1134,24 @@ async function renderStickers(seq, nextOffset) {
     pager(result.total, nextOffset));
   return nextOffset;
 }
+function memberNameEditor(item, allScopes, seq) {
+  const input = h("input", {type:"text", value:item.preferred_name || "", maxLength:64,
+    placeholder:"留空可清除", "aria-label":`${formatScope(item.group_id)} QQ ${item.user_id} 的常用称呼`});
+  const save = h("button", {type:"submit"}, "保存");
+  return h("form", {class:"member-name", onSubmit:event => {
+    event.preventDefault();
+    if (save.disabled) return;
+    run(async () => {
+      const body = {preferred_name:input.value.trim()};
+      if (!allScopes) body.group_id = item.group_id;
+      const result = await api("members/" + encodeURIComponent(item.user_id), "PATCH", body);
+      if (seq !== navSeq) return;
+      input.value = result.preferred_name;
+      notify(result.preferred_name ? "已保存常用称呼" : "已清除常用称呼");
+      if (result.updated > 1) await loadRecords();
+    }, save);
+  }}, input, save);
+}
 async function renderRecords(seq, nextOffset) {
   const params = new URLSearchParams({offset:nextOffset,limit:50}); if(recordType==="jobs" && jobState)params.set("state",jobState);
   const [result, summary] = await Promise.all([api(recordType+"?"+params),
@@ -1151,8 +1169,12 @@ async function renderRecords(seq, nextOffset) {
     rows=result.items.map(item=>[date(item.time),`${item.message.display_name || item.user_id} · ${item.user_id}`,
       h("div",{},h("p",{class:"item-text"},item.message.text || "[图片或其他消息]"), item.recalled ? h("span",{class:"badge"},"已撤回") : null)]);
   } else if(recordType==="members") {
-    headings=["QQ 号","当前群昵称","昵称历史"];
-    rows=result.items.map(item=>[item.user_id,item.display_name || item.nickname || "—",(item.aliases || []).join("、") || "—"]);
+    const allScopes = scopes.records === "all";
+    headings=["QQ 号","当前昵称",allScopes ? "常用称呼（同 QQ 全部会话）" : "常用称呼（本会话）","昵称历史"];
+    rows=result.items.map(item=>[
+      h("div",{},item.user_id,allScopes ? h("span",{class:"row-note"},formatScope(item.group_id)) : null),
+      item.display_name || item.nickname || "—", memberNameEditor(item, allScopes, seq),
+      (item.aliases || []).join("、") || "—"]);
   } else {
     headings=["时间 / 类型","状态","最近情况","操作"];
     rows=result.items.map(item=>[h("div",{},textLabel(item.kind),h("p",{class:"hint"},date(item.created_at))),item.kind==="delivery"&&item.state==="held"?"等待发送":textLabel(item.state),

@@ -33,6 +33,12 @@ class Store:
                 revision INTEGER NOT NULL DEFAULT 1);
             CREATE TABLE IF NOT EXISTS personas(
                 id TEXT PRIMARY KEY, value TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1);
+            CREATE TABLE IF NOT EXISTS members(
+                group_id TEXT NOT NULL, user_id TEXT NOT NULL, display_name TEXT NOT NULL,
+                aliases TEXT NOT NULL, updated_at REAL NOT NULL,
+                preferred_name TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY(group_id,user_id));
+            CREATE INDEX IF NOT EXISTS members_user ON members(user_id);
             CREATE TABLE IF NOT EXISTS jobs(
                 id TEXT PRIMARY KEY, dedupe_key TEXT NOT NULL UNIQUE,
                 kind TEXT NOT NULL, priority INTEGER NOT NULL, source_time REAL NOT NULL,
@@ -75,6 +81,8 @@ class Store:
             PRAGMA user_version=1;
         """)
         with self.transaction() as db:
+            if not any(row["name"] == "preferred_name" for row in db.execute("PRAGMA table_info(members)")):
+                db.execute("ALTER TABLE members ADD COLUMN preferred_name TEXT NOT NULL DEFAULT ''")
             db.execute("UPDATE jobs AS j SET state='pending',next_attempt=0,last_error=NULL "
                        "WHERE kind='memory' AND state IN ('needs_attention','retry_wait','pending') "
                        "AND last_error='uncertain fact must remain a candidate' AND EXISTS ("

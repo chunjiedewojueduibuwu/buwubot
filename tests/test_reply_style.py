@@ -32,12 +32,14 @@ async def test_planned_reply_style_reaches_actual_generation_without_changing_re
         await engine.process(engine.queue.get(jid))
         reply=engine.queue.get(store.rows("SELECT id FROM jobs WHERE kind='reply'")[0]['id'])
         assert reply['payload']['reply_style']==style
-        assert reply['payload']['reply_purpose']==topic['reason']
+        assert 'reply_purpose' not in reply['payload']
         models.call=call
         await engine.process(reply)
         assert packets[0][0]['reply_style']==style and packets[0][1]['max_tokens']==budget
         assert packets[0][0]['targets'][0]['text']=='今天这个怎么样'
-        assert packets[0][0]['reply_purpose']==topic['reason']
+        assert 'reply_purpose' not in packets[0][0]
+        assert 'active_expression_habits' not in packets[0][0]
+        assert 'persona_growth' not in packets[0][0]
         assert packets[0][0]['reply_destination']=='123'
         assert qq.sent[0][1][0]['data']['text']==answer
     finally:

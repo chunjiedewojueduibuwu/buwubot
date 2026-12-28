@@ -39,6 +39,12 @@ class ConfigPatch(BaseModel):
     eviction_preview: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
+class MemberPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    preferred_name: str = Field(max_length=64, pattern=r"^[^\x00-\x1f\x7f]*$")
+    group_id: str | None = Field(default=None, min_length=1)
+
+
 class CoreEntry(BaseModel):
     model_config = ConfigDict(extra='forbid')
     content: str = Field(min_length=1,max_length=6000)
@@ -958,6 +964,26 @@ def register_admin(app: FastAPI):
             (keys, limit, min(offset, total)))
         items = [dict(row) | {"aliases": json.loads(row["aliases"])} for row in rows]
         return {"items": items, "total": total}
+
+    @app.patch("/api/members/{user_id}")
+    async def update_member(user_id: str, body: MemberPatch, request: Request):
+        state = request.app.state
+        where = "user_id=?"
+        params = [body.preferred_name, user_id]
+        if body.group_id is not None:
+            if body.group_id == "all":
+                raise HTTPException(422, "请指定单个会话或省略 group_id")
+            where += " AND group_id=?"
+            params.append(scope_key(state, body.group_id))
+
+        def save():
+            with state.store.transaction() as db:
+                count = db.execute(f"UPDATE members SET preferred_name=? WHERE {where}", params).rowcount
+                if not count:
+                    raise HTTPException(404, "成员不存在")
+                return {"updated": count, "preferred_name": body.preferred_name}
+
+        return await state.coordinator.commit(save)
 
     @app.get("/api/{resource}")
     def records(resource: str, request: Request, kind: str | None = None,

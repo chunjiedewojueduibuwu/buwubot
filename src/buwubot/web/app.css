@@ -430,6 +430,9 @@ td { padding: 14px 16px; border-top: 1px solid var(--border); vertical-align: mi
 tbody tr:hover { background: var(--surface-subtle); }
 td strong { font-weight: 600; }
 td button { font-size: 13px; padding: 5px 14px; min-height: 32px; }
+.member-name { display: flex; align-items: center; gap: 8px; min-width: 13rem; max-width: 22rem; }
+.member-name input { flex: 1; min-width: 0; }
+.member-name button { white-space: nowrap; }
 td:first-child { white-space: nowrap; }
 td:last-child { width: 1%; white-space: nowrap; }
 .panel .table-wrap { border-radius: var(--radius-sm); }

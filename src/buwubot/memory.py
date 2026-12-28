@@ -116,7 +116,8 @@ class MemoryProposal(BaseModel):
 
 def _local_excerpt(item, budget):
     """Keep a prefix and its provenance when a full projection exceeds the JSON budget."""
-    fields = ('id', 'revision', 'tier', 'group_id', 'subject_id', 'confidence', 'event_time', 'kind')
+    fields = ('id', 'revision', 'tier', 'group_id', 'source_conversation', 'source_weight',
+              'subject_id', 'confidence', 'event_time', 'kind')
     excerpt = {key: item[key] for key in fields if key in item}
     if 'recall_representation' in item:
         excerpt['recall_representation'] = item['recall_representation'] | {
@@ -947,6 +948,9 @@ class MemoryService:
         scopes = [self.settings.group_id, KNOWLEDGE_SCOPE]
         shared_placeholders = ','.join('?' for _ in SHARED_MEMORY_TIERS)
         if authorized:
+            # Search live conversations first, before historical sources consume the
+            # vector lookup budget. Persona core is supplied separately in system.
+            scopes = list(dict.fromkeys([*scopes, *self.settings.conversation_keys]))
             for row in self.store.rows(
                     "SELECT DISTINCT group_id FROM memories WHERE deleted=0 "
                     f"AND tier IN ({shared_placeholders}) AND (persona_id IS NULL OR persona_id=?)",
@@ -1095,7 +1099,15 @@ class MemoryService:
                         if not use_model and len(projected) == 10:
                             break
                 return projected
-            return sorted(views, key=lambda item: -item['source_weight'])
+            views.sort(key=lambda item: -item['source_weight'])
+            if use_model:
+                return views
+            # Legacy search ranks within each scope. Prefer local ties without
+            # exhausting the whole reply budget on the first scope.
+            streams = {}
+            for item in views:
+                streams.setdefault(item['group_id'], []).append(item)
+            return [item for batch in zip_longest(*streams.values()) for item in batch if item]
         candidates = await collect(terms)
         if not use_model:
             selected = []
