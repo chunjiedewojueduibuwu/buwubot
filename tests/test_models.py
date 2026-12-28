@@ -8,6 +8,21 @@ from buwubot.config import Settings
 from buwubot.models import HealthModelClient, ModelClient, ModelContentFiltered, ModelUnavailable
 
 
+async def test_explicit_retry_after_skips_second_attempt_in_same_request():
+    calls = []
+
+    async def handler(request):
+        calls.append(json.loads(request.content)["model"])
+        return httpx.Response(503, headers={"Retry-After": "120"})
+
+    cfg = Settings(runtime_enabled=True, qq_enabled=True, workbuddy_key="fixture")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        with pytest.raises(ModelUnavailable) as failure:
+            await ModelClient(cfg, http=http).call("vision", [])
+    assert failure.value.retry_after >= 120
+    assert calls == [cfg.auxiliary_model]
+
+
 async def test_chat_sequential_fallback_on_single_gateway_and_recovery(monkeypatch):
     now = [1000.0]
     monkeypatch.setattr('buwubot.models.time.monotonic', lambda: now[0])

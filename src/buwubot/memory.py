@@ -682,6 +682,8 @@ class MemoryService:
         current = self.get(mid)
         if not current:
             raise Conflict("memory no longer exists")
+        if current["tier"] == "feeling" and tier not in (None, "feeling"):
+            raise ValueError("感受记忆不能改为事实记忆")
         p = MemoryProposal(group_id=current["group_id"], subject_id=current["subject_id"],
                            persona_id=current["persona_id"],
                            content=content, tier=tier or current["tier"],
@@ -723,9 +725,16 @@ class MemoryService:
                    (mid,group_id,subject_id,epoch,json.dumps(sources)))
 
     def search_text(self, query: str, *, group_id: str, subjects: list[str] | None = None,
-                    limit: int = 20) -> list[dict]:
+                    limit: int = 20, tier: str | None = None, subject: str | None = None) -> list[dict]:
         if limit <= 0:
             return []
+        # Exact admin filters are distinct from the optional recall candidate stream.
+        filters = ""
+        values = []
+        for column, value in (("tier", tier), ("subject_id", subject)):
+            if value:
+                filters += f" AND m.{column}=?"
+                values.append(value)
         streams = []
         terms = list(dict.fromkeys(re.findall(r"[\w\u4e00-\u9fff]+", query)))[:12]
         results = {}
@@ -736,15 +745,16 @@ class MemoryService:
                     "SELECT m.* FROM memories m JOIN memory_fts f ON m.rowid=f.rowid "
                     "WHERE memory_fts MATCH ? AND m.group_id=? AND m.deleted=0 "
                     "AND (m.persona_id IS NULL OR m.persona_id=?) "
-                    "ORDER BY bm25(memory_fts) LIMIT ?", (phrase, group_id, self.settings.persona_id, limit),
+                    f"{filters} ORDER BY bm25(memory_fts) LIMIT ?",
+                    (phrase, group_id, self.settings.persona_id, *values, limit),
                 )
             else:
                 literal = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
                 rows = self.store.rows(
-                    "SELECT * FROM memories WHERE group_id=? AND deleted=0 AND "
+                    "SELECT m.* FROM memories m WHERE group_id=? AND deleted=0 AND "
                     "(persona_id IS NULL OR persona_id=?) AND (content LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\') "
-                    "ORDER BY updated_at DESC LIMIT ?",
-                    (group_id, self.settings.persona_id, f"%{literal}%", f"%{literal}%", limit),
+                    f"{filters} ORDER BY updated_at DESC LIMIT ?",
+                    (group_id, self.settings.persona_id, f"%{literal}%", f"%{literal}%", *values, limit),
                 )
             streams.append(rows)
         if subjects:
@@ -865,7 +875,8 @@ class MemoryService:
 
         def destination_current():
             cfg,_=self.store.settings()
-            return (cfg.persona_id == self.settings.persona_id and cfg.self_id == self.settings.self_id
+            return (cfg.persona_id == self.settings.persona_id
+                    and (not cfg.self_id or cfg.self_id == self.settings.self_id)
                     and cfg.allows_conversation(self.settings.group_id))
 
         authorized = destination_current()

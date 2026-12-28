@@ -3,6 +3,33 @@ from fastapi.testclient import TestClient
 from buwubot.app import create_app
 
 
+def test_memory_search_filters_before_limit_and_uses_result_scope(tmp_path, monkeypatch):
+    from buwubot.consolidation import MemoryConsolidation
+
+    with TestClient(create_app(tmp_path, run_bot=False), base_url="http://127.0.0.1:8765") as client:
+        cfg = client.get("/api/config").json()
+        client.patch("/api/config", json={"revision": cfg["revision"],
+                                          "changes": {"group_id": "123", "group_ids": ["456"]}})
+        store = client.app.state.store
+        with store.transaction() as db:
+            db.executemany(
+                "INSERT INTO memories(id,group_id,subject_id,content,content_key,tier,tags,"
+                "confidence,source_ids,created_at,updated_at,epoch) "
+                "VALUES(?,'456',?,'needle 茶',?,?,'[]',1,'[]',1,?,1)",
+                [(str(i), "22" if i % 2 else "33", str(i),
+                  "important" if i % 2 == 0 else "secondary", i) for i in range(402)]
+                + [("target", "22", "target", "important", 0)],
+            )
+        monkeypatch.setattr(MemoryConsolidation, "relations",
+                            lambda self, mid: [self.memory.settings.group_id])
+        for query in ("needle", "茶"):
+            result = client.get("/api/memories", params={"query": query, "conversation_id": "all",
+                                "tier": "important", "subject": "22"}).json()
+            assert result["total"] == 1
+            assert result["items"][0]["id"] == "target"
+            assert result["items"][0]["relations"] == ["456"]
+
+
 def test_learning_management_is_persistent_paused_and_never_starts_network_in_setup(tmp_path):
     with TestClient(create_app(tmp_path),base_url="http://127.0.0.1:8765") as client:
         current=client.get("/api/config").json()

@@ -6,6 +6,35 @@ from buwubot.config import Settings
 from buwubot.store import Conflict, Store
 
 
+def test_failed_outer_commit_rolls_back_and_connection_remains_usable(tmp_path):
+    store = Store(tmp_path / "bot.db")
+    try:
+        store.connection.execute("CREATE TABLE parent(id INTEGER PRIMARY KEY)")
+        store.connection.execute("CREATE TABLE child(pid INTEGER REFERENCES parent(id) "
+                                 "DEFERRABLE INITIALLY DEFERRED)")
+        with pytest.raises(sqlite3.IntegrityError), store.transaction() as db:
+            db.execute("INSERT INTO child VALUES(1)")
+        assert not store.connection.in_transaction
+        assert not store.rows("SELECT * FROM child")
+        store.set_state("probe", 1)
+        assert store.get_state("probe") == 1
+    finally:
+        store.close()
+
+
+def test_owner_private_toggle_overrides_previous_private_grant():
+    cfg = Settings(private_ids=["22", "33"])
+    cfg.owner_id = "22"
+    assert cfg.private_ids == ["33"]
+    assert not cfg.allows_conversation("private:22")
+    cfg.owner_private_enabled = True
+    assert cfg.allows_conversation("private:22")
+    cfg.private_ids = ["22", "33"]
+    cfg.owner_private_enabled = False
+    assert cfg.private_ids == ["33"]
+    assert cfg.conversation_keys == ["private:33"]
+
+
 def test_transaction_rolls_back_all_changes_and_reopens_durably(tmp_path):
     path = tmp_path / "bot.db"
     store = Store(path)

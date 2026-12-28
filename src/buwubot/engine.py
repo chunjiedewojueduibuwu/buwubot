@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import re
 import time
 from collections import deque
@@ -98,6 +99,17 @@ class ImageDownloadLane:
     verified: bool = False
 
 
+def _physical_batches(batches: list[list[dict]]) -> list[list[dict]]:
+    """Match QQAdapter.send_to: group non-video segments and send each video separately."""
+    physical = []
+    for batch in batches:
+        other = [part for part in batch if part["type"] != "video"]
+        if other:
+            physical.append(other)
+        physical.extend([part] for part in batch if part["type"] == "video")
+    return physical
+
+
 def _image_download_route(segment):
     host = urlparse(segment.get('data', {}).get('url') or '').hostname or ''
     return next((domain for domain in QQ_MEDIA_DOMAINS if host == domain or host.endswith('.' + domain)),
@@ -175,11 +187,13 @@ class BotEngine:
         self._qq_error = None
         self._qq_retry_at = 0.0
         self._qq_attention = False
+        self._qq_verification_required = False
+        self._qq_verified_adapter = None
         self.coordinator.allowed = self.allowed
-        self.coordinator.send_allowed = self.channel_allowed
+        self.coordinator.send_allowed = self._send_allowed
         self.coordinator.optional_send_allowed = self.owner_initiative_allowed
         self.tools.register('qq_operation', QQOperations(store, coordinator, media,
-            lambda: self.qq, lambda: self.settings, allowed=self.qq_allowed),
+            lambda: self.qq, lambda: self.settings, allowed=self._qq_send_allowed),
             description=QQ_OPERATION_DESCRIPTION, input_schema=QQ_OPERATION_SCHEMA)
         if not (self.settings.qq_enabled and self.activity_installed("qq")):
             self.tools.disable('qq_operation')
@@ -196,6 +210,19 @@ class BotEngine:
 
     def qq_allowed(self) -> bool:
         return self.allowed() and self.settings.qq_enabled and self.activity_installed("qq")
+
+    def _qq_send_allowed(self) -> bool:
+        if not self.qq_allowed() or self._qq_attention or self.qq is None:
+            return False
+        if self._qq_verified_adapter is None:
+            # Standalone adapters may be used without starting the receive loop.
+            return not self._qq_verification_required
+        return self._qq_verified_adapter is self.qq and getattr(self.qq, "connected", True)
+
+    def _send_allowed(self, key) -> bool:
+        if key and ConversationRef.from_key(key).channel_id != "qq":
+            return self.allowed()
+        return self.coordinator.qq is self.qq and self._qq_send_allowed()
 
     def channel_allowed(self, key) -> bool:
         is_qq = not key or ConversationRef.from_key(key).channel_id == "qq"
@@ -277,14 +304,18 @@ class BotEngine:
 
     async def _configure(self):
         # Stop users of the old clients before closing/replacing those clients.
+        self.configuration_changed.set()
+        self._qq_verification_required = True
+        self._qq_verified_adapter = None
         if self.learning:
             self.learning.pause("配置更新")
-        workers = [*self._workers]
+        workers = [*self._workers, *self._direct_command_tasks]
         if self._memory_prefetch is not None:
             workers.append(self._memory_prefetch)
         for worker in workers:
             worker.cancel()
         await asyncio.gather(*workers, return_exceptions=True)
+        self._direct_command_tasks.clear()
         self._memory_prefetch = None
         self._workers = []
         if self.learning:
@@ -381,7 +412,7 @@ class BotEngine:
                 priority=3,source_time=row['collected_at'])
 
     def owner_initiative_allowed(self):
-        return (bool(owner_target(self.settings)) and self.qq_allowed() and self.qq.connected
+        return (bool(owner_target(self.settings)) and self._qq_send_allowed() and self.qq.connected
                 and self.consolidation_allowed())
 
     def enqueue_owner_initiative(self):
@@ -479,6 +510,7 @@ class BotEngine:
 
     async def close(self):
         self._stopping = True
+        self._qq_verified_adapter = None
         if self.learning:
             self.learning.pause("运行停止")
         if self.index and isinstance(self.index.encoder, LocalEncoder):
@@ -521,13 +553,13 @@ class BotEngine:
                     if len(self._direct_handled_ids) > 512:
                         self._direct_handled_ids.pop()
                     fresh = not historical and abs(self.clock().timestamp() - message.time) <= 60
-                    if fresh and self.qq is not None and self.qq_allowed() and getattr(self.qq, 'connected', True):
+                    if fresh and self._qq_send_allowed() and getattr(self.qq, 'connected', True):
                         try:
                             loop = asyncio.get_running_loop()
                         except RuntimeError:
                             loop = None
                         if loop is not None:
-                            task = loop.create_task(self._run_direct_command(message, match))
+                            task = loop.create_task(self._run_direct_command(message, match, self.qq))
                             self._direct_command_tasks.add(task)
                             task.add_done_callback(self._direct_command_tasks.discard)
                     return message
@@ -551,8 +583,8 @@ class BotEngine:
                                        source_time=message.time)
         return message
 
-    async def _collect_command_reference_images(self, message: Message) -> list[str]:
-        if self.qq is None or self.media is None:
+    async def _collect_command_reference_images(self, message: Message, adapter) -> list[str]:
+        if self.media is None:
             return []
         image_segs = [
             seg for seg in (message.segments or [])
@@ -569,14 +601,20 @@ class BotEngine:
         hashes: list[str] = []
         for seg in image_segs[:4]:
             with suppress(ChannelError, httpx.HTTPError, ValueError, OSError):
-                content = await self.qq.fetch_image(seg, max_bytes=self.media.MAX_BYTES)
+                content = await adapter.fetch_image(seg, max_bytes=self.media.MAX_BYTES)
                 saved = self.media.save(content)
                 if saved['hash'] not in hashes:
                     hashes.append(saved['hash'])
         return hashes
 
-    async def _run_direct_command(self, message: Message, match: dict):
-        if not self.qq_allowed() or self._stopping or self.qq is None or not getattr(self.qq, 'connected', True):
+    async def _run_direct_command(self, message: Message, match: dict, adapter=None):
+        adapter = self.qq if adapter is None else adapter
+
+        def can_send(key):
+            return (adapter is self.qq and self._qq_send_allowed() and getattr(adapter, 'connected', True)
+                    and self.settings.allows_conversation(key))
+
+        if not can_send(message.group_id):
             return
         ack_msg_id = ''
         try:
@@ -584,13 +622,17 @@ class BotEngine:
             ack = (getattr(match['command'], 'ack_reply', '') or '').strip()
             if ack and match.get('args_text'):
                 try:
-                    ack_msg_id = str(await self.qq.send(
+                    ack_msg_id = str(await adapter.send(
                         message.group_id, [{'type': 'text', 'data': {'text': ack}}],
                         reply_id=message.message_id,
                     ) or '')
                 except ChannelError:
                     ack_msg_id = ''
-            ref_hashes = await self._collect_command_reference_images(message)
+            if not can_send(message.group_id):
+                return
+            ref_hashes = await self._collect_command_reference_images(message, adapter)
+            if not can_send(message.group_id):
+                return
             result = await self.skill_plugins.run_command(
                 match,
                 text=message.text,
@@ -602,7 +644,7 @@ class BotEngine:
             )
             if not result.get('handled'):
                 return
-            if not self.qq_allowed() or self._stopping or self.qq is None or not getattr(self.qq, 'connected', True):
+            if not can_send(message.group_id):
                 return
             segments = []
             if result.get('reply'):
@@ -613,7 +655,9 @@ class BotEngine:
                 segments.append({'type': 'video', 'data': {'file': self.media.path(asset).as_uri()}})
             if not segments:
                 return
-            sent_id = await self.qq.send(message.group_id, segments, reply_id=message.message_id)
+            sent_id = await adapter.send(message.group_id, segments, reply_id=message.message_id)
+            if not can_send(message.group_id):
+                return
             now = self.clock().timestamp()
             own_id = f'{message.group_id}:id:{sent_id}' if sent_id else f'direct:{message.id}'
             archive_text = result['reply'] or (
@@ -639,14 +683,15 @@ class BotEngine:
             if result.get('private_reply') and message.user_id:
                 try:
                     private_key = ConversationRef('private', message.user_id).storage_key
-                    await self.qq.send(private_key, [{'type': 'text', 'data': {'text': result['private_reply']}}])
+                    if can_send(private_key):
+                        await adapter.send(private_key, [{'type': 'text', 'data': {'text': result['private_reply']}}])
                 except ChannelError:
                     pass
         except (ChannelError, TimeoutError, ValueError, TypeError, OSError) as exc:
             self.store.event('command', f'直通指令跳过：{str(exc)[:160]}', {'plugin_id': match['plugin_id']})
         finally:
-            if ack_msg_id and self.qq is not None and getattr(self.qq, 'connected', True):
-                delete_fn = getattr(self.qq, 'delete_msg', None)
+            if ack_msg_id and can_send(message.group_id):
+                delete_fn = getattr(adapter, 'delete_msg', None)
                 if callable(delete_fn):
                     with suppress(ChannelError):
                         await delete_fn(ack_msg_id)
@@ -850,33 +895,41 @@ class BotEngine:
     async def _receive(self):
         if not self.qq_allowed():
             return
+        adapter = self.qq
+        self._qq_verification_required = True
+        self._qq_verified_adapter = None
         try:
             try:
-                info = await self.qq.login_info()
+                info = await adapter.login_info()
             except ChannelError as error:
                 if not self.settings.snowluma_auto_connect or any(code in str(error) for code in ('401','403')):
                     raise
                 await self._qq_recovery.ensure(self.settings,allowed=self.qq_allowed)
                 if not self.qq_allowed():
                     return
-                info = await self.qq.login_info()
-            own_id = str(info.get("user_id", ""))
+                info = await adapter.login_info()
+            if adapter is not self.qq or not self.qq_allowed():
+                return
+            own_id = str(info.get("user_id") or "")
             if not own_id:
                 raise ChannelError("QQ login did not return an identity")
             if self.settings.self_id and self.settings.self_id != own_id:
                 self._qq_attention = True
                 raise ChannelError("QQ账号与配置的机器人账号不一致")
-            self.settings.self_id = own_id
-            if not self.qq_allowed():
-                return
+            if not self.settings.self_id:
+                self.settings.self_id = own_id
+                self._scope_services.clear()
             self._qq_error = None
             anchors = self._history_anchors()
             tasks = [asyncio.create_task(self._live_events()), asyncio.create_task(self._sync_history(anchors))]
+            self._qq_verified_adapter = adapter
             try:
                 done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                 for task in done:
                     task.result()
             finally:
+                if self._qq_verified_adapter is adapter:
+                    self._qq_verified_adapter = None
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
@@ -1770,7 +1823,8 @@ class BotEngine:
                 tool = await self.tools.invoke(name, {})
                 response_data = {'text':tool['message']}
             try:
-                batches = reply_batches(response_data,stickers,self.media,allow_empty=bool(already_sent))
+                batches = _physical_batches(reply_batches(
+                    response_data, stickers, self.media, allow_empty=bool(already_sent)))
             except (ValueError, TypeError) as exc:
                 remember_rejection(validation_detail(exc))
                 raise
@@ -1796,10 +1850,20 @@ class BotEngine:
                     now=self.clock().timestamp()),background=True)
             except Conflict:
                 self.store.event("memory", "感受记忆已变化，本次不重复增强", {"job_id":job["id"]})
+        await self._deliver_response(job['id'], payload)
+
+    async def _deliver_response(self, jid, payload):
+        # Include cached single drafts created before video delivery used children.
+        if 'response_batches' not in payload and any(s['type'] == 'video' for s in payload['segments']):
+            batches = _physical_batches([payload['segments']])
+            if len(batches) > 1:
+                payload.update(segments=batches[0], response_batches=batches)
+                self.queue.payload(jid, payload)
+        now = self.clock().timestamp()
         if 'response_batches' in payload:
-            await self.coordinator.continue_response(job['id'],now=self.clock().timestamp())
+            await self.coordinator.continue_response(jid, now=now)
         else:
-            await self.coordinator.send(job["id"], payload["segments"], now=self.clock().timestamp())
+            await self.coordinator.send(jid, payload['segments'], now=now)
 
     async def _capture_chat_mood(self, job, memory, response, messages, model):
         if memory.schema_version()!=2 or response.get('mood') is None:
@@ -1891,6 +1955,9 @@ class BotEngine:
             return
         if payload.get('tool_ack') and not payload.get('tool_ack_done'):
             await self._tool_acknowledgement(job)
+            return
+        if 'response_batches' in payload:
+            await self.coordinator.continue_response(job['id'], now=self.clock().timestamp())
             return
         history = payload.get('tool_history', [])
         current_stamp = self.draft_fingerprint()
@@ -2040,10 +2107,14 @@ class BotEngine:
             text = decision.get("text", "")
             if not isinstance(text, str) or not text.strip():
                 raise ValueError("tool reply requires chat text")
-            payload["segments"] = [{"type":"text", "data":{"text":text.strip()}}, *images, *videos]
+            batches = _physical_batches([[{"type": "text", "data": {"text": text.strip()}},
+                                          *images, *videos]])
+            payload["segments"] = batches[0]
+            if len(batches) > 1:
+                payload["response_batches"] = batches
             payload["persona_hash"] = persona_hash
             self.queue.payload(job["id"], payload)
-        await self.coordinator.send(job["id"], payload["segments"], now=self.clock().timestamp())
+        await self._deliver_response(job['id'], payload)
 
     async def _tool_acknowledgement(self, job):
         """Reuse durable multipart delivery without completing the tool's root job."""
@@ -2795,13 +2866,14 @@ class BotEngine:
                 self._prepare_queued_memory(key, payload), name='bot-memory-prefetch')
             next_memory['_prefetched'] = self._memory_prefetch
 
-        while not self._stopping:
+        async def iteration():
+            nonlocal next_kind, next_memory, fresh_streak
             if (not self.settings.ready or not self.settings.runtime_enabled
                 or self.configuration_changed.is_set()):
                 permitted=[]
             else:
                 permitted=list(kinds) if self.allowed() else []
-                if not self.qq_allowed():
+                if not self._qq_send_allowed():
                     permitted=[kind for kind in permitted if kind not in {"scan", "reply", "tool", "forward", "forward-images", "sticker"}]
                 if "learning" in permitted and not self.learning_allowed():
                     permitted = [kind for kind in permitted if kind != "learning"]
@@ -2841,7 +2913,7 @@ class BotEngine:
                     except Exception as exc:  # noqa: BLE001 -- selection has a durable five-minute backoff
                         self.store.event("learning", "资料选择等待恢复", {"error_type":type(exc).__name__})
                 await asyncio.sleep(0.3)
-                continue
+                return
             try:
                 await self.process(job)
             except asyncio.CancelledError:
@@ -2919,6 +2991,16 @@ class BotEngine:
                         self._memory_prefetch = None
                 # Expired/cached jobs may complete without awaiting any I/O.
                 await asyncio.sleep(0)
+
+        while not self._stopping:
+            try:
+                await iteration()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # SQLite may be unavailable here, including for the event log itself.
+                logging.getLogger(__name__).exception("Worker %s failed, retrying", kinds)
+                await asyncio.sleep(1)
 
     async def _index_loop(self):
         while not self._stopping:

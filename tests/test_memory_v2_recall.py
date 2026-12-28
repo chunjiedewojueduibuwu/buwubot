@@ -10,6 +10,22 @@ from buwubot.models import Completion
 DAY=86400
 
 
+async def test_auto_discovered_self_id_allows_v2_retrieval(tmp_path, monkeypatch):
+    store, memory, _, original, _ = await remembered(tmp_path, monkeypatch)
+    try:
+        cfg, revision = store.settings()
+        cfg.self_id = ""
+        store.save_settings(cfg, revision)
+        assert memory.settings.self_id == "11"
+        items = await memory.retrieve("服务的访问范围", subjects=["22"])
+        assert original in {item["id"] for item in items}
+        cfg.self_id = "99"
+        store.save_settings(cfg, store.settings()[1])
+        assert await memory.retrieve("服务的访问范围", subjects=["22"]) == []
+    finally:
+        store.close()
+
+
 @pytest.mark.parametrize('kind', ['empty', 'deleted', 'other_persona', 'core'])
 async def test_empty_retrievable_scope_avoids_model_roundtrips(tmp_path, kind):
     from buwubot.memory import core_scope

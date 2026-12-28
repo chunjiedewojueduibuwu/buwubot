@@ -228,9 +228,17 @@ class Settings(BaseModel):
     def enabled_groups(self) -> list[str]:
         return list(dict.fromkeys([*([self.group_id] if self.group_id else []), *self.group_ids]))
 
+    @model_validator(mode="after")
+    def separate_owner_authorization(self):
+        if self.owner_id in self.private_ids:
+            self.private_ids.remove(self.owner_id)
+        return self
+
     @property
     def conversation_keys(self) -> list[str]:
-        private = [*([self.owner_id] if self.owner_private_enabled and self.owner_id else []), *self.private_ids]
+        private = [target for target in self.private_ids if target != self.owner_id]
+        if self.owner_private_enabled and self.owner_id:
+            private.insert(0, self.owner_id)
         return [*self.enabled_groups, *("private:" + target for target in dict.fromkeys(private))]
 
     def allows_conversation(self, key: str) -> bool:

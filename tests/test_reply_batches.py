@@ -5,6 +5,8 @@ from zoneinfo import ZoneInfo
 import pytest
 from test_engine import build
 
+from buwubot.channels import ChannelError, SendUncertain
+from buwubot.coordinator import MAX_JOB_RETRIES
 from buwubot.models import Completion
 
 
@@ -33,6 +35,111 @@ def setup_reply(tmp_path):
     engine.models = models
     engine.memory.models = models
     return store, engine, qq, jid, models
+
+
+async def test_exhausted_delivery_stops_parent_and_cannot_restart(tmp_path):
+    store, engine, qq, jid, _ = setup_reply(tmp_path)
+    attempts = []
+
+    async def offline(*args):
+        attempts.append(args)
+        raise ChannelError("offline")
+
+    qq.send = offline
+    try:
+        await engine.process(engine.queue.get(jid))
+        parent = engine.queue.get(jid)
+        cid = parent["payload"]["delivery_job_id"]
+        child = engine.queue.get(cid)
+        engine.queue.payload(cid, child["payload"] | {"failure_count": MAX_JOB_RETRIES})
+        now = child["next_attempt"] + 1
+        await engine.coordinator.continue_response(jid, now=now)
+        assert engine.queue.get(cid)["state"] == "failed_review"
+        assert engine.queue.get(jid)["state"] == "failed_review"
+        await engine.coordinator.send(cid, child["payload"]["segments"], now=now)
+        assert len(attempts) == 2
+        assert engine.queue.get(cid)["state"] == "failed_review"
+        # Simulate recovery after the child failed but before the root was updated.
+        with store.transaction() as db:
+            db.execute("UPDATE jobs SET state='pending' WHERE id=?", (jid,))
+        await engine.coordinator.continue_response(jid, now=now)
+        assert engine.queue.get(jid)["state"] == "failed_review"
+        assert len(attempts) == 2
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("kind", ["reply", "tool"])
+async def test_video_retry_and_reconciliation_do_not_repeat_text(tmp_path, kind):
+    factory = queued_ack if kind == "tool" else setup_reply
+    store, engine, qq, jid, _ = factory(tmp_path)
+    engine.media.path = lambda asset: tmp_path / asset
+    body = [{"type": "text", "data": {"text": "当前设定的回应"}},
+            {"type": "image", "data": {"file": (tmp_path / "a").as_uri()}}]
+    first = {"type": "video", "data": {"file": (tmp_path / "b").as_uri()}}
+    second = {"type": "video", "data": {"file": (tmp_path / "c").as_uri()}}
+
+    async def send(group, parts, reply):
+        qq.sent.append((parts, reply))
+        if parts == [first] and len(qq.sent) == 2:
+            raise ChannelError("offline")
+        if parts == [second]:
+            raise SendUncertain("lost receipt")
+        return str(len(qq.sent))
+
+    async def history(group):
+        return [{"message_id": 42, "user_id": 11, "time": engine.clock().timestamp(),
+                 "message": [second]}]
+
+    qq.send, qq.history = send, history
+    try:
+        payload = engine.queue.get(jid)["payload"]
+        if kind == "tool":
+            payload.update(tool_ack_done=True, tool_result={
+                "state": "succeeded", "images": ["a"], "videos": ["b", "c"]})
+        else:
+            payload.update(segments=[*body, first, second], persona_hash=engine.draft_fingerprint())
+        engine.queue.payload(jid, payload)
+        await engine.process(engine.queue.get(jid))
+        await engine.process(engine.queue.get(jid))
+        parent = engine.queue.get(jid)
+        assert parent["state"] == "retry_wait"
+        engine.clock = lambda: datetime.fromtimestamp(parent["next_attempt"] + 1, ZoneInfo("Asia/Shanghai"))
+        for _ in range(3):
+            await engine.process(engine.queue.get(jid))
+        assert qq.sent == [(body, "100"), ([first], None), ([first], None), ([second], None)]
+        assert engine.queue.get(jid)["state"] == "succeeded"
+        rows = store.rows("SELECT qq_message_id FROM outgoing WHERE status='sent'")
+        assert {row["qq_message_id"] for row in rows} == {"1", "3", "42"}
+    finally:
+        store.close()
+
+
+async def test_qq_send_requires_matching_live_login(tmp_path):
+    import asyncio
+
+    store, engine, qq, jid, _ = setup_reply(tmp_path)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def login():
+        entered.set()
+        await release.wait()
+        return {"user_id": 99}
+
+    qq.login_info = login
+    reader = asyncio.create_task(engine._receive())
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        await engine.process(engine.queue.get(jid))
+        release.set()
+        await reader
+        assert engine._qq_attention and engine._qq_verified_adapter is None
+        await engine.process(engine.queue.get(jid))
+        assert not qq.sent and not store.rows("SELECT * FROM outgoing")
+    finally:
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
+        store.close()
 
 
 async def test_two_short_messages_have_distinct_real_receipts_and_original_native_quote(tmp_path):
@@ -146,7 +253,6 @@ async def test_ack_receipt_survives_crash_before_ack_done_checkpoint(tmp_path,co
 
 
 async def test_ack_send_failure_waits_before_any_tool_invocation(tmp_path):
-    from buwubot.channels import ChannelError
     store, engine, qq, jid, calls = queued_ack(tmp_path)
     send = qq.send
     async def fail(*args):
@@ -181,7 +287,6 @@ async def test_unsent_ack_redecides_after_core_change_without_old_prefix(tmp_pat
 
 @pytest.mark.parametrize('confirmed',[False,True])
 async def test_uncertain_ack_is_never_resent_and_does_not_discard_tool_work(tmp_path,confirmed):
-    from buwubot.channels import SendUncertain
     store, engine, qq, jid, calls = queued_ack(tmp_path)
     send = qq.send
     async def ambiguous(group,parts,reply):
@@ -264,7 +369,6 @@ async def test_partial_core_change_regenerates_tail_with_confirmed_prefix(tmp_pa
 
 
 async def test_explicit_part_failure_keeps_backoff_then_retries_without_replaying_prefix(tmp_path):
-    from buwubot.channels import ChannelError
     store, engine, qq, jid, _models = setup_reply(tmp_path)
     send = qq.send
     async def offline(*args):
@@ -290,7 +394,6 @@ async def test_explicit_part_failure_keeps_backoff_then_retries_without_replayin
 
 @pytest.mark.parametrize('confirmed',[True,False])
 async def test_uncertain_first_part_is_checked_before_any_tail(tmp_path,confirmed):
-    from buwubot.channels import SendUncertain
     store, engine, qq, jid, _models = setup_reply(tmp_path)
     normal = qq.send
     async def uncertain(group,parts,reply):

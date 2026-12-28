@@ -136,7 +136,7 @@ function conversationChoices(includePublic = false) {
   const groups = [...new Set([cfg.group_id, ...cfg.group_ids].filter(Boolean))];
   const choices = [["all", "全部会话"], ...groups.map(id => ["group:" + id, "群 " + id])];
   if (cfg.owner_private_enabled && cfg.owner_id) choices.push(["private:" + cfg.owner_id, "主号私聊 " + cfg.owner_id]);
-  for (const id of cfg.private_ids || []) if (!choices.some(([key]) => key === "private:" + id)) choices.push(["private:" + id, "私聊 " + id]);
+  for (const id of cfg.private_ids || []) if (id !== cfg.owner_id) choices.push(["private:" + id, "私聊 " + id]);
   if (includePublic) choices.push(["knowledge:public", "公开学习知识"]);
   if (!choices.some(([id]) => id === scopes[page])) scopes[page] = "all";
   return choices;
@@ -325,6 +325,11 @@ function confirmDialog(title, message, confirmLabel = "确认") {
 }
 async function saveConfig(changes, revision = config.revision, confirmEvictions = false, evictionPreview = null, path = "config") {
   const seq = navSeq;
+  if ("owner_id" in changes || "owner_private_enabled" in changes || "private_ids" in changes) {
+    const owner = changes.owner_id ?? config.settings.owner_id;
+    const ids = changes.private_ids ?? config.settings.private_ids ?? [];
+    if (ids.includes(owner)) changes = {...changes, private_ids:ids.filter(id => id !== owner)};
+  }
   try {
     const saved = await api(path, "PATCH", {revision, changes, confirm_evictions:confirmEvictions, eviction_preview:evictionPreview});
     if (seq !== navSeq) return;
@@ -972,10 +977,12 @@ async function renderMemories(seq, nextOffset) {
         h("p",{class:"hint"},`关联时版本：${link.source_revision} / ${link.target_revision}；原记忆修改后自动失效`)))):null,
     h("div",{class:"item-actions"},button("编辑",()=>showEditor("编辑记忆",[
       editorField("content","记忆内容",item.content,"textarea"), editorField("tags","标签",item.tags.join("，")),
-      h("label",{class:"field"},"层级",h("select",{name:"tier"},(item.tier==="core"?["core"]:factualLayers).map(value=>h("option",{value,selected:value===item.tier},textLabel(value))))),
+      ...(item.tier==="feeling"?[]:[h("label",{class:"field"},"层级",h("select",{name:"tier"},
+        (item.tier==="core"?["core"]:factualLayers).map(value=>h("option",{value,selected:value===item.tier},textLabel(value)))))]),
       ...(item.dynamics_version===2?[fractionField("significance","初始意义强度（0至1）",item.initial_meaning_strength)]:[])],
       form=>{
-        const changes={revision:item.revision,content:form.get("content"),tier:form.get("tier"),tags:String(form.get("tags")).split(/[,，]/).map(x=>x.trim()).filter(Boolean)};
+        const changes={revision:item.revision,content:form.get("content"),tags:String(form.get("tags")).split(/[,，]/).map(x=>x.trim()).filter(Boolean)};
+        if(form.has("tier"))changes.tier=form.get("tier");
         if(form.has("significance") && Number(form.get("significance"))!==item.initial_meaning_strength)changes.significance=Number(form.get("significance"));
         return api("memories/"+item.id,"PATCH",changes);
       })),

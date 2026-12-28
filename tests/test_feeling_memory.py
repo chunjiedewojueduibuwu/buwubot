@@ -34,8 +34,12 @@ def test_feeling_admin_lifecycle_and_role_isolation(tmp_path):
         assert item["persona_id"] == "assistant" and not item["subject_id"]
         assert client.get("/api/memories?tier=feeling").json()["total"] == 1
         assert client.post("/api/memories",json=body|{"role_memory":False}).status_code == 422
-        r=client.patch("/api/memories/"+item["id"],json={"revision":1,"content":"心情已经平静","tier":"feeling"})
+        edit = {"revision": 1, "content": "心情已经平静"}
+        url = "/api/memories/" + item["id"]
+        assert client.patch(url, json=edit | {"tier": "recent"}).status_code == 422
+        r = client.patch(url, json=edit)
         assert r.status_code == 200, r.text
+        assert r.json()["tier"] == "feeling"
         other=client.post("/api/personas",json={"id":"other","name":"其他角色","persona":"其他设定","aliases":[]}).json()
         original=next(x for x in client.get("/api/personas").json()["items"] if x["id"] == "assistant")
         cfg=client.post("/api/personas/other/switch",json={"revision":cfg["revision"],"persona_revision":other["revision"]}).json()

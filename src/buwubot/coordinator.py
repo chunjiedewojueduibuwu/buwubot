@@ -20,6 +20,10 @@ GATEWAY_FAILURES = ('模型认证或配置需要修复', 'gateway HTTP 401', 'ga
 MAX_JOB_RETRIES = 8
 
 
+def delivery_terminal(state: str) -> bool:
+    return state in {"failed_review", "succeeded"} or state.startswith("skipped_")
+
+
 def job_failures(payload):
     return (payload.get('failure_count', 0) + payload.get('memory_review_corrections', 0)
             + payload.get('correction_attempts', 0))
@@ -358,20 +362,24 @@ class Coordinator:
         """One durable child per opportunity; existing send/reconcile remains the only boundary."""
         async with self.lock:
             root = self.queue.get(jid)
-            if not root or root['state']=='succeeded' or root['state'].startswith('skipped_'):
+            if not root or delivery_terminal(root['state']):
                 return True
             payload = root['payload']
             if 'response_batches' not in payload:
                 return False
+            child = self.queue.get(payload.get('delivery_job_id',''))
+            if child and child['state'] == 'failed_review':
+                self.queue.defer(jid, child['last_error'] or '分条回复重试耗尽', now=now,
+                                 review_only=True, count_failure=False)
+                return True
             if self.refresh_ambient(root):
                 return False
             if not self.allowed() or not self.send_allowed(payload.get('group_id')):
                 self.queue.finish(jid,'pending')
                 return True
-            child = self.queue.get(payload.get('delivery_job_id',''))
             record = self.store.rows('SELECT status FROM outgoing WHERE job_id=?',(child['id'],)) if child else []
             ambiguous = bool(record and record[0]['status'] in {'inflight','uncertain'})
-            terminal = bool(child and (child['state']=='succeeded' or child['state'].startswith('skipped_')))
+            terminal = bool(child and delivery_terminal(child['state']))
             if (not ambiguous and not terminal and self.draft_fingerprint
                     and payload.get('persona_hash') != self.draft_fingerprint()):
                 if child:
@@ -394,7 +402,8 @@ class Coordinator:
                     cid = self.queue.enqueue('delivery',draft,
                         dedupe_key=f"delivery:{jid}:{payload.get('delivery_serial',0)}",
                         priority=root['priority'],source_time=root['source_time'])
-                    self.queue.finish(cid,'held')
+                    if self.queue.get(cid)['state'] == 'pending':
+                        self.queue.finish(cid,'held')
                     payload['delivery_job_id'] = cid
                     self.queue.payload(jid,payload)
                 child = self.queue.get(cid)
@@ -423,6 +432,9 @@ class Coordinator:
                     self.queue.finish(jid,'pending',ready_at=now+0.5)
             elif child['state'].startswith('skipped_'):
                 self.queue.finish(jid,child['state'])
+            elif child['state'] == 'failed_review':
+                self.queue.defer(jid, child['last_error'] or '分条回复重试耗尽', now=now,
+                                 review_only=True, count_failure=False)
             elif child['state']=='needs_attention':
                 self.queue.defer(jid,child['last_error'] or '分条回复等待处理',now=now,needs_attention=True)
             else:
@@ -435,7 +447,7 @@ class Coordinator:
         now = now if now is not None else time.time()
         async with self.lock:
             job = self.queue.get(jid)
-            if not job or job['state']=='succeeded' or job['state'].startswith('skipped_'):
+            if not job or delivery_terminal(job['state']):
                 return
             if greeting or job["kind"] == "greeting":
                 self.queue.finish(jid, "skipped_expired")
@@ -459,7 +471,7 @@ class Coordinator:
             payload = job["payload"]
             if job['kind']=='delivery':
                 parent = self.queue.get(payload.get('delivery_parent',''))
-                if (not parent or parent['state']=='succeeded' or parent['state'].startswith('skipped_')
+                if (not parent or delivery_terminal(parent['state'])
                         or parent['payload'].get('delivery_job_id') != jid):
                     self.queue.finish(jid,'skipped_expired')
                     return
@@ -510,13 +522,20 @@ class Coordinator:
                 self.queue.finish(jid, "pending")
                 self.store.event("draft", "核心设定已更新，待发内容重新生成", {"job_id":jid})
                 return
+            # QQ sends a standalone video without a quote, even for a targeted reply.
+            if len(segments) == 1 and segments[0].get("type") == "video":
+                reply_id = None
             with self.store.transaction() as db:
+                updated = db.execute(
+                    "UPDATE jobs SET state='running',attempts=attempts+? WHERE id=? "
+                    "AND state NOT IN ('failed_review','succeeded') AND state NOT GLOB 'skipped_*'",
+                    (1 if job["kind"] == "delivery" else 0, jid))
+                if not updated.rowcount:
+                    return
                 db.execute("INSERT INTO outgoing VALUES(?,?,?,?,?,'inflight',NULL) "
                            "ON CONFLICT(job_id) DO UPDATE SET segments=excluded.segments,"
                            "reply_id=excluded.reply_id,started_at=excluded.started_at,status='inflight'",
                            (jid, group, reply_id, json.dumps(segments, ensure_ascii=False), now))
-                db.execute("UPDATE jobs SET state='running',attempts=attempts+? WHERE id=?",
-                           (1 if job["kind"]=="delivery" else 0,jid))
             try:
                 result = await self.qq.send(group, segments, reply_id)
             except SendUncertain:

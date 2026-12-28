@@ -96,6 +96,10 @@ class Store:
             self.connection.execute(f"SAVEPOINT {savepoint}" if savepoint else "BEGIN IMMEDIATE")
             try:
                 yield self.connection
+                if savepoint:
+                    self.connection.execute(f"RELEASE {savepoint}")
+                else:
+                    self.connection.commit()
             except BaseException:
                 if savepoint:
                     self.connection.execute(f"ROLLBACK TO {savepoint}")
@@ -103,11 +107,6 @@ class Store:
                 else:
                     self.connection.rollback()
                 raise
-            else:
-                if savepoint:
-                    self.connection.execute(f"RELEASE {savepoint}")
-                else:
-                    self.connection.commit()
 
     def get_state(self, key: str, default=None):
         with self._lock:

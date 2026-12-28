@@ -61,9 +61,10 @@ def _local_worker(pipe, settings: dict, cache: str):
         pipe.send({"ready": True,"device":str(next(model.parameters()).device),
                    "cuda_build":torch.version.cuda,"threads":torch.get_num_threads()})
         while True:
-            text = pipe.recv()
-            if text is None:
+            request = pipe.recv()
+            if request is None:
                 break
+            request_id, text = request
             ids = model.tokenizer.encode(text, add_special_tokens=False)
             window = min(510, model.max_seq_length - 2)
             stride = max(1, window - 64)
@@ -71,7 +72,7 @@ def _local_worker(pipe, settings: dict, cache: str):
                       for i in range(0, max(1, len(ids)), stride)]
             vectors = model.encode(chunks, batch_size=settings["local_batch_size"],
                                    normalize_embeddings=True, show_progress_bar=False).tolist()
-            pipe.send({"vector": normalized_average(vectors)})
+            pipe.send({"request_id": request_id, "vector": normalized_average(vectors)})
     except (EOFError, BrokenPipeError):
         pass
     except Exception as exc:  # noqa: BLE001 -- child boundary reports failures to its parent
@@ -91,6 +92,7 @@ class LocalEncoder:
         self.pipe = None
         self.details = {}
         self._lock = threading.Lock()
+        self._request_id = 0
 
     def start(self):
         context = multiprocessing.get_context("spawn")
@@ -116,13 +118,17 @@ class LocalEncoder:
         with self._lock:
             if not self.process or not self.process.is_alive():
                 raise RuntimeError("本地模型已关闭")
-            self.pipe.send(text)
-            if not self.pipe.poll(60):
-                raise TimeoutError("本地检索超时")
-            result = self.pipe.recv()
-            if "vector" not in result:
-                raise RuntimeError(result.get("error", "本地检索失败"))
-            return result["vector"]
+            self._request_id += 1
+            self.pipe.send((self._request_id, text))
+            deadline = time.monotonic() + 60
+            while (remaining := deadline - time.monotonic()) > 0 and self.pipe.poll(remaining):
+                result = self.pipe.recv()
+                if "vector" not in result:
+                    raise RuntimeError(result.get("error", "本地检索失败"))
+                # A previous request may have timed out while the worker was still encoding.
+                if result.get("request_id") == self._request_id:
+                    return result["vector"]
+            raise TimeoutError("本地检索超时")
 
     def close(self):
         if self.process:

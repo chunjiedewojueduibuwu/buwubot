@@ -700,7 +700,6 @@ def register_admin(app: FastAPI):
             core_scope(settings.persona_id) if tier == 'core' else
             scope_key(state, conversation_id, allow_public=True)
         ]
-        selected = scopes[0] if scopes else ""
         if tier in {'context', 'recent_batches'}:
             target_scopes = all_scopes(state) if is_all else scopes
             keyword = query.casefold()
@@ -723,9 +722,16 @@ def register_admin(app: FastAPI):
             items.sort(key=lambda x: x.get('time') or x.get('created_at') or 0, reverse=True)
             return {'items':items[offset:offset + limit], 'total':len(items),
                     'core':settings.persona, 'config_revision':revision}
-        memory, _ = scoped_services(state, selected, allow_public=True, allow_core=True)
-        consolidation = MemoryConsolidation(memory)
+        services = {}
+
+        def for_scope(scope):
+            if scope not in services:
+                memory, _ = scoped_services(state, scope, allow_public=True, allow_core=True)
+                services[scope] = memory, MemoryConsolidation(memory)
+            return services[scope]
+
         def view(item):
+            memory, consolidation = for_scope(item["group_id"])
             reading=memory.with_reading_policy(item)
             return (reading | memory.lifecycle.observation(item,reading,memory.settings.memory_policies)
                     | {'relations': consolidation.relations(item['id'])}
@@ -736,12 +742,13 @@ def register_admin(app: FastAPI):
             for scope in scopes:
                 if not scope:
                     continue
-                for x in memory.search_text(query, group_id=scope, limit=200):
-                    if x["id"] not in seen and (not tier or x["tier"] == tier) and (not subject or x["subject_id"] == subject):
+                memory, _ = for_scope(scope)
+                for x in memory.search_text(query, group_id=scope, tier=tier, subject=subject, limit=200):
+                    if x["id"] not in seen:
                         seen.add(x["id"])
-                        found.append(view(x))
+                        found.append(x)
             found.sort(key=lambda x: x.get("updated_at") or 0, reverse=True)
-            return {"items": found[offset:offset + limit], "total": len(found),
+            return {"items": [view(x) for x in found[offset:offset + limit]], "total": len(found),
                     "core": settings.persona, "config_revision": revision}
         if not scopes:
             return {"items": [], "total": 0, "core": settings.persona, "config_revision": revision}
@@ -754,7 +761,7 @@ def register_admin(app: FastAPI):
         rows = state.store.rows(f"SELECT * FROM memories WHERE {where} ORDER BY updated_at DESC "
                                 "LIMIT ? OFFSET ?", [*args, limit, offset])
         count = state.store.rows(f"SELECT count(*) n FROM memories WHERE {where}", args)[0]["n"]
-        return {"items": [view(memory.decode(row)) for row in rows], "total": count,
+        return {"items": [view(state.memory.decode(row)) for row in rows], "total": count,
                 "core": settings.persona, "config_revision": revision}
 
     @app.post("/api/memories")

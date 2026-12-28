@@ -424,7 +424,7 @@ class ModelClient:
                     protect_now |= bool(server_wait or quota)
                     retry_after = max(retry_after, server_wait,
                                       900 if quota else 60 if busy else 0)
-                    if busy:
+                    if busy or server_wait > 0:
                         cooling_models.add(model)
                     if preferred and shared_errors[-1]:
                         break

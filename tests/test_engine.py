@@ -198,6 +198,11 @@ async def test_live_events_during_history_and_delayed_history_without_reconnect(
     reader = asyncio.create_task(engine._receive())
     try:
         await asyncio.wait_for(live.wait(), 2)
+        assert engine._qq_verified_adapter is qq
+        assert engine.coordinator.send_allowed("123")
+        engine.coordinator.qq = QQFixture()
+        assert not engine.coordinator.send_allowed("123")
+        engine.coordinator.qq = qq
         assert engine.memory.archive.get('123:id:201')
         await asyncio.wait_for(repeated.wait(), 2)
         assert len(store.rows('SELECT id FROM messages')) == 201
@@ -205,6 +210,8 @@ async def test_live_events_during_history_and_delayed_history_without_reconnect(
     finally:
         reader.cancel()
         await asyncio.gather(reader, return_exceptions=True)
+        assert engine._qq_verified_adapter is None
+        assert not engine.coordinator.send_allowed("123")
         store.close()
 
 
@@ -248,6 +255,54 @@ def build(tmp_path, clock):
     engine.qq, engine.models = qq, models
     memory.models = models
     return store, engine, qq, models
+
+
+async def test_worker_survives_transient_claim_failure(tmp_path, monkeypatch):
+    import sqlite3
+
+    now = datetime(2026, 10, 21, 10, tzinfo=ZoneInfo("Asia/Shanghai"))
+    store, engine, _, _ = build(tmp_path, lambda: now)
+    calls = []
+
+    def claim(*args, **kwargs):
+        calls.append(kwargs["kinds"])
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(engine.queue, "claim", claim)
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(engine._worker(["memory"]), 3)
+        assert calls == [["memory"], ["memory"]]
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("change", ["adapter", "conversation"])
+async def test_direct_command_rechecks_destination_after_plugin(tmp_path, change):
+    from types import SimpleNamespace
+
+    now = datetime(2026, 10, 21, 10, tzinfo=ZoneInfo("Asia/Shanghai"))
+    store, engine, qq, _ = build(tmp_path, lambda: now)
+    replacement = QQFixture()
+    message = SimpleNamespace(group_id="123", text="roll", user_id="22", message_id="1",
+                              display_name="user", segments=[], id="123:id:1")
+
+    async def run(*args, **kwargs):
+        if change == "adapter":
+            engine.qq = replacement
+        else:
+            engine.settings.group_ids = ["456"]
+            engine.settings.group_id = "456"
+        return {"handled": True, "reply": "result"}
+
+    engine.skill_plugins = SimpleNamespace(run_command=run)
+    try:
+        await engine._run_direct_command(message, {"command": SimpleNamespace(), "plugin_id": "test"})
+        assert not qq.sent and not replacement.sent
+    finally:
+        store.close()
 
 
 async def test_pending_tool_reopens_and_sends_once_through_coordinator(tmp_path):
@@ -755,6 +810,8 @@ async def test_reconfigure_stops_old_workers_before_closing_clients_and_resizes_
 
     engine.models = OldModels()
     worker = asyncio.create_task(old_worker())
+    command = asyncio.create_task(asyncio.Event().wait())
+    engine._direct_command_tasks.add(command)
     engine._workers = [worker]
     await entered.wait()
     cfg, revision = store.settings()
@@ -768,6 +825,7 @@ async def test_reconfigure_stops_old_workers_before_closing_clients_and_resizes_
     engine.configuration_changed.set()
     await engine._configure()
     assert worker.cancelled()
+    assert command.cancelled() and not engine._direct_command_tasks
     assert len(engine._workers) == 10
     assert any(task.get_name() == 'bot-gateway-recovery' for task in engine._workers)
     assert sum(task.get_name()=="bot-learning" for task in engine._workers)==1
