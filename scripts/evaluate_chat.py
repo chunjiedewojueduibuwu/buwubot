@@ -64,18 +64,12 @@ class TimedClient(ModelClient):
     async def call(self, role, payload, **kwargs):
         start = time.perf_counter()
         record = {'role':role}
-        if role == 'auxiliary':
-            task = str(payload[0].get('content', ''))
-            record['stage'] = 'expression' if 'silence_reason' in task else 'scene'
         try:
             result = await super().call(role, payload, **kwargs)
             record.update(outcome='success', model=result.model)
             if role == 'chat' and isinstance(result.data, dict):
                 record['draft'] = {key:result.data[key] for key in ('text', 'texts', 'silence_reason', 'tool')
                                    if key in result.data}
-            if record.get('stage') == 'expression' and isinstance(result.data, dict):
-                record['review'] = {key:result.data[key] for key in ('texts', 'issues', 'silence_reason')
-                                    if key in result.data}
             return result
         except Exception as exc:
             record.update(outcome='failed', error_type=type(exc).__name__)
@@ -106,12 +100,12 @@ def snapshot(root):
     return current, core
 
 
-async def run_case(current, core, folder, case, scene):
+async def run_case(current, core, folder, case):
     cfg = Settings(runtime_enabled=True, qq_enabled=True, group_id='123', self_id='11', owner_id='22', persona=current.persona,
         persona_name=current.persona_name, persona_id=current.persona_id,
         workbuddy_key='isolated-placeholder', primary_model=current.primary_model,
         auxiliary_model=current.auxiliary_model, reviewer_model=current.reviewer_model,
-        scene_analysis_enabled=scene, routine_enabled=False, qq_ambient_reply_delay_seconds=0)
+        routine_enabled=False, qq_ambient_reply_delay_seconds=0)
     store = Store(folder / 'bot.db')
     _, revision = store.settings()
     store.save_settings(cfg, revision)
@@ -135,7 +129,7 @@ async def run_case(current, core, folder, case, scene):
         core_memory=lambda:core)
     engine.qq, engine.models, memory.models = transport, client, client
     start = time.perf_counter()
-    result = {'case':case['id'], 'scene_enabled':scene, 'expected':case['expect']}
+    result = {'case':case['id'], 'expected':case['expect']}
     try:
         if case.get('ordinary'):
             store.set_state('memory_schema_version', 2)
@@ -162,8 +156,8 @@ async def run_case(current, core, folder, case, scene):
         async with asyncio.timeout(240):
             await engine.process(engine.queue.get(jid))
             for _ in range(12):
-                jobs = store.rows("SELECT id FROM jobs WHERE kind IN ('reply','scene','tool') "
-                    "AND state IN ('pending','retry_wait') ORDER BY CASE kind WHEN 'scene' THEN 0 ELSE 1 END,created_at")
+                jobs = store.rows("SELECT id FROM jobs WHERE kind IN ('reply','tool') "
+                    "AND state IN ('pending','retry_wait') ORDER BY created_at")
                 if not jobs:
                     break
                 for row in jobs:
@@ -197,21 +191,20 @@ async def main(args):
     current, core = snapshot(args.source.resolve())
     selected = [case for case in CASES[:args.limit] if not args.cases or case['id'] in args.cases]
     for case in selected:
-        for scene in (False, True):
-            target = folder / f"{case['id']}-scene-{int(scene)}.json"
-            if target.exists():
-                saved = json.loads(target.read_text(encoding='utf-8'))
-                if saved.get('error_type'):
-                    print(json.dumps({'checkpoint':target.name, 'error_type':saved['error_type'],
-                        'action':'stopped at saved failure; retain evidence and use a new run directory'}), flush=True)
-                    return
-                continue
-            result = await run_case(current, core, target.with_suffix(''), case, scene)
-            target.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
-            print(json.dumps({'case':case['id'], 'scene':scene, 'seconds':result['seconds'],
-                'checks':result['checks'], 'error_type':result.get('error_type')}, ensure_ascii=True), flush=True)
-            if result.get('error_type'):
+        target = folder / f"{case['id']}.json"
+        if target.exists():
+            saved = json.loads(target.read_text(encoding='utf-8'))
+            if saved.get('error_type'):
+                print(json.dumps({'checkpoint':target.name, 'error_type':saved['error_type'],
+                    'action':'stopped at saved failure; retain evidence and use a new run directory'}), flush=True)
                 return
+            continue
+        result = await run_case(current, core, target.with_suffix(''), case)
+        target.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
+        print(json.dumps({'case':case['id'], 'seconds':result['seconds'],
+            'checks':result['checks'], 'error_type':result.get('error_type')}, ensure_ascii=True), flush=True)
+        if result.get('error_type'):
+            return
 
 
 if __name__ == '__main__':

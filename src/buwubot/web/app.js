@@ -690,7 +690,7 @@ async function loadConfig(mode, seq) {
         field("primary_model","默认主模型","text"),
         field("chat_gateway_model","聊天模型（逗号分隔，按顺序回退）","text"),
         field("auxiliary_model","后台辅助模型"),
-        field("scene_analysis_enabled","辅助场景分析与表达复核","checkbox","默认关闭。开启后会额外调用模型，增加响应时间和调用费用。"),field("reviewer_model","独立复核模型"),
+        field("reviewer_model","独立复核模型"),
         field("model_timeout_seconds","模型单次超时（秒）","number")]),
       configSection("本体运行与心跳", "", [
         field("runtime_enabled","允许运行","checkbox"),

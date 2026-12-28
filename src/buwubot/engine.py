@@ -66,19 +66,11 @@ from .qq_operations import SCHEMA as QQ_OPERATION_SCHEMA
 from .qq_operations import QQOperations
 from .qq_recovery import SnowLumaRecovery
 from .replies import reply_batches
-from .scene_analysis import (
-    EXPRESSION_PROMPT,
-    SCENE_PROMPT,
-    analyze_scene,
-    clean_reply_texts,
-    review_reply,
-)
 from .schedule import SHANGHAI, Schedule
 from .sticker_classification import ADOPTION_PROMPT, StickerAssessment, adoption_actions, classify
 from .sticker_classification import POLICY_VERSION as STICKER_POLICY_VERSION
 from .store import Conflict
 
-SCENE_WAIT_SECONDS = 20
 CONSOLIDATION_CHECK_SECONDS = 15 * 60
 MAX_MEMORY_CONTENT_CORRECTIONS = 3
 HELP_PRIORITY, DIRECT_CHAT_PRIORITY, CHAT_PRIORITY, BACKGROUND_PRIORITY = range(4)
@@ -276,7 +268,7 @@ class BotEngine:
             'quoted-media-context-v2-forward-batches',
             [settings.chat_gateway_url, settings.chat_models],
             PLAN_PROMPT, REPLY_PROMPT, TOOL_REPLY_PROMPT,
-            REPLY_STYLE_TASKS, SCENE_PROMPT, EXPRESSION_PROMPT],
+            REPLY_STYLE_TASKS],
             ensure_ascii=False).encode()).hexdigest()
 
     async def start(self):
@@ -361,8 +353,6 @@ class BotEngine:
         self._workers.append(asyncio.create_task(self._worker(['memory']), name='bot-memory'))
         self._workers.append(asyncio.create_task(self._worker(['forward','forward-images']), name='bot-qq-read'))
         self._workers.append(asyncio.create_task(self._worker(['sticker']), name='bot-stickers'))
-        if self.settings.scene_analysis_enabled:
-            self._workers.append(asyncio.create_task(self._worker(['scene']), name='bot-scene'))
         self._workers.append(asyncio.create_task(self._worker(['learning', 'consolidate', 'initiative']), name='bot-learning'))
 
     def enqueue_sticker_reviews(self):
@@ -1443,7 +1433,7 @@ class BotEngine:
                 self.queue.defer(jid, "QQ 聊天已停用，等待重新启用", now=self.clock().timestamp(),
                                  retry_after=300, count_failure=False)
             return
-        if not self.channel_allowed(key) and job["kind"] in {"scan", "reply", "tool", "forward", "forward-images", "sticker", "scene"}:
+        if not self.channel_allowed(key) and job["kind"] in {"scan", "reply", "tool", "forward", "forward-images", "sticker"}:
             raise WorkPaused("QQ 当前暂停收发，任务保留至恢复后处理")
         if job["kind"] == "learning":
             await self.learning.step(payload["item_id"], job_id=jid)
@@ -1526,8 +1516,6 @@ class BotEngine:
             self.store.event("decision",payload.get("decision_reason","已判断本批回复话题"),
                              {"source_message_ids": [m.id for m in messages]})
             self.queue.finish(jid)
-        elif job["kind"] == "scene":
-            await self._scene_job(job)
         elif job["kind"] == "reply":
             await self._reply(job, memory, stickers)
         elif job['kind'] == 'initiative':
@@ -1546,184 +1534,6 @@ class BotEngine:
             await self._sticker_job(job,stickers)
         elif job["kind"] == "tool":
             await self._tool_job(job)
-
-    def scene_material(self, job, packet, *, stage='scene'):
-        from .scene_analysis import casual_too_long
-        if not self.settings.scene_analysis_enabled and not (stage=='expression' and casual_too_long(packet)):
-            return {}
-        scope = job['payload'].get('group_id',self.settings.group_id)
-        order = self.memory.archive.incoming_order(scope,self.settings.self_id)
-        ambient = (stage == 'expression' and job['kind']=='reply'
-                   and job['payload'].get('ambient_participation',False))
-        # The preliminary analysis describes the same target. Expression review uses the live context.
-        fingerprint_packet = packet if ambient else {key:value for key,value in packet.items() if key!='recent_chat'}
-        stamp = hashlib.sha256(json.dumps([stage,self.draft_fingerprint(), fingerprint_packet, order if ambient else None],
-            sort_keys=True,ensure_ascii=False).encode()).hexdigest()
-        scene_id = self.queue.enqueue('scene',{'group_id':scope,'persona_id':self.settings.persona_id,
-            'parent_id':job['id'],'stamp':stamp,'packet':packet,'stage':stage,
-            'incoming_order':order,'ambient_participation':ambient,
-            'persona_hash':self.draft_fingerprint()},dedupe_key='scene:'+job['id']+':'+stamp,
-            priority=job['priority'],source_time=job['source_time'])
-        self.queue.promote(scene_id, job['priority'])
-        scene = self.queue.get(scene_id)
-        optional = stage == 'scene' or (not packet.get('allow_silence') and not casual_too_long(packet))
-        if scene['state'] == 'succeeded':
-            return scene['payload']['result']
-        if scene['state'] == 'skipped_ineligible':
-            self._close_filtered_job(job, scene['payload']['audit_closure'])
-            return None
-        if optional and (self.clock().timestamp() >= scene['created_at'] + SCENE_WAIT_SECONDS
-                         or scene['state'] == 'failed_review'
-                         or (scene['last_error'] or '').startswith('gateway HTTP ')):
-            return {} if stage == 'scene' else {'texts': clean_reply_texts(packet, packet['texts'])}
-        if scene['state'] == 'failed_review':
-            self.queue.defer(job['id'], '表达审核已停止：' + (scene['last_error'] or '达到重试上限'),
-                             now=self.clock().timestamp(), review_only=True, count_failure=False)
-            return None
-        if scene['state'] == 'skipped_expired':
-            self.queue.finish(scene_id, 'pending', ready_at=0)
-            scene = self.queue.get(scene_id)
-        with self.store.transaction() as db:
-            db.execute("UPDATE jobs SET state='skipped_expired',last_error=NULL,updated_at=? "
-                "WHERE kind='scene' AND json_extract(payload,'$.parent_id')=? "
-                "AND json_extract(payload,'$.stage')=? AND id<>? "
-                "AND state IN ('pending','retry_wait','needs_attention')",
-                (self.clock().timestamp(), job['id'], stage, scene_id))
-        if scene['state']=='needs_attention':
-            self.queue.payload(job['id'],job['payload']|{'waiting_scene_id':scene_id})
-            self.queue.defer(job['id'],'场景分析需检查，请处理关联场景任务',
-                now=self.clock().timestamp(),needs_attention=True)
-            return None
-        self.queue.finish(job['id'],'pending',ready_at=self.clock().timestamp()+1)
-        return None
-
-    def _finish_scene(self, job, state='succeeded'):
-        with self.store.transaction() as db:
-            self.queue.finish(job['id'],state)
-            db.execute("UPDATE jobs SET state='pending',next_attempt=0,last_error=NULL "
-                "WHERE id=? AND state='needs_attention' "
-                "AND json_extract(payload,'$.waiting_scene_id')=?",
-                (job['payload']['parent_id'],job['id']))
-
-    async def _scene_job(self, job):
-        payload=job['payload']
-        from .scene_analysis import casual_too_long
-        required_shortening=payload.get('stage')=='expression' and casual_too_long(payload['packet'])
-        if not self.settings.scene_analysis_enabled and not required_shortening:
-            self._finish_scene(job,'skipped_expired')
-            return
-        if not self.allowed() or not self.channel_allowed(payload['group_id']):
-            raise WorkPaused('场景分析等待允许运行')
-        parent=self.queue.get(payload['parent_id'])
-        if not parent or parent['state']=='succeeded' or parent['state'].startswith('skipped_'):
-            self._finish_scene(job,'skipped_expired')
-            return
-        stage=payload.get('stage','scene')
-        if stage not in {'scene','expression'}:
-            raise ValueError('unknown auxiliary scene stage')
-        optional = stage == 'scene' or (not payload['packet'].get('allow_silence') and not required_shortening)
-        remaining = job['created_at'] + SCENE_WAIT_SECONDS - self.clock().timestamp()
-        if optional and remaining <= 0:
-            self._finish_scene(job, 'skipped_expired')
-            return
-        if (payload['persona_hash'] != self.draft_fingerprint()
-                or (stage == 'expression' and payload.get('ambient_participation', False)
-                    and payload['incoming_order'] != self.memory.archive.incoming_order(
-                        payload['group_id'], self.settings.self_id))):
-            self._finish_scene(job, 'skipped_expired')
-            return
-        analyze = analyze_scene if stage == 'scene' else review_reply
-        packet = payload['packet']
-        if payload.get('validation_feedback'):
-            packet = packet | {'validation_feedback':payload['validation_feedback']}
-        try:
-            async with asyncio.timeout(remaining if optional else None):
-                result = await analyze(self.models, packet)
-        except TimeoutError:
-            if not optional:
-                raise
-            record_failure(payload, stage, '辅助分析达到等待预算，回复使用本地材料继续',
-                           self.clock().timestamp())
-            self.queue.payload(job['id'], payload)
-            self._finish_scene(job, 'skipped_expired')
-            return
-        except ValueError as exc:
-            payload['validation_feedback'] = validation_detail(exc)[:500]
-            self.queue.payload(job['id'], payload)
-            raise
-        parent=self.queue.get(payload['parent_id'])
-        if (not self.allowed() or not self.channel_allowed(payload['group_id'])
-                or (not self.settings.scene_analysis_enabled and not required_shortening)):
-            raise WorkPaused('场景分析结果等待运行恢复')
-        if (not parent or parent['state']=='succeeded' or parent['state'].startswith('skipped_')
-                or payload['persona_hash']!=self.draft_fingerprint()
-                or (stage == 'expression' and payload.get('ambient_participation',False)
-                    and payload['incoming_order']!=self.memory.archive.incoming_order(
-                        payload['group_id'],self.settings.self_id))):
-            self._finish_scene(job,'skipped_expired')
-            return
-        payload['result']=result.model_dump()
-        self.queue.payload(job['id'],payload)
-        self._finish_scene(job)
-
-    def review_reply_ready(self, job, memory):
-        payload=job['payload']
-        if (('segments' not in payload and 'response_batches' not in payload)
-                or payload.get('persona_hash')!=self.draft_fingerprint()
-                or payload.get('expression_reviewed')==payload.get('persona_hash')
-                or payload.get('delivery_job_id')
-                or self.store.rows('SELECT 1 FROM outgoing WHERE job_id=?',(job['id'],))):
-            return True
-        batches=payload['response_batches'] if 'response_batches' in payload else [payload['segments']]
-        texts=[part['data']['text'] for batch in batches for part in batch if part['type']=='text']
-        if not texts:
-            return True
-        groups=[]
-        offset=0
-        for batch in batches:
-            count=sum(part['type']=='text' for part in batch)
-            groups.append(list(range(offset,offset+count)))
-            offset+=count
-        if not self.settings.scene_analysis_enabled:
-            return True
-        packet=payload.get('expression_material',{}) | {
-            'texts':texts,'targets':[message_context(m) for m in payload.get('messages',[])],
-            'recent_chat':memory.archive.context(memory.settings),
-            'persona':self.settings.persona,'core_memory':memory.core_model_context(),
-            'persona_growth':memory.growth_context(now=self.clock().timestamp(),include_core=False),
-            'active_expression_habits':memory.expression_habits(
-                subjects=[m['user_id'] for m in payload.get('messages',[])],
-                selected_ids=payload.get('expression_habit_ids')),
-            'reply_style':payload.get('reply_style','auto'),
-            'ambient_participation':job['kind']=='reply' and payload.get('ambient_participation',False),
-            'allow_silence':job['kind']=='reply' and payload.get('ambient_participation',False)
-                and not self.coordinator.response_history(job['id']),
-            'bot_qq':self.settings.self_id,'owner_qq':self.settings.owner_id,
-            'casual_bubble_groups':groups,
-            'reply_destination':memory.settings.group_id,
-            'executed_actions':([{'tool_name':item['tool_name'],'result':item['tool_result']}
-                for item in [*payload.get('tool_history',[]),payload] if 'tool_result' in item]
-                if job['kind']=='tool' else []),
-        }
-        reviewed=self.scene_material(job,packet,stage='expression')
-        if reviewed is None:
-            return False
-        if reviewed.get('silence_reason'):
-            if not packet['allow_silence'] or self.coordinator.response_history(job['id']):
-                raise ValueError('directed or already-started replies cannot be silently vetoed')
-            payload['silence_reason']=reviewed['silence_reason']
-            self.queue.payload(job['id'],payload)
-            self.queue.finish(job['id'],'skipped_silent')
-            return False
-        result=iter(reviewed['texts'])
-        batches=[[part | {'data':part['data'] | {'text':next(result)}} if part['type']=='text' else part
-                  for part in batch] for batch in batches]
-        payload['segments']=batches[0]
-        if 'response_batches' in payload:
-            payload['response_batches']=batches
-        payload['expression_reviewed']=payload['persona_hash']
-        self.queue.payload(job['id'],payload)
-        return True
 
     async def _reply(self, job, memory=None, stickers=None):
         memory = memory or self.memory
@@ -2223,17 +2033,7 @@ class BotEngine:
                 raise ValueError("tool reply requires chat text")
             payload["segments"] = [{"type":"text", "data":{"text":text.strip()}}, *images, *videos]
             payload["persona_hash"] = persona_hash
-            payload.pop('expression_reviewed',None)
-            if self.settings.scene_analysis_enabled:
-                payload['expression_material']={'quoted_messages':payload.get('quoted_messages',[]),
-                    'image_analyses':payload.get('image_analyses',[]),'evidence_analyses':evidence,
-                    'sequence_notes':payload.get('sequence_notes',''),
-                    'current_time':self.clock().astimezone(SHANGHAI).isoformat()}
             self.queue.payload(job["id"], payload)
-        memory,_=self.services_for(key)
-        if not self.review_reply_ready(self.queue.get(job['id']),memory):
-            return
-        payload=self.queue.get(job['id'])['payload']
         await self.coordinator.send(job["id"], payload["segments"], now=self.clock().timestamp())
 
     async def _tool_acknowledgement(self, job):
@@ -2247,7 +2047,6 @@ class BotEngine:
             payload['tool_ack_unconfirmed'] = bool(payload.get('response_unconfirmed'))
             payload.pop('response_batches',None)
             payload.pop('segments',None)
-            payload.pop('expression_reviewed',None)
             with self.store.transaction():
                 self.queue.payload(job['id'],payload)
                 self.queue.finish(job['id'],'pending',ready_at=self.clock().timestamp()+.5)
@@ -2270,12 +2069,8 @@ class BotEngine:
                 payload.update(tool_ack=text.strip(),tool_ack_stamp=stamp)
             payload.update(response_batches=[[{'type':'text','data':{'text':payload['tool_ack']}}]],
                            persona_hash=stamp)
-            payload.pop('expression_reviewed',None)
             payload.setdefault('delivery_parent',job['id'])
             self.queue.payload(job['id'],payload)
-        memory,_=self.services_for(payload.get('group_id',self.settings.group_id))
-        if not self.review_reply_ready(self.queue.get(job['id']),memory):
-            return
         handled = await self.coordinator.continue_response(job['id'],now=self.clock().timestamp(),
                                                           finish_root=False)
         current = self.queue.get(job['id'])
@@ -2285,7 +2080,6 @@ class BotEngine:
             payload['tool_ack_unconfirmed'] = bool(payload.get('response_unconfirmed'))
             payload.pop('response_batches',None)
             payload.pop('segments',None)
-            payload.pop('expression_reviewed',None)
             self.queue.payload(job['id'],payload)
 
     @staticmethod
@@ -2899,10 +2693,7 @@ class BotEngine:
         with self.store.transaction():
             saved = self.queue.get(job['id'])
             self.queue.payload(job['id'], saved['payload'] | {'audit_closure':reason})
-            if job['kind'] == 'scene':
-                self._finish_scene(job,'skipped_ineligible')
-            else:
-                self.queue.finish(job['id'],'skipped_ineligible')
+            self.queue.finish(job['id'],'skipped_ineligible')
 
     def _resume_gateway_lane(self, lane):
         if self.allowed():
@@ -2973,7 +2764,7 @@ class BotEngine:
     async def _worker(self, kinds: list[str], *, fair: bool = False):
         next_kind = 0
         fresh_streak = 0
-        fresh_turns = {'scan': 4, 'scene': 4, 'image': 1, 'memory': 1}.get(kinds[0], 0)
+        fresh_turns = {'scan': 4, 'image': 1, 'memory': 1}.get(kinds[0], 0)
         next_memory = None
 
         def prefetch_next():

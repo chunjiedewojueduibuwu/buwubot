@@ -31,7 +31,7 @@ async def test_chat_evaluation_uses_only_synthetic_store_and_transport(tmp_path,
     monkeypatch.setattr(evaluator, 'TimedClient', Models)
     current = Settings(persona='fixture', workbuddy_key='secret-actual-key', qq_token='secret-qq-token')
     case = evaluator.CASES[1] if not seed else evaluator.CASES[-2] | {'expect':'silent'}
-    result = await evaluator.run_case(current, [], tmp_path / 'isolated', case, True)
+    result = await evaluator.run_case(current, [], tmp_path / 'isolated', case)
     assert result.get('error_type') == ('RuntimeError' if failed else None)
     if not failed:
         assert result['checks']['participation'] and not result['fixture_sends']

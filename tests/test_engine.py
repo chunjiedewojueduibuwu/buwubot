@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -1598,8 +1599,6 @@ async def test_recall_uses_nested_quote_topic_and_reports_internal_memory(tmp_pa
         queries.append(query)
         return [{'id':'evidence','content':'给花妈打气'}]
     engine.memory.retrieve = retrieve
-    scenes = []
-    engine.scene_material = lambda job, packet, **kwargs: scenes.append(packet) or {}
     class Models(ModelsFixture):
         async def call(self, role, payload, **kwargs):
             if role == 'chat':
@@ -1615,7 +1614,6 @@ async def test_recall_uses_nested_quote_topic_and_reports_internal_memory(tmp_pa
     try:
         await engine.process(engine.queue.get(jid))
         assert queries == [f'{target.text} 打多少兆帕 给花妈打气']
-        assert not scenes
         assert len(qq.sent) == 1
     finally:
         store.close()
@@ -2206,5 +2204,39 @@ def test_direct_groups_split_at_time_gaps_and_target_changes(tmp_path):
             [messages[0].id, messages[1].id], [messages[2].id]])
         scan = engine.queue.claim(now.timestamp(), kinds=['scan'])
         assert [m['id'] for m in scan['payload']['messages']] == [messages[3].id]
+    finally:
+        store.close()
+
+
+async def test_unsent_ambient_reply_keeps_its_task_after_three_minutes(tmp_path):
+    now = datetime.now(ZoneInfo('Asia/Shanghai'))
+    store, engine, qq, _ = build(tmp_path, lambda: now)
+    try:
+        jid = engine.queue.enqueue('reply', {'ambient_participation':True,
+                                             'observation_until':now.timestamp() + 1},
+            dedupe_key='stale-ambient', priority=1, source_time=now.timestamp() - 181)
+        await engine._reply(engine.queue.get(jid))
+        assert engine.queue.get(jid)['state'] == 'pending'
+        assert not qq.sent
+    finally:
+        store.close()
+
+
+async def test_worker_yields_between_immediately_completed_jobs(tmp_path):
+    store, engine, _, _ = build(tmp_path, lambda: datetime(2026, 11, 12, 18,
+        tzinfo=ZoneInfo('Asia/Shanghai')))
+    processed = []
+    observed = []
+    engine.queue.claim = lambda *args, **kwargs: {'id':'test', 'payload':{}, 'replay':False}
+    async def process(job):
+        processed.append(job['id'])
+        if len(processed) == 10:
+            engine._stopping = True
+    async def observe():
+        observed.append(len(processed))
+    engine.process = process
+    try:
+        await asyncio.gather(engine._worker(['reply']), observe())
+        assert observed[0] < 10
     finally:
         store.close()

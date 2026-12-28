@@ -452,3 +452,15 @@ async def test_stale_tool_ack_can_be_regenerated_by_configured_chat_model(tmp_pa
         assert qq.sent[0][1][0]['data']['text'] == '我去看看' and not calls
     finally:
         store.close()
+
+
+async def test_long_casual_reply_is_sent_intact(tmp_path):
+    store,engine,qq,jid,_=setup_reply(tmp_path)
+    try:
+        job=engine.queue.get(jid)
+        job['payload'].update(reply_style='casual',persona_hash=engine.draft_fingerprint(),
+                              segments=[{'type':'text','data':{'text':'闲聊内容'*20}}])
+        engine.queue.payload(jid,job['payload'])
+        await engine.process(engine.queue.get(jid))
+        assert qq.sent[0][1] == job['payload']['segments']
+    finally:store.close()

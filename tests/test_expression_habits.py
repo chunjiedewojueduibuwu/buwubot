@@ -4,11 +4,9 @@ from copy import copy
 
 import pytest
 from test_memory import setup_memory
-from test_scene_analysis import valid
 
 from buwubot.consolidation import MemoryConsolidation
 from buwubot.memory import MemoryProposal
-from buwubot.scene_analysis import SceneBrief
 
 
 async def teaching_source(tmp_path):
@@ -48,15 +46,6 @@ async def test_learned_expression_candidates_keep_scope_versions_and_evidence(tm
         store.close()
 
 
-def test_scene_selects_only_available_habits_and_allows_none():
-    packet = {'targets':[{'id':'g:1'}], 'expression_habits':[{'id':'habit1'}]}
-    assert SceneBrief.accept(valid() | {'expression_habit_ids':[]}, packet).expression_habit_ids == []
-    assert SceneBrief.accept(valid() | {'expression_habit_ids':['habit1']}, packet).expression_habit_ids == ['habit1']
-    for ids in (['unknown'], ['habit1','habit1']):
-        with pytest.raises(ValueError):
-            SceneBrief.accept(valid() | {'expression_habit_ids':ids}, packet)
-
-
 async def test_synthetic_image_description_cannot_be_direct_owner_teaching(tmp_path):
     store, memory, _, _mid, event, _snapshot, output = await teaching_source(tmp_path)
     try:
@@ -73,7 +62,7 @@ async def test_synthetic_image_description_cannot_be_direct_owner_teaching(tmp_p
         store.close()
 
 
-async def test_teaching_reaches_reply_without_scene_or_review(tmp_path, monkeypatch):
+async def test_teaching_reaches_reply(tmp_path, monkeypatch):
     from datetime import datetime
     from zoneinfo import ZoneInfo
 
@@ -85,7 +74,7 @@ async def test_teaching_reaches_reply_without_scene_or_review(tmp_path, monkeypa
     now = datetime(2026,11,6,22,tzinfo=ZoneInfo('Asia/Shanghai'))
     monkeypatch.setattr('buwubot.memory.time.time', now.timestamp)
     store, engine, qq, _ = build(tmp_path,lambda:now)
-    cfg = engine.settings.model_copy(update={'owner_id':'22','scene_analysis_enabled':True})
+    cfg = engine.settings.model_copy(update={'owner_id':'22'})
     store.save_settings(cfg,store.settings()[1])
     engine.settings = engine.memory.settings = engine.coordinator.settings = cfg
     archive = engine.memory.archive
@@ -114,7 +103,6 @@ async def test_teaching_reaches_reply_without_scene_or_review(tmp_path, monkeypa
     async def call(role, messages, **kwargs):
         assert role == 'chat'
         packet = json.loads(messages[-1]['content'][0]['text'])
-        assert 'scene_brief' not in packet
         assert packet['active_expression_habits'] == expected
         seen.append('reply')
         return Completion('',cfg.primary_model,{'text':'终于弄好了！'})
@@ -128,19 +116,3 @@ async def test_teaching_reaches_reply_without_scene_or_review(tmp_path, monkeypa
         assert engine.queue.get(jid)['state'] == 'succeeded'
     finally:
         store.close()
-
-
-async def test_learned_tone_edit_requires_active_habit_material():
-    from buwubot.models import Completion
-    from buwubot.scene_analysis import review_reply
-
-    class Models:
-        async def call(self, role, messages, **kwargs):
-            return Completion('', 'helper', {'texts':['终于弄好了！'], 'issues':['learned_style']})
-    packet = {'texts':['建议你先整理经验，再制定下一步计划。'],
-        'targets':[{'text':'今天终于把东西弄好了'}], 'reply_style':'casual'}
-    with pytest.raises(ValueError):
-        await review_reply(Models(),packet)
-    result = await review_reply(Models(),packet | {'active_expression_habits':[
-        {'id':'habit1','revision':1,'content':'闲聊别总像在指导我，明确求助仍可详细解释。'}]})
-    assert result.texts == ['终于弄好了！'] and result.issues == ['learned_style']

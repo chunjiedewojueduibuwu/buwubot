@@ -641,3 +641,8 @@ async def test_sse_content_filter_aborts_before_trailing_malformed_frame():
         with pytest.raises(ModelContentFiltered):
             await client.call("chat", [{"role": "user", "content": "hi"}], json_mode=False)
     assert seen == ["gemini-helium"]
+
+
+def test_settings_ignore_retired_scene_analysis_flag():
+    settings = Settings.model_validate({"scene_analysis_enabled": True})
+    assert "scene_analysis_enabled" not in settings.model_dump()

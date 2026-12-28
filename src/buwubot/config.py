@@ -134,7 +134,6 @@ class Settings(BaseModel):
     chat_gateway_key: SecretStr = SecretStr("")
     chat_gateway_model: str = ""
     casual_gateway_model: str = ""
-    scene_analysis_enabled: bool = False
     auxiliary_model: str = "cn:glm-5.3-flash"
     reviewer_model: str = "cn:glm-5.3-flash"
     active_poll_seconds: int = Field(default=60, ge=5, le=3600)
@@ -179,10 +178,11 @@ class Settings(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def migrate_legacy_fallback(cls, value):
-        if isinstance(value, dict) and "fallback_model" in value:
+        if isinstance(value, dict):
             value = dict(value)
-            legacy = value.pop("fallback_model")
-            value.setdefault("auxiliary_model", legacy)
+            value.pop("scene_analysis_enabled", None)
+            if "fallback_model" in value:
+                value.setdefault("auxiliary_model", value.pop("fallback_model"))
         return value
 
     @field_validator("primary_model")
