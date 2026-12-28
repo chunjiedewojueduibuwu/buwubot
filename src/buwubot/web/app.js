@@ -916,7 +916,6 @@ async function renderMemories(seq, nextOffset) {
   const data = await api(path);
   if (seq !== navSeq) return;
   const search = h("form", {class:"filter-bar", onSubmit:event=>{event.preventDefault();showMood=false;memoryQuery=search.elements.query.value;memoryTier=search.elements.tier.value;offset=0;run(loadMemories);}},
-    h("label",{class:"field"},"会话",scopeSelect(true, loadMemories)),
     h("label",{class:"field"},"检索内容",h("input",{name:"query",value:memoryQuery,placeholder:"关键词或群友记忆"})),
     h("label",{class:"field"},"记忆层级",h("select",{name:"tier"}, [["","全部层级"],...layerOptions.map(value=>[value,textLabel(value)])].map(([value,label])=>h("option",{value,selected:value===memoryTier},label)))),
     h("button",{type:"submit"},"筛选"));
