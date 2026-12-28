@@ -1809,8 +1809,16 @@ class BotEngine:
                     and memory.archive.incoming_order(memory.settings.group_id, self.settings.self_id) != ambient_order):
                 for field in ('segments','response_batches','feeling_recalls'):
                     payload.pop(field,None)
-                self.queue.payload(job['id'], payload)
-                self.queue.finish(job['id'], 'pending')
+                refreshes = int(payload.get('ambient_refreshes', 0)) + 1
+                payload['ambient_refreshes'] = refreshes
+                if refreshes >= 3:
+                    payload['silence_reason'] = '群内连续出现新消息，停止重复重算非定向回复'
+                    self.queue.payload(job['id'], payload)
+                    self.store.event('decision', payload['silence_reason'], {'job_id':job['id']})
+                    self.queue.finish(job['id'], 'skipped_silent')
+                else:
+                    self.queue.payload(job['id'], payload)
+                    self.queue.finish(job['id'], 'pending', ready_at=self.clock().timestamp() + 2)
                 return
             response_data = result.data
             if (payload.get('ambient_participation') and result.data.get('silence_reason')

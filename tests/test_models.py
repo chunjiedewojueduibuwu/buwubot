@@ -661,3 +661,23 @@ async def test_sse_content_filter_aborts_before_trailing_malformed_frame():
 def test_settings_ignore_retired_scene_analysis_flag():
     settings = Settings.model_validate({"scene_analysis_enabled": True})
     assert "scene_analysis_enabled" not in settings.model_dump()
+
+
+async def test_retired_404_chat_model_falls_back_to_next_candidate():
+    seen = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        seen.append(body["model"])
+        if body["model"] == "retired-model":
+            return httpx.Response(404, json={"error": {"message": "model not found"}})
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"text":"ok"}'}, "finish_reason": "stop"}]})
+
+    cfg = Settings(runtime_enabled=True, qq_enabled=True, workbuddy_key="k",
+                   chat_gateway_model="retired-model, healthy-fallback")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        client = ModelClient(cfg, http=http)
+        res = await client.call("chat", [{"role": "user", "content": "hi"}], json_mode=True)
+    assert res.model == "healthy-fallback"
+    assert seen == ["retired-model", "healthy-fallback"]
+    assert "retired-model" in client._chat_probe_at

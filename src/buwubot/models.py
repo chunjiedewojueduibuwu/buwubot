@@ -414,7 +414,9 @@ class ModelClient:
                         'insufficient credits', 'insufficient_quota', 'quota exceeded',
                         'resource_exhausted', 'billing hard limit'))
                     cause = '上游繁忙' if busy else '额度或余额不足' if quota else ''
-                    fatal = not cause and status in {400, 401, 403, 404, 422}
+                    fatal = (not cause and status in {401, 403}) or (
+                        not cause and status in {400, 404, 422} and (not preferred or is_last_candidate)
+                    )
                     errors.append((fatal, f"gateway HTTP {status}" + (f" ({cause})" if cause else '')))
                     region_blocked = (preferred and response.status_code == 400
                                       and 'location is not supported' in detail)
