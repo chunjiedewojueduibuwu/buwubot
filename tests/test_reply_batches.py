@@ -332,6 +332,55 @@ def change_core(store,engine):
     engine.settings = engine.memory.settings = engine.coordinator.settings = cfg
 
 
+async def test_unconfirmed_ack_does_not_consume_tool_video_response(tmp_path):
+    store, engine, qq, jid, _ = queued_ack(tmp_path)
+    engine.media.path = lambda asset: tmp_path / asset
+    send = qq.send
+
+    async def lose_ack(*args):
+        raise SendUncertain("lost acknowledgement")
+
+    try:
+        qq.send = lose_ack
+        await engine.process(engine.queue.get(jid))
+        ack_id = engine.queue.get(jid)["payload"]["delivery_job_id"]
+        await engine.process(engine.queue.get(jid))
+        payload = engine.queue.get(jid)["payload"]
+        assert engine.queue.get(ack_id)["state"] == "skipped_uncertain"
+        assert payload["tool_ack_unconfirmed"] and "delivery_job_id" not in payload
+        assert payload["delivery_serial"] == 1
+        qq.send = send
+        payload["tool_result"] = {"state": "succeeded", "images": [], "videos": ["clip"]}
+        engine.queue.payload(jid, payload)
+        for _ in range(2):
+            await engine.process(engine.queue.get(jid))
+        assert [parts[0]["type"] for _, parts, _ in qq.sent] == ["text", "video"]
+        assert engine.queue.get(jid)["state"] == "succeeded"
+    finally:
+        store.close()
+
+
+async def test_core_change_regenerates_only_unsent_tool_attachments(tmp_path):
+    store, engine, qq, jid, _ = queued_ack(tmp_path)
+    engine.media.path = lambda asset: tmp_path / asset
+    payload = engine.queue.get(jid)["payload"]
+    payload.update(tool_ack_done=True, tool_result={
+        "state": "succeeded", "images": ["cover"], "videos": ["first", "second"]})
+    engine.queue.payload(jid, payload)
+    try:
+        for _ in range(2):
+            await engine.process(engine.queue.get(jid))
+        change_core(store, engine)
+        for _ in range(3):
+            await engine.process(engine.queue.get(jid))
+        files = [part["data"]["file"] for _, parts, _ in qq.sent for part in parts
+                 if part["type"] in {"image", "video"}]
+        assert files == [(tmp_path / asset).as_uri() for asset in ("cover", "first", "second")]
+        assert engine.queue.get(jid)["state"] == "succeeded"
+    finally:
+        store.close()
+
+
 async def test_core_change_during_generation_requeues_claimed_parent(tmp_path):
     store, engine, qq, jid, _models = setup_reply(tmp_path)
     async def call(role,*args,**kwargs):

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import random
 import re
 import time
@@ -18,6 +19,7 @@ from .store import Store
 _committing = ContextVar("buwubot_committing", default=False)
 GATEWAY_FAILURES = ('模型认证或配置需要修复', 'gateway HTTP 401', 'gateway HTTP 403', 'gateway HTTP 404')
 MAX_JOB_RETRIES = 8
+NONTERMINAL_SQL = "state NOT IN ('failed_review','succeeded') AND state NOT GLOB 'skipped_*'"
 
 
 def delivery_terminal(state: str) -> bool:
@@ -55,11 +57,23 @@ def require_coordinator():
 class JobQueue:
     def __init__(self, store: Store):
         self.store = store
-        self.changed = asyncio.Event()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._changed = asyncio.Event()
+
+    @property
+    def changed(self) -> asyncio.Event:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # Synchronous producers may also observe notifications.
+            return self._changed
+        if self._loop is not loop:
+            self._loop = loop
+            self._changed = asyncio.Event()
+        return self._changed
 
     def _notify(self):
         # Rotate before waking so every worker observing this generation is notified.
-        changed, self.changed = self.changed, asyncio.Event()
+        changed, self._changed = self._changed, asyncio.Event()
         changed.set()
 
     def enqueue(self, kind: str, payload: dict, *, dedupe_key: str, priority: int,
@@ -116,10 +130,22 @@ class JobQueue:
                        "payload=CASE WHEN state='retry_wait' AND json_extract(payload,'$.gateway_wait_lane') IS NOT NULL "
                        "THEN json_remove(payload,'$.gateway_wait_lane') ELSE payload END WHERE id=?",
                        (now, row[0]))
-        job = self.get(row[0])
-        if prefer_fresh:
-            job['replay'] = bool(row['replay'])
-        return job
+            job = self.get(row[0])
+            if job is None:
+                raise RuntimeError("claimed job disappeared before commit")
+            if prefer_fresh:
+                job['replay'] = bool(row['replay'])
+            return job
+
+    def release_claim(self, jid: str):
+        """Retry interrupted work, leaving ambiguous sends to reconciliation."""
+        with self.store.transaction() as db:
+            changed = db.execute(
+                "UPDATE jobs SET state='pending',updated_at=? WHERE id=? AND state='running' "
+                "AND NOT EXISTS (SELECT 1 FROM outgoing WHERE job_id=jobs.id "
+                "AND status IN ('inflight','uncertain'))", (time.time(), jid))
+        if changed.rowcount:
+            self._notify()
 
     def _merge_memory_batches(self, db, job_id, now):
         job = self.get(job_id)
@@ -218,7 +244,7 @@ class JobQueue:
               gateway_wait_lane: str | None = None, correction: bool = False):
         with self.store.transaction() as db:
             job = self.get(jid)
-            if job['state'] == 'failed_review':
+            if not job or delivery_terminal(job['state']):
                 return
             payload = job['payload']
             if count_failure:
@@ -240,7 +266,8 @@ class JobQueue:
                 delay += random.uniform(0, 3)
             if state == 'pending':
                 delay = .5
-            db.execute("UPDATE jobs SET state=?,last_error=?,next_attempt=?,updated_at=?,payload=? WHERE id=?",
+            db.execute("UPDATE jobs SET state=?,last_error=?,next_attempt=?,updated_at=?,payload=? "
+                       f"WHERE id=? AND {NONTERMINAL_SQL}",
                        (state, reason[:500], 0 if review_only else now + delay, now,
                         json.dumps(payload, ensure_ascii=False), jid))
         self._notify()
@@ -451,19 +478,21 @@ class Coordinator:
             payload = root['payload']
             if payload.get('delivery_job_id') != child['id']:
                 return True  # The final send check already invalidated this child.
-            if child['state']=='succeeded':
-                payload['response_batches'] = payload['response_batches'][1:]
-                payload.pop('delivery_job_id',None)
-                payload['delivery_serial'] = payload.get('delivery_serial',0) + 1
-                self.queue.payload(jid,payload)
-                self.queue.finish(jid,'pending' if payload['response_batches'] or not finish_root else 'succeeded',
-                                  ready_at=now+0.5)
-            elif child['state'] == 'skipped_uncertain' and not finish_root:
-                # The prefix is not resent; the root still owns work that has not started.
-                payload.update(response_batches=[],response_unconfirmed=True)
+            if child['state'] == 'succeeded' or (child['state'] == 'skipped_uncertain' and not finish_root):
+                if child['state'] == 'succeeded':
+                    payload['response_batches'] = payload['response_batches'][1:]
+                    for part in child['payload']['segments']:
+                        if part['type'] in {'image', 'video'} and (uri := part['data'].get('file')):
+                            payload.setdefault('confirmed_attachments', []).append(uri)
+                else:
+                    # The prefix is not resent; the root still owns work that has not started.
+                    payload.update(response_batches=[], response_unconfirmed=True)
+                payload.pop('delivery_job_id')
+                payload['delivery_serial'] = payload.get('delivery_serial', 0) + 1
+                pending = bool(payload['response_batches']) or not finish_root
                 with self.store.transaction():
-                    self.queue.payload(jid,payload)
-                    self.queue.finish(jid,'pending',ready_at=now+0.5)
+                    self.queue.payload(jid, payload)
+                    self.queue.finish(jid, 'pending' if pending else 'succeeded', ready_at=now+0.5)
             elif child['state'].startswith('skipped_'):
                 self.queue.finish(jid,child['state'])
             elif child['state'] == 'failed_review':
@@ -483,6 +512,12 @@ class Coordinator:
             job = self.queue.get(jid)
             if not job or delivery_terminal(job['state']):
                 return
+            existing = self.store.connection.execute(
+                "SELECT * FROM outgoing WHERE job_id=?", (jid,)
+            ).fetchone()
+            if existing and existing["status"] == "sent":
+                self.queue.finish(jid)
+                return
             if greeting or job["kind"] == "greeting":
                 self.queue.finish(jid, "skipped_expired")
                 return
@@ -494,9 +529,6 @@ class Coordinator:
             if not self.settings.qq_enabled and (not target or ConversationRef.from_key(target).channel_id == "qq"):
                 self.queue.defer(jid, "QQ 聊天已停用，等待重新启用", now=now, retry_after=300)
                 return
-            existing = self.store.connection.execute(
-                "SELECT * FROM outgoing WHERE job_id=?", (jid,)
-            ).fetchone()
             if existing and existing["status"] in {"inflight", "uncertain"}:
                 await self._reconcile(existing)
                 return
@@ -562,7 +594,8 @@ class Coordinator:
             with self.store.transaction() as db:
                 updated = db.execute(
                     "UPDATE jobs SET state='running',attempts=attempts+? WHERE id=? "
-                    "AND state NOT IN ('failed_review','succeeded') AND state NOT GLOB 'skipped_*'",
+                    f"AND {NONTERMINAL_SQL} AND NOT EXISTS "
+                    "(SELECT 1 FROM outgoing WHERE job_id=jobs.id AND status='sent')",
                     (1 if job["kind"] == "delivery" else 0, jid))
                 if not updated.rowcount:
                     return
@@ -582,15 +615,16 @@ class Coordinator:
                     db.execute("UPDATE outgoing SET status='failed' WHERE job_id=?", (jid,))
                 self.queue.defer(jid, str(exc), now=now)
                 return
-            self._sent(jid, result)
-            self.store.set_state("last_spoke", now)
+            self._sent(jid, result, now=now)
 
-    def _sent(self, jid: str, message_id: str):
+    def _sent(self, jid: str, message_id: str, *, now: float | None = None):
         with self.store.transaction() as db:
+            updated = db.execute("UPDATE jobs SET state='succeeded',last_error=NULL,updated_at=? "
+                                 f"WHERE id=? AND {NONTERMINAL_SQL}", (time.time(), jid))
+            if not updated.rowcount:
+                return
             db.execute("UPDATE outgoing SET status='sent',qq_message_id=? WHERE job_id=?",
                        (message_id, jid))
-            db.execute("UPDATE jobs SET state='succeeded',last_error=NULL,updated_at=? WHERE id=?",
-                       (time.time(), jid))
             job = self.queue.get(jid)
             payload = job["payload"]
             outgoing = db.execute("SELECT * FROM outgoing WHERE job_id=?", (jid,)).fetchone()
@@ -610,9 +644,21 @@ class Coordinator:
                         "context_ids":[m["id"] for m in sources]},
                         dedupe_key="memory:sent:" + jid, priority=2,
                         source_time=outgoing["started_at"])
-        self.store.event("reply", "消息发送成功", {"job_id": jid, "qq_message_id": message_id})
+        # The receipt has committed. A bookkeeping failure must never trigger another send.
+        try:
+            self.store.event("reply", "消息发送成功", {"job_id": jid, "qq_message_id": message_id})
+        except Exception:
+            logging.getLogger(__name__).exception("Failed to log delivery %s", jid)
+        if now is not None:
+            try:
+                self.store.set_state("last_spoke", now)
+            except Exception:
+                logging.getLogger(__name__).exception("Failed to record last_spoke for %s", jid)
 
     async def _reconcile(self, outgoing):
+        job = self.queue.get(outgoing["job_id"])
+        if not job or delivery_terminal(job["state"]):
+            return
         if not self.send_allowed(outgoing["group_id"]):
             return
         if not self.settings.allows_conversation(outgoing["group_id"]):
@@ -641,8 +687,11 @@ class Coordinator:
             self._sent(outgoing["job_id"], matches[0])
         else:
             with self.store.transaction() as db:
-                db.execute("UPDATE jobs SET state='skipped_uncertain',updated_at=? WHERE id=?",
-                           (time.time(), outgoing["job_id"]))
+                updated = db.execute("UPDATE jobs SET state='skipped_uncertain',updated_at=? "
+                                     f"WHERE id=? AND {NONTERMINAL_SQL}",
+                                     (time.time(), outgoing["job_id"]))
+                if not updated.rowcount:
+                    return
                 db.execute("UPDATE outgoing SET status='unconfirmed' WHERE job_id=?",
                            (outgoing["job_id"],))
             self.store.event("skip", "无法可靠确认发送结果，按约定跳过", {"job_id": outgoing["job_id"]})

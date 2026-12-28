@@ -540,6 +540,8 @@ class MemoryService:
         if p.memory_id and (not existing or existing["deleted"] or
                             existing["revision"] != p.expected_revision):
             raise Conflict("memory was edited or deleted; re-evaluate the candidate")
+        if existing and existing["tier"] == "feeling" and p.tier != "feeling":
+            raise ValueError("感受记忆不能改为事实记忆")
         if p.reinforcement_source_ids and (not existing or existing['tier'] not in TIERS or p.tier not in TIERS
                 or not {self.archive.canonical_id(mid) for mid in p.reinforcement_source_ids}
                     <= {self.archive.canonical_id(mid) for mid in p.source_message_ids}):
@@ -766,6 +768,27 @@ class MemoryService:
                    "DO UPDATE SET epoch=excluded.epoch,source_ids=excluded.source_ids",
                    (mid,group_id,subject_id,epoch,json.dumps(sources)))
 
+    @staticmethod
+    def _search_terms(query: str):
+        for term in list(dict.fromkeys(re.findall(r"[\w\u4e00-\u9fff]+", query)))[:12]:
+            if len(term) >= 3:
+                yield True, '"' + term.replace('"', '""') + '"'
+            else:
+                literal = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                yield False, f"%{literal}%"
+
+    def text_filter(self, query: str) -> tuple[str, list[str]]:
+        """Match each memory once, before admin counts and pagination."""
+        conditions, args = [], []
+        for full_text, value in self._search_terms(query):
+            if full_text:
+                conditions.append("rowid IN (SELECT rowid FROM memory_fts WHERE memory_fts MATCH ?)")
+                args.append(value)
+            else:
+                conditions.append("content LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\'")
+                args.extend((value, value))
+        return " OR ".join(conditions) or "0", args
+
     def search_text(self, query: str, *, group_id: str, subjects: list[str] | None = None,
                     limit: int = 20, tier: str | None = None, subject: str | None = None) -> list[dict]:
         if limit <= 0:
@@ -778,25 +801,22 @@ class MemoryService:
                 filters += f" AND m.{column}=?"
                 values.append(value)
         streams = []
-        terms = list(dict.fromkeys(re.findall(r"[\w\u4e00-\u9fff]+", query)))[:12]
         results = {}
-        for term in terms:
-            if len(term) >= 3:
-                phrase = '"' + term.replace('"', '""') + '"'
+        for full_text, value in self._search_terms(query):
+            if full_text:
                 rows = self.store.rows(
                     "SELECT m.* FROM memories m JOIN memory_fts f ON m.rowid=f.rowid "
                     "WHERE memory_fts MATCH ? AND m.group_id=? AND m.deleted=0 "
                     "AND (m.persona_id IS NULL OR m.persona_id=?) "
                     f"{filters} ORDER BY bm25(memory_fts) LIMIT ?",
-                    (phrase, group_id, self.settings.persona_id, *values, limit),
+                    (value, group_id, self.settings.persona_id, *values, limit),
                 )
             else:
-                literal = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
                 rows = self.store.rows(
                     "SELECT m.* FROM memories m WHERE group_id=? AND deleted=0 AND "
                     "(persona_id IS NULL OR persona_id=?) AND (content LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\') "
                     f"{filters} ORDER BY updated_at DESC LIMIT ?",
-                    (group_id, self.settings.persona_id, f"%{literal}%", f"%{literal}%", *values, limit),
+                    (group_id, self.settings.persona_id, value, value, *values, limit),
                 )
             streams.append(rows)
         if subjects:

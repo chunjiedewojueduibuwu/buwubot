@@ -192,12 +192,19 @@ def scope_key(state, conversation_id=None, *, allow_public=False, allow_core=Fal
         raise HTTPException(422, "会话标识格式无效") from None
 
 
+def sticker_settings(state, cfg: Settings) -> Settings:
+    runtime = getattr(getattr(state, "bot", None), "settings", None)
+    if not cfg.self_id and (bot_id := getattr(runtime, "self_id", "")):
+        return cfg.model_copy(update={"self_id": bot_id})
+    return cfg
+
+
 def scoped_services(state, conversation_id=None, *, allow_public=False, allow_core=False):
     cfg, _ = state.store.settings()
     cfg = cfg.model_copy(update={"group_id": scope_key(state, conversation_id,
         allow_public=allow_public, allow_core=allow_core)})
     memory, stickers = copy(state.memory), copy(state.stickers)
-    memory.settings, stickers.settings = cfg, cfg
+    memory.settings, stickers.settings = cfg, sticker_settings(state, cfg)
     return memory, stickers
 
 
@@ -414,7 +421,7 @@ def register_admin(app: FastAPI):
             raise HTTPException(422, detail=exc.errors(include_input=False, include_context=False)) from None
         def save():
             selected = copy(state.stickers)
-            selected.settings = updated
+            selected.settings = sticker_settings(state, updated)
             with state.store.transaction() as db:
                 evictions = selected.eviction_ids()
                 preview = hashlib.sha256(json.dumps(sorted(evictions)).encode()).hexdigest()
@@ -738,28 +745,22 @@ def register_admin(app: FastAPI):
                     | {'relations': consolidation.relations(item['id'])}
                     | memory.lifecycle.lineage(memory, item))
         if query:
-            found = []
-            seen = set()
-            for scope in scopes:
-                if not scope:
-                    continue
-                memory, _ = for_scope(scope)
-                for x in memory.search_text(query, group_id=scope, tier=tier, subject=subject, limit=200):
-                    if x["id"] not in seen:
-                        seen.add(x["id"])
-                        found.append(x)
-            found.sort(key=lambda x: x.get("updated_at") or 0, reverse=True)
-            return {"items": [view(x) for x in found[offset:offset + limit]], "total": len(found),
-                    "core": settings.persona, "config_revision": revision}
+            scopes = [scope for scope in scopes if scope]
         if not scopes:
             return {"items": [], "total": 0, "core": settings.persona, "config_revision": revision}
         placeholders = ",".join("?" for _ in scopes)
-        where, args = f"group_id IN ({placeholders}) AND deleted=0 AND (tier!='feeling' OR persona_id=?)", [*scopes, settings.persona_id]
+        where, args = f"group_id IN ({placeholders}) AND deleted=0", [*scopes, settings.persona_id]
+        if query:
+            matches, terms = state.memory.text_filter(query)
+            where += f" AND (persona_id IS NULL OR persona_id=?) AND ({matches})"
+            args.extend(terms)
+        else:
+            where += " AND (tier!='feeling' OR persona_id=?)"
         for field, value in (("tier", tier), ("subject_id", subject)):
             if value:
                 where += f" AND {field}=?"
                 args.append(value)
-        rows = state.store.rows(f"SELECT * FROM memories WHERE {where} ORDER BY updated_at DESC "
+        rows = state.store.rows(f"SELECT * FROM memories WHERE {where} ORDER BY updated_at DESC, id "
                                 "LIMIT ? OFFSET ?", [*args, limit, offset])
         count = state.store.rows(f"SELECT count(*) n FROM memories WHERE {where}", args)[0]["n"]
         return {"items": [view(state.memory.decode(row)) for row in rows], "total": count,

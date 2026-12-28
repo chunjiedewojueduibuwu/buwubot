@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import re
+import sqlite3
 import time
 from collections import deque
 from contextlib import suppress
@@ -2030,10 +2031,12 @@ class BotEngine:
                 self.queue.defer(job['id'],'工具媒体较多，保留结果等待检查',
                                  now=self.clock().timestamp(),needs_attention=True)
                 return
-            images = [{"type":"image", "data":{"file":self.media.path(asset).as_uri()}}
-                      for asset in assets]
-            videos = [{"type":"video", "data":{"file":self.media.path(asset).as_uri()}}
-                      for asset in video_assets]
+            confirmed = set(payload.get('confirmed_attachments', ()))
+            attachments = [
+                {"type": kind, "data": {"file": uri}}
+                for kind, items in (("image", assets), ("video", video_assets))
+                for asset in items if (uri := self.media.path(asset).as_uri()) not in confirmed
+            ]
             history_context = self._tool_source_context(history)
             completion_messages = [
                 {"role":"system", "content":TOOL_REPLY_PROMPT + REPLY_STYLE_TASKS[style]},
@@ -2107,7 +2110,7 @@ class BotEngine:
             if not isinstance(text, str) or not text.strip():
                 raise ValueError("tool reply requires chat text")
             batches = _physical_batches([[{"type": "text", "data": {"text": text.strip()}},
-                                          *images, *videos]])
+                                          *attachments]])
             payload["segments"] = batches[0]
             if len(batches) > 1:
                 payload["response_batches"] = batches
@@ -2589,12 +2592,13 @@ class BotEngine:
             payload["analysis"] = await self.media.analyze(asset["hash"], surrounding, self.models, scope_key=message.group_id)
             self.queue.payload(job["id"], payload)
         analysis = payload["analysis"]
-        self.queue.enqueue('sticker',{'group_id':message.group_id,'bot_id':self.settings.self_id,
-            'asset_hash':asset['hash'],'mode':'collect','expected_revision':None,
-            'started_at':min(job['created_at'],message.time),'context':surrounding[:3000],
-            'analysis':analysis,'source_id':message.id},
-            dedupe_key=f'sticker:{self.settings.self_id}:{message.id}:{asset["hash"]}:{STICKER_POLICY_VERSION}',
-            priority=2,source_time=message.time)
+        if bot_id := self.settings.self_id:
+            self.queue.enqueue('sticker',{'group_id':message.group_id,'bot_id':bot_id,
+                'asset_hash':asset['hash'],'mode':'collect','expected_revision':None,
+                'started_at':min(job['created_at'],message.time),'context':surrounding[:3000],
+                'analysis':analysis,'source_id':message.id},
+                dedupe_key=f'sticker:{bot_id}:{message.id}:{asset["hash"]}:{STICKER_POLICY_VERSION}',
+                priority=2,source_time=message.time)
         self.store.event('image','已理解图片',{'source_message_id':message.id,
                          'asset_hash':asset['hash'],'reason':analysis['description'][:150]})
         message.text += "\n[图片理解]" + analysis["description"] + "\n[图中文字]" + analysis["visible_text"]
@@ -2845,6 +2849,7 @@ class BotEngine:
         fresh_streak = 0
         fresh_turns = {'scan': 4, 'image': 1, 'memory': 1}.get(kinds[0], 0)
         next_memory = None
+        active_id = None
 
         def prefetch_next():
             nonlocal next_memory
@@ -2866,7 +2871,7 @@ class BotEngine:
             next_memory['_prefetched'] = self._memory_prefetch
 
         async def iteration():
-            nonlocal next_kind, next_memory, fresh_streak
+            nonlocal next_kind, next_memory, fresh_streak, active_id
             changed = self.queue.changed
             if (not self.settings.ready or not self.settings.runtime_enabled
                 or self.configuration_changed.is_set()):
@@ -2918,9 +2923,13 @@ class BotEngine:
                 except TimeoutError:
                     pass
                 return
+            active_id = job['id']
             try:
                 await self.process(job)
             except asyncio.CancelledError:
+                raise
+            except sqlite3.OperationalError:
+                # A failed finish may have left this claim running.
                 raise
             except WorkPaused:
                 current = self.queue.get(job["id"])
@@ -2998,7 +3007,11 @@ class BotEngine:
 
         while not self._stopping:
             try:
+                if active_id is not None:
+                    self.queue.release_claim(active_id)
+                    active_id = None
                 await iteration()
+                active_id = None
             except asyncio.CancelledError:
                 raise
             except Exception:

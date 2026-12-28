@@ -13,6 +13,10 @@ async def test_feelings_are_reviewed_personal_and_scoped(tmp_path):
     with pytest.raises(ReviewRequired):
         await coordinator.commit(lambda:memory.commit(p))
     mid = await coordinator.commit(lambda:memory.commit(p,reviewed=True))
+    update = p.model_copy(update={"tier": "recent", "memory_id": mid,
+                                  "expected_revision": 1, "snapshot_epoch": memory.epoch()})
+    with pytest.raises(ValueError, match="感受记忆不能改为事实记忆"):
+        await coordinator.commit(lambda: memory.commit(update, reviewed=True))
     assert memory.get(mid)["tier"] == "feeling"
     other = MemoryService(store,memory.settings.model_copy(update={"persona_id":"other"}))
     assert other.get(mid) is None

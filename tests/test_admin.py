@@ -28,6 +28,12 @@ def test_memory_search_filters_before_limit_and_uses_result_scope(tmp_path, monk
             assert result["total"] == 1
             assert result["items"][0]["id"] == "target"
             assert result["items"][0]["relations"] == ["456"]
+        with store.transaction() as db:
+            db.execute("UPDATE memories SET group_id='123' WHERE id='target'")
+        page = client.get("/api/memories", params={"query": "needle 茶", "conversation_id": "all",
+                          "tier": "important", "offset": 200, "limit": 2}).json()
+        assert page["total"] == 202
+        assert {item["id"] for item in page["items"]} == {"0", "target"}
 
 
 def test_learning_management_is_persistent_paused_and_never_starts_network_in_setup(tmp_path):

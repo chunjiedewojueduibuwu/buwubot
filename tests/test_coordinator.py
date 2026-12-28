@@ -1,4 +1,6 @@
+import asyncio
 import json
+import sqlite3
 
 import pytest
 
@@ -195,6 +197,99 @@ class QQFixture:
 
     async def history(self, *args, **kwargs):
         return self.records
+
+
+def test_queue_can_wait_on_successive_loops(tmp_path):
+    store = Store(tmp_path / "bot.db")
+    queue = JobQueue(store)
+
+    async def wait():
+        # An idle timeout leaves the same event bound to the previous loop.
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0):
+                await queue.changed.wait()
+
+    try:
+        asyncio.run(wait())
+        asyncio.run(wait())
+    finally:
+        store.close()
+
+
+def test_claim_read_failure_rolls_back(tmp_path, monkeypatch):
+    store = Store(tmp_path / "bot.db")
+    queue = JobQueue(store)
+    jid = queue.enqueue("reply", {}, dedupe_key="claim", priority=0, source_time=1)
+    get = queue.get
+
+    def fail_read(key):
+        assert get(key)["state"] == "running"
+        raise sqlite3.OperationalError("read failed")
+
+    try:
+        monkeypatch.setattr(queue, "get", fail_read)
+        with pytest.raises(sqlite3.OperationalError):
+            queue.claim(10)
+        assert get(jid)["state"] == "pending"
+        assert get(jid)["attempts"] == 0
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("bookkeeping", ["event", "set_state"])
+async def test_confirmed_receipt_survives_bookkeeping_failure(tmp_path, monkeypatch, bookkeeping):
+    store = Store(tmp_path / "bot.db")
+    qq = QQFixture()
+    coordinator = Coordinator(store, qq, Settings(runtime_enabled=True, qq_enabled=True, group_id="123"))
+    queue = coordinator.queue
+    jid = queue.enqueue("reply", {}, dedupe_key="sent", priority=0, source_time=1)
+    segments = [{"type": "text", "data": {"text": "hello"}}]
+
+    def fail(*args, **kwargs):
+        raise sqlite3.OperationalError("locked")
+
+    try:
+        monkeypatch.setattr(store, bookkeeping, fail)
+        await coordinator.send(jid, segments, now=100)
+        queue.defer(jid, "late failure", now=101)
+        assert queue.get(jid)["state"] == "succeeded"
+        with store.transaction() as db:
+            db.execute("UPDATE jobs SET state='pending' WHERE id=?", (jid,))
+        await coordinator.send(jid, segments, now=102)
+        assert queue.get(jid)["state"] == "succeeded"
+        assert len(qq.sent) == 1
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("matched", [True, False])
+async def test_reconciliation_preserves_review_during_history(tmp_path, matched):
+    store = Store(tmp_path / "bot.db")
+    qq = QQFixture(SendUncertain("lost"))
+    cfg = Settings(runtime_enabled=True, qq_enabled=True, group_id="123", self_id="11")
+    coordinator = Coordinator(store, qq, cfg)
+    queue = coordinator.queue
+    jid = queue.enqueue("reply", {}, dedupe_key="lost", priority=0, source_time=1)
+    segments = [{"type": "text", "data": {"text": "hello"}}]
+    calls = []
+
+    async def history(group):
+        calls.append(group)
+        queue.defer(jid, "manual review", now=101, review_only=True)
+        return [{"user_id": 11, "time": 101, "message_id": 1, "message": segments}] if matched else []
+
+    try:
+        await coordinator.send(jid, segments, now=100)
+        queue.release_claim(jid)
+        assert queue.get(jid)["state"] == "running"
+        qq.history = history
+        await coordinator.recover()
+        await coordinator.recover()
+        assert calls == ["123"]
+        assert queue.get(jid)["state"] == "failed_review"
+        assert store.rows("SELECT status FROM outgoing")[0][0] == "uncertain"
+    finally:
+        store.close()
 
 
 async def test_confirmed_reply_atomically_preserves_one_persona_memory_task(tmp_path):

@@ -20,6 +20,26 @@ def asset_for(engine):
     return engine.media.save(output.getvalue())
 
 
+async def test_image_before_login_skips_account_bound_sticker(tmp_path):
+    store, engine, _, _ = build(tmp_path, lambda: NOW)
+    try:
+        asset = asset_for(engine)
+        engine.ingest({"post_type": "message", "message_type": "group", "group_id": 123,
+                       "self_id": 11, "user_id": 22, "message_id": 1, "time": NOW.timestamp(),
+                       "message": [{"type": "image", "data": {"file": "fixture"}}]})
+        job = engine.queue.claim(NOW.timestamp(), kinds=["image"])
+        engine.settings.self_id = ""
+        job["payload"].update(asset_hash=asset["hash"], analysis=assessment(
+            asset_hash=asset["hash"], description="画面可读", visible_text="文字"))
+        engine.queue.payload(job["id"], job["payload"])
+        await engine.process(job)
+        assert engine.queue.get(job["id"])["state"] == "succeeded"
+        assert store.rows("SELECT id FROM jobs WHERE dedupe_key LIKE 'image-memory:%'")
+        assert not store.rows("SELECT id FROM jobs WHERE kind='sticker'")
+    finally:
+        store.close()
+
+
 async def test_reconfiguration_does_not_automatically_rescan_existing_sticker_library(tmp_path, monkeypatch):
     import buwubot.engine as runtime
     store, engine, _, _ = build(tmp_path, lambda: NOW)

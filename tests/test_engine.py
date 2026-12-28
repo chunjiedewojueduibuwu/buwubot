@@ -257,6 +257,38 @@ def build(tmp_path, clock):
     return store, engine, qq, models
 
 
+@pytest.mark.parametrize("transition", ["defer", "finish"])
+async def test_worker_recovers_interrupted_claim(tmp_path, monkeypatch, transition):
+    import sqlite3
+
+    now = datetime(2026, 10, 21, 10, tzinfo=ZoneInfo("Asia/Shanghai"))
+    store, engine, _, _ = build(tmp_path, lambda: now)
+    queue = engine.queue
+    jid = queue.enqueue("memory", {}, dedupe_key="interrupted", priority=0, source_time=1)
+    attempts = []
+    original = getattr(queue, transition)
+
+    def fail_once(*args, **kwargs):
+        monkeypatch.setattr(queue, transition, original)
+        raise sqlite3.OperationalError("database is locked")
+
+    async def process(job):
+        attempts.append(job["id"])
+        if transition == "defer" and len(attempts) == 1:
+            raise ValueError("invalid result")
+        queue.finish(job["id"])
+        engine._stopping = True
+
+    monkeypatch.setattr(queue, transition, fail_once)
+    monkeypatch.setattr(engine, "process", process)
+    try:
+        await asyncio.wait_for(engine._worker(["memory"]), 3)
+        assert attempts == [jid, jid]
+        assert queue.get(jid)["state"] == "succeeded"
+    finally:
+        store.close()
+
+
 async def test_worker_survives_transient_claim_failure(tmp_path, monkeypatch):
     import sqlite3
 

@@ -17,6 +17,47 @@ def image_bytes(color):
     return output.getvalue()
 
 
+@pytest.mark.parametrize("video", [False, True])
+def test_cleanup_cannot_unlink_during_media_refresh(tmp_path, monkeypatch, video):
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+    from threading import Event
+
+    store = Store(tmp_path / "bot.db")
+    media = MediaStore(store, tmp_path / "media")
+    StickerService(store, Settings(), media)
+    save = media.save_video if video else media.save
+    content = b"0000ftypisom" if video else image_bytes("red")
+    path = media.path(save(content)["hash"])
+    store.connection.execute("UPDATE media SET last_seen=0")
+    checked, release = Event(), Event()
+    exists = Path.exists
+
+    def pause_after_check(candidate):
+        present = exists(candidate)
+        if candidate == path:
+            checked.set()
+            assert release.wait(3)
+        return present
+
+    monkeypatch.setattr(Path, "exists", pause_after_check)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            saving = pool.submit(save, content)
+            try:
+                assert checked.wait(2)
+                removing = pool.submit(media.cleanup, now=8 * 86400, retention_days=7)
+                with pytest.raises(TimeoutError):
+                    removing.result(timeout=0.1)
+            finally:
+                release.set()
+            refreshed = saving.result(timeout=3)
+            assert removing.result(timeout=3) == 0
+        assert media.path(refreshed["hash"]).read_bytes() == content
+    finally:
+        store.close()
+
+
 @pytest.mark.parametrize('state', ['present', 'missing', 'malformed', 'unregistered', 'escaped', 'none'])
 def test_cached_asset_reuses_only_registered_files_inside_media_directory(tmp_path, state):
     store = Store(tmp_path / 'bot.db')
@@ -412,12 +453,14 @@ async def test_admin_curated_sticker_import_and_collection_endpoints(tmp_path):
         return None
 
     with TestClient(app, base_url="http://127.0.0.1:8765") as client:
-        app.state.bot = SimpleNamespace(models=VisionStub(), close=_noop)
+        app.state.bot = SimpleNamespace(models=VisionStub(), close=_noop, settings=Settings(self_id="11"))
         resp = client.post("/api/stickers/import", json={
             "filename": "cat.png", "content_base64": raw_b64,
         }, headers=headers)
         assert resp.status_code == 200
         item = resp.json()["item"]
+        assert item["bot_id"] == "11"
+        assert not app.state.store.settings()[0].self_id
         assert item["collection"] == "curated"
         assert item["category"] == "精选"  # "不收藏" falls back to "精选"
         assert item["meaning"] == "歪头卖萌表示期待"

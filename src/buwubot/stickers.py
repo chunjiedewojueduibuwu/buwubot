@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
 import uuid
 from io import BytesIO
@@ -43,6 +44,7 @@ class MediaStore:
 
     def __init__(self, store: Store, directory: Path):
         self.store, self.directory = store, Path(directory).resolve()
+        self._publication_lock = threading.Lock()
         self.directory.mkdir(parents=True, exist_ok=True)
         store.connection.executescript("""
             CREATE TABLE IF NOT EXISTS media(
@@ -74,25 +76,7 @@ class MediaStore:
         return extensions[fmt]
 
     def save(self, content: bytes) -> dict:
-        extension, mime = self.inspect(content)
-        digest = hashlib.sha256(content).hexdigest()
-        name = f"{digest}.{extension}"
-        destination = self.directory / name
-        if not destination.exists():
-            temporary = self.directory / f".{digest}-{uuid.uuid4().hex}.tmp"
-            try:
-                with temporary.open("wb") as output:
-                    output.write(content)
-                    output.flush()
-                    os.fsync(output.fileno())
-                os.replace(temporary, destination)
-            finally:
-                temporary.unlink(missing_ok=True)
-        now = time.time()
-        with self.store.transaction() as db:
-            db.execute("INSERT INTO media VALUES(?,?,?,?,?,NULL) ON CONFLICT(hash) "
-                       "DO UPDATE SET last_seen=excluded.last_seen", (digest, name, mime, now, now))
-        return {"hash": digest, "filename": name, "mime": mime}
+        return self._save(content, *self.inspect(content))
 
     @classmethod
     def inspect_video(cls, content: bytes) -> tuple[str, str]:
@@ -105,24 +89,27 @@ class MediaStore:
         raise ValueError("unsupported video format")
 
     def save_video(self, content: bytes) -> dict:
-        extension, mime = self.inspect_video(content)
+        return self._save(content, *self.inspect_video(content))
+
+    def _save(self, content: bytes, extension: str, mime: str) -> dict:
         digest = hashlib.sha256(content).hexdigest()
         name = f"{digest}.{extension}"
         destination = self.directory / name
-        if not destination.exists():
-            temporary = self.directory / f".{digest}-{uuid.uuid4().hex}.tmp"
-            try:
-                with temporary.open("wb") as output:
-                    output.write(content)
-                    output.flush()
-                    os.fsync(output.fileno())
-                os.replace(temporary, destination)
-            finally:
-                temporary.unlink(missing_ok=True)
-        now = time.time()
-        with self.store.transaction() as db:
-            db.execute("INSERT INTO media VALUES(?,?,?,?,?,NULL) ON CONFLICT(hash) "
-                       "DO UPDATE SET last_seen=excluded.last_seen", (digest, name, mime, now, now))
+        with self._publication_lock:
+            if not destination.exists():
+                temporary = self.directory / f".{digest}-{uuid.uuid4().hex}.tmp"
+                try:
+                    with temporary.open("wb") as output:
+                        output.write(content)
+                        output.flush()
+                        os.fsync(output.fileno())
+                    os.replace(temporary, destination)
+                finally:
+                    temporary.unlink(missing_ok=True)
+            now = time.time()
+            with self.store.transaction() as db:
+                db.execute("INSERT INTO media VALUES(?,?,?,?,?,NULL) ON CONFLICT(hash) "
+                           "DO UPDATE SET last_seen=excluded.last_seen", (digest, name, mime, now, now))
         return {"hash": digest, "filename": name, "mime": mime}
 
     def path(self, digest: str) -> Path:
@@ -152,7 +139,7 @@ class MediaStore:
         removed = 0
         # ponytail: daily scan over retained media/jobs; add a media-reference table
         # only if the one-week archive grows enough to make this measurable.
-        with self.store.transaction() as db:
+        with self._publication_lock, self.store.transaction() as db:
             rows = db.execute("SELECT hash,filename FROM media m WHERE last_seen<? AND NOT EXISTS "
                 "(SELECT 1 FROM stickers s WHERE s.id=m.hash) AND NOT EXISTS "
                 "(SELECT 1 FROM jobs j WHERE instr(j.payload,m.hash)>0)", (cutoff,)).fetchall()
