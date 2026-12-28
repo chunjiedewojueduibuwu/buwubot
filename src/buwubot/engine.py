@@ -174,7 +174,6 @@ class BotEngine:
         self._workers = []
         self._direct_command_tasks: set[asyncio.Task] = set()
         self._direct_handled_ids: set[str] = set()
-        self._memory_prefetch = None
         self._reader = None
         self._index_start = None
         self._stopping = False
@@ -312,13 +311,10 @@ class BotEngine:
         if self.learning:
             self.learning.pause("配置更新")
         workers = [*self._workers, *self._direct_command_tasks]
-        if self._memory_prefetch is not None:
-            workers.append(self._memory_prefetch)
         for worker in workers:
             worker.cancel()
         await asyncio.gather(*workers, return_exceptions=True)
         self._direct_command_tasks.clear()
-        self._memory_prefetch = None
         self._workers = []
         if self.learning:
             await self.learning.close()
@@ -517,7 +513,7 @@ class BotEngine:
             self.learning.pause("运行停止")
         if self.index and isinstance(self.index.encoder, LocalEncoder):
             self.index.encoder.close()
-        tasks = [*self._tasks, *self._workers, *self._direct_command_tasks, self._reader, self._memory_prefetch]
+        tasks = [*self._tasks, *self._workers, *self._direct_command_tasks, self._reader]
         for task in tasks:
             if task:
                 task.cancel()
@@ -1503,10 +1499,7 @@ class BotEngine:
             min(order[mid] for mid in topic["source_message_ids"])))
 
     async def process(self, job: dict):
-        current = self.queue.get(job['id'])
-        if current is not None:
-            current.update({key: job[key] for key in ('_prefetched', '_prefetch_next') if key in job})
-        job = current
+        job = self.queue.get(job['id'])
         if not job or job['state'] in {'succeeded', 'failed_review'} or job['state'].startswith('skipped_'):
             return
         jid, payload = job["id"], job["payload"]
@@ -2363,15 +2356,10 @@ class BotEngine:
                 feedback = correction
             if 'output_feedback' in payload:
                 feedback = (feedback or {}) | {'schema_error': payload['output_feedback']}
-            pipeline = {}
-            if '_prefetch_next' in job:
-                pipeline['before_adoption'] = job['_prefetch_next']
-            if '_prefetched' in job:
-                pipeline['prefetched'] = job['_prefetched']
             try:
                 candidates = await memory.propose(sources, context_ids=payload.get("context_ids"),
                     review_feedback=feedback,
-                    preserve_chat_mood=memory.schema_version()==2 and not payload.get('chat_feeling'), **pipeline)
+                    preserve_chat_mood=False)
             except InvalidMemoryOutput as exc:
                 self._defer_memory_output(job, exc)
                 return
@@ -2431,6 +2419,8 @@ class BotEngine:
                     self.queue.finish(job['id'],'pending',ready_at=self.clock().timestamp()+.5)
                 return
         ineligible = bool(payload.get('content_skipped'))
+        eligible = []
+        to_review = []
         for i, raw in enumerate(payload["proposals"]):
             if i in payload["applied"] or i in payload.get('content_skipped', []):
                 continue
@@ -2494,22 +2484,32 @@ class BotEngine:
                     self.queue.payload(job['id'],payload)
                     self.queue.finish(job['id'],'pending',ready_at=self.clock().timestamp()+.5)
                 return
-            reviewed = False
-            if (proposal.tier in {"important","long_term"} or existing or proposal.distilled_from or proposal.persona_id is not None
-                    or has_quoted_sources or payload.get('review_feedback')
+            eligible.append((i, proposal, existing))
+            if (proposal.tier in {"important", "long_term"} or existing or proposal.distilled_from
+                    or proposal.persona_id is not None or has_quoted_sources or payload.get('review_feedback')
                     or str(i) in payload.get('content_rounds', {})):
-                if '_prefetch_next' in job:
-                    job['_prefetch_next']()
-                validation = payload.get('review_validation_feedback') or {}
-                try:
-                    options = {'validation_feedback': validation['reason']} if validation.get('index') == i else {}
-                    reviewed, reason = await memory.review(proposal, payload["messages"], **options)
-                except ValueError as exc:
-                    payload['review_validation_feedback'] = {'index': i, 'reason': validation_detail(exc)}
-                    self.queue.payload(job['id'], payload)
-                    raise
-                if validation.get('index') == i:
-                    payload.pop('review_validation_feedback', None)
+                to_review.append((i, proposal))
+
+        decisions = {}
+        if to_review:
+            validation = payload.get('review_validation_feedback') or {}
+            options = {'validation_feedback': validation['reason']} if validation.get('reason') else {}
+            try:
+                if len(to_review) == 1:
+                    index, candidate = to_review[0]
+                    decisions[index] = await memory.review(candidate, payload["messages"], **options)
+                else:
+                    decisions = await memory.review_batch(to_review, payload["messages"], **options)
+            except ValueError as exc:
+                payload['review_validation_feedback'] = {'reason': validation_detail(exc)}
+                self.queue.payload(job['id'], payload)
+                raise
+            payload.pop('review_validation_feedback', None)
+
+        for i, proposal, existing in eligible:
+            reviewed = False
+            if i in decisions:
+                reviewed, reason = decisions[i]
                 if not reviewed:
                     if self._return_memory_candidate(job, memory, i, proposal, existing, 'memory_review',
                                                       reason or '审核未确认原文能够支持该候选'):
@@ -2893,47 +2893,13 @@ class BotEngine:
                                                     auxiliary=verified('auxiliary'), vision=verified('vision'))
             await asyncio.sleep(60)
 
-    async def _prepare_queued_memory(self, key, payload):
-        memory, _ = self.services_for(key)
-        return await memory.prefetch_proposals(
-            [Message(**raw) for raw in payload['messages']], context_ids=payload.get('context_ids'),
-            preserve_chat_mood=memory.schema_version() == 2 and not payload.get('chat_feeling'))
-
-    def _can_prefetch_memory(self, job):
-        payload = job['payload']
-        return (bool(payload.get('messages'))
-                and payload.get('persona_id', self.settings.persona_id) == self.settings.persona_id
-                and self.settings.allows_conversation(payload.get('group_id', self.settings.group_id))
-                and not any(field in payload for field in ('proposals', 'review_feedback', 'output_feedback',
-                                                            'content_feedback', 'failure_history')))
-
     async def _worker(self, kinds: list[str]):
         fresh_streak = 0
         fresh_turns = {'scan': 4, 'image': 1, 'memory': 1}.get(kinds[0], 0)
-        next_memory = None
         active_claim = None
 
-        def prefetch_next():
-            nonlocal next_memory
-            if next_memory is not None or not self.allowed():
-                return
-            states = getattr(self.models, 'states', {})
-            if any(states.get(role, {}).get('status') in {'unavailable', 'needs_attention'}
-                   for role in ('auxiliary', 'memory')):
-                return
-            next_memory = self.queue.claim(self.clock().timestamp(), kinds=['memory'],
-                                           prefer_fresh=True, recovery_turn=fresh_streak >= 1,
-                                           accept=self._can_prefetch_memory)
-            if next_memory is None:
-                return
-            payload = next_memory['payload']
-            key = payload.get('group_id', self.settings.group_id)
-            self._memory_prefetch = asyncio.create_task(
-                self._prepare_queued_memory(key, payload), name='bot-memory-prefetch')
-            next_memory['_prefetched'] = self._memory_prefetch
-
         async def iteration():
-            nonlocal next_memory, fresh_streak, active_claim
+            nonlocal fresh_streak, active_claim
             changed = self.queue.changed
             if (not self.settings.ready or not self.settings.runtime_enabled
                 or self.configuration_changed.is_set()):
@@ -2951,15 +2917,10 @@ class BotEngine:
             job = None
             now = self.clock().timestamp()
             if permitted:
-                if next_memory is not None:
-                    job, next_memory = next_memory, None
-                else:
-                    job = self.queue.claim(now, kinds=permitted,
-                        prefer_fresh=fresh_turns > 0, recovery_turn=fresh_streak >= fresh_turns > 0)
+                job = self.queue.claim(now, kinds=permitted,
+                    prefer_fresh=fresh_turns > 0, recovery_turn=fresh_streak >= fresh_turns > 0)
                 if job and fresh_turns:
                     fresh_streak = 0 if job['replay'] else min(fresh_streak + 1, fresh_turns)
-                    if kinds == ['memory']:
-                        job['_prefetch_next'] = prefetch_next
             if not job:
                 if 'learning' in permitted:
                     try:
@@ -3050,12 +3011,6 @@ class BotEngine:
                 self.queue.defer(job["id"], f"任务需要人工检查 ({type(exc).__name__})：{exc}",
                                  now=self.clock().timestamp(), needs_attention=True)
             finally:
-                if (prefetched := job.get('_prefetched')) is not None:
-                    if not prefetched.done():
-                        prefetched.cancel()
-                    await asyncio.gather(prefetched, return_exceptions=True)
-                    if self._memory_prefetch is prefetched:
-                        self._memory_prefetch = None
                 # Expired/cached jobs may complete without awaiting any I/O.
                 await asyncio.sleep(0)
 

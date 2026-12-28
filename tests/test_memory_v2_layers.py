@@ -86,7 +86,7 @@ def test_v2_prompt_has_one_long_term_layer_and_retains_evidence_boundaries():
     from buwubot.memory_prompts import MEMORY_ADOPTION_PROMPT, schema_prompt
     prompt=schema_prompt(MEMORY_ADOPTION_PROMPT,2)
     assert 'secondary' not in prompt and 'important' not in prompt and '两层只在' not in prompt
-    for required in ['significance','confidence','引用','QQ','source_message_ids','不删除近期经过']:
+    for required in ['significance','confidence','引用','用户ID','member_names','source_message_ids','不删除近期经过']:
         assert required in prompt
     assert schema_prompt(MEMORY_ADOPTION_PROMPT,1)==MEMORY_ADOPTION_PROMPT
 
@@ -119,7 +119,7 @@ async def test_schema_switch_replans_only_uncommitted_material_and_keeps_applied
     store.close()
 
 
-async def test_v2_preparation_and_adoption_use_new_contract_and_trusted_schema_version(tmp_path):
+async def test_v2_extraction_uses_new_contract_and_trusted_schema_version(tmp_path):
     from buwubot.models import Completion
 
     store,memory,_=setup_memory(tmp_path)
@@ -135,7 +135,8 @@ async def test_v2_preparation_and_adoption_use_new_contract_and_trusted_schema_v
     memory.models=Models()
     result=await memory.propose([memory.archive.get('123:id:1')])
     assert result[0].memory_schema_version==2 and result[0].significance==.8
-    assert all('secondary' not in text and 'important' not in text for text in prompts)
+    assert len(prompts) == 1
+    assert 'secondary' not in prompts[0] and 'important' not in prompts[0]
     store.close()
 
 

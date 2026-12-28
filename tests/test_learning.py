@@ -699,13 +699,13 @@ async def test_personal_memory_extraction_and_review_receive_actual_learning_sco
             assert len(evidence) == 1 and evidence[0]["phase"] == phase
             assert evidence[0]["coverage"] == ("not_read" if phase == "selected" else "captions_only")
             calls.append(role)
-            return Completion("", cfg.primary_model, {"memories":[]} if role in {"auxiliary", "memory"} else
+            return Completion("", cfg.primary_model, {"memories":[]} if role == "memory" else
                               {"approved":False,"reason":"承诺不等于已经看完"})
     service.memory.models = Check()
     assert await service.memory.propose([own]) == []
     proposal = MemoryProposal(group_id=cfg.group_id, persona_id=cfg.persona_id,
         content="AI助手已看完视频",source_message_ids=[own.id])
     assert (await service.memory.review(proposal,[vars(own)]))[0] is False
-    assert calls == ["auxiliary", "memory", "review"]
+    assert calls == ["memory", "review"]
     await service.close()
     store.close()

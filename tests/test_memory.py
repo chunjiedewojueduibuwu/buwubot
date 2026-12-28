@@ -438,9 +438,10 @@ async def test_member_introduction_preserves_quoted_identity_in_extraction_and_r
             calls.append(role)
             assert data['quoted_messages'][0]['user_id'] == '22'
             assert data['quoted_messages'][0]['message_id'] == '1'
-            if role in {'auxiliary', 'memory'}:
+            if role == 'memory':
                 assert data['messages'][0]['user_id'] == '33'
-                result = {'memories':[{'subject_id':'22','content':'甲也被称为木弓，介绍人如此称呼他',
+                result = {'member_names': [{'user_id': '22', 'preferred_name': ' 木弓 '}],
+                    'memories':[{'subject_id':'22','content':'甲也被称为木弓，介绍人如此称呼他',
                     'source_message_ids':[introduction.id], 'tier':'secondary'}]}
             else:
                 assert data['candidate']['subject_id'] == '22'
@@ -449,8 +450,10 @@ async def test_member_introduction_preserves_quoted_identity_in_extraction_and_r
     service.models = Models()
     try:
         candidate, = await service.propose([introduction])
+        assert service.archive.preferred_names('123', {'22'}) == {'22': '木弓'}
+        assert store.rows("SELECT display_name FROM members WHERE user_id='22'")[0][0] == '甲'
         assert (await service.review(candidate, [vars(introduction)]))[0]
-        assert calls == ['auxiliary', 'memory', 'review']
+        assert calls == ['memory', 'review']
     finally:
         store.close()
 
@@ -498,5 +501,47 @@ def test_cleanup_strips_expired_jobs_and_prunes_old_unreferenced_shells_in_batch
         assert service.cleanup(now=base, prune_limit=10) == 1
         remaining_ids = {r["id"] for r in store.rows("SELECT id FROM jobs")}
         assert remaining_ids == {"old_outgoing", "old_active", "mid_done", "fresh_done"}
+    finally:
+        store.close()
+
+
+async def test_member_names_only_accept_batch_participants_and_valid_names(tmp_path):
+    from buwubot.models import Completion
+
+    store, service, _ = setup_memory(tmp_path)
+    message = service.archive.get('123:id:1')
+    message.segments.extend({'type': 'at', 'data': {'qq': uid}} for uid in ('33', '11'))
+    names = [('33', ' 阿简 '), ('11', '自己'), ('99', '陌生人'), (22, '数字'),
+             ('22', ' '), ('22', '长' * 41), ('22', None)]
+
+    class Models:
+        async def call(self, role, payload, **kwargs):
+            return Completion('', service.settings.primary_model, {'memories': [], 'member_names': [
+                {'user_id': uid, 'preferred_name': name} for uid, name in names] + [None]})
+
+    service.models = Models()
+    try:
+        assert await service.propose([message]) == []
+        rows = store.rows("SELECT user_id,display_name,preferred_name FROM members WHERE preferred_name<>''")
+        assert [tuple(row) for row in rows] == [('33', '阿简', '阿简')]
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize('indices', [[1], [1, 1], [1, 3], [True, 2]])
+async def test_batch_review_rejects_incomplete_or_invalid_indices(tmp_path, indices):
+    from buwubot.models import Completion
+
+    store, service, _ = setup_memory(tmp_path)
+
+    class Models:
+        async def call(self, role, payload, **kwargs):
+            return Completion('', 'reviewer', {'reviews': [
+                {'index': index, 'approved': True, 'reason': 'ok'} for index in indices]})
+
+    service.models = Models()
+    try:
+        with pytest.raises(ValueError, match='reviews|index'):
+            await service.review_batch([(1, proposal()), (2, proposal())], [vars(service.archive.get('123:id:1'))])
     finally:
         store.close()

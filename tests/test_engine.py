@@ -89,14 +89,13 @@ async def test_memory_worker_alternates_fresh_batches_and_replays(tmp_path):
         store.close()
 
 
-async def test_memory_worker_prefetches_only_auxiliary_before_first_adoption_finishes(tmp_path):
+async def test_v2_memory_worker_extracts_once_per_batch_with_feelings_enabled(tmp_path):
     import asyncio
     import json
 
     now = datetime(2026, 10, 21, 10, tzinfo=ZoneInfo('Asia/Shanghai'))
     store, engine, _, models = build(tmp_path, lambda: now)
-    first_adoption = asyncio.Event()
-    second_extraction = asyncio.Event()
+    store.set_state('memory_schema_version', 2)
     calls = []
     ids = []
     for index in (1, 2):
@@ -110,12 +109,7 @@ async def test_memory_worker_prefetches_only_auxiliary_before_first_adoption_fin
     async def call(role, payload, **kwargs):
         text = json.loads(payload[-1]['content'])['messages'][0]['text']
         calls.append((role, text))
-        if (role, text) == ('memory', '1'):
-            first_adoption.set()
-            await second_extraction.wait()
-        if (role, text) == ('auxiliary', '2'):
-            assert first_adoption.is_set()
-            second_extraction.set()
+        assert json.loads(payload[-1]['content'])['allow_feeling_proposals'] is True
         if (role, text) == ('memory', '2'):
             assert engine.queue.get(ids[0])['state'] == 'succeeded'
             engine._stopping = True
@@ -124,7 +118,7 @@ async def test_memory_worker_prefetches_only_auxiliary_before_first_adoption_fin
     models.call = call
     try:
         await asyncio.wait_for(engine._worker(['memory']), 2)
-        assert calls == [('auxiliary', '1'), ('memory', '1'), ('auxiliary', '2'), ('memory', '2')]
+        assert calls == [('memory', '1'), ('memory', '2')]
         assert all(engine.queue.get(jid)['state'] == 'succeeded' for jid in ids)
     finally:
         store.close()
@@ -2116,7 +2110,7 @@ async def test_quoted_member_memory_requires_review_even_for_secondary_tier(tmp_
     try:
         await engine.process(engine.queue.get(jid))
         assert engine.queue.get(jid)['state'] == 'pending'
-        assert roles == ['auxiliary', 'memory', 'review']
+        assert roles == ['memory', 'review']
         assert not store.rows('SELECT id FROM memories')
     finally:
         store.close()
@@ -2172,7 +2166,7 @@ async def test_memory_review_uses_feedback_across_restart_until_approved_or_exha
             assert finished['payload']['content_corrections'] == 3
             assert finished['payload']['last_failure'] == 'Evidence checked'
             assert not store.rows('SELECT id FROM memories')
-        assert roles == ['auxiliary', 'memory', 'review'] * (1 if approved else 3)
+        assert roles == ['memory', 'review'] * (1 if approved else 3)
     finally:
         store.close()
 
@@ -2272,7 +2266,7 @@ async def test_v2_missing_significance_is_sent_to_both_memory_stages(tmp_path, c
         assert waiting['next_attempt'] <= now.timestamp() + 1
         assert waiting['payload']['failure_history'][-1]['stage'] == 'memory_output_validation'
         await engine.process(waiting)
-        assert feedback == ['auxiliary','memory']
+        assert feedback == ['memory']
         assert engine.queue.get(jid)['state'] == 'succeeded'
         assert len(store.rows('SELECT id FROM memories')) == 1
     finally:
@@ -2311,7 +2305,7 @@ async def test_low_memory_confidence_sends_specific_feedback_and_preserves_other
         for _ in range(2 if corrected else 4):
             await engine.process(engine.queue.get(jid))
         assert engine.queue.get(jid)['state'] == 'succeeded'
-        assert len(requests) == (2 if corrected else 6)
+        assert len(requests) == (1 if corrected else 3)
         assert all('0.7 低于 0.75' in item['reason'] for item in requests)
         saved = {row['content'] for row in store.rows('SELECT content FROM memories')}
         assert saved == ({'Uses Firefox','Plans to try another browser'} if corrected else {'Uses Firefox'})
@@ -2392,7 +2386,7 @@ async def test_memory_candidate_correction_preserves_manual_edits_and_committed_
         assert engine.queue.get(jid)['state'] == ('succeeded' if protected == 'partial' else 'skipped_ineligible')
         assert 'content_feedback' not in engine.queue.get(jid)['payload']
         assert engine.memory.get(mid) == before
-        assert calls == (['review','auxiliary','memory'] if protected == 'partial' else ['review'])
+        assert calls == (['review','memory'] if protected == 'partial' else ['review'])
     finally:
         store.close()
 
@@ -2447,5 +2441,46 @@ async def test_worker_yields_between_immediately_completed_jobs(tmp_path):
     try:
         await asyncio.gather(engine._worker(['reply']), observe())
         assert observed[0] < 10
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize('reject_second', [True, False])
+async def test_memory_worker_reviews_multiple_candidates_once(tmp_path, reject_second):
+    import json
+
+    now = datetime(2026, 10, 25, 13, tzinfo=ZoneInfo('Asia/Shanghai'))
+    store, engine, _, models = build(tmp_path, lambda: now)
+    message = engine.ingest({'post_type': 'message', 'message_type': 'group', 'group_id': 123,
+        'self_id': 11, 'user_id': 22, 'message_id': 1, 'time': now.timestamp(),
+        'message': [{'type': 'text', 'data': {'text': '我喜欢茶，不喜欢咖啡'}}]})
+    calls = []
+
+    async def call(role, payload, **kwargs):
+        calls.append(role)
+        data = json.loads(payload[-1]['content'])
+        if role == 'memory':
+            assert 'prepared_candidates' not in data
+            return Completion('', engine.settings.primary_model, {'memories': [
+                {'subject_id': '22', 'tier': 'important', 'content': content,
+                 'source_message_ids': ['M1'], 'confidence': .95} for content in ('喜欢茶', '不喜欢咖啡')]})
+        assert role == 'review' and kwargs['exclude_model'] == engine.settings.primary_model
+        assert [entry['index'] for entry in data['candidates']] == [0, 1]
+        assert len(data['sources']) == 1
+        return Completion('', 'reviewer', {'reviews': [
+            {'index': 1, 'approved': not reject_second, 'reason': '核对否定'},
+            {'index': 0, 'approved': True, 'reason': '原文支持'}]})
+
+    models.call = call
+    jid = engine.queue.enqueue('memory', {'group_id': '123', 'messages': [vars(message)]},
+        dedupe_key='batch-review', priority=2, source_time=message.time)
+    try:
+        await engine.process(engine.queue.get(jid))
+        assert calls == ['memory', 'review']
+        job = engine.queue.get(jid)
+        assert job['payload']['applied'] == ([0] if reject_second else [0, 1])
+        assert job['state'] == ('pending' if reject_second else 'succeeded')
+        if reject_second:
+            assert job['payload']['content_feedback']['index'] == 1
     finally:
         store.close()

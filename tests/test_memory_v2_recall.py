@@ -409,3 +409,24 @@ async def test_first_local_projection_respects_serialized_budget(tmp_path):
         assert memory.get(mid)['content'] == content
     finally:
         store.close()
+
+
+async def test_enabled_conversation_recall_does_not_require_historical_tier(tmp_path, monkeypatch):
+    from buwubot.memory import MemoryService
+
+    store, writer, coordinator = setup_memory(tmp_path)
+    store.set_state('memory_schema_version', 2)
+    monkeypatch.setattr('buwubot.memory.time.time', lambda: 100)
+    monkeypatch.setattr('buwubot.memory.SHARED_MEMORY_TIERS', ('long_term',))
+    try:
+        recent = proposal().model_copy(update={'tier': 'recent', 'memory_schema_version': 2, 'significance': .5})
+        mid = await coordinator.commit(lambda: writer.commit(recent))
+        cfg, revision = store.settings()
+        cfg = cfg.model_copy(update={'group_id': '456', 'group_ids': ['123']})
+        store.save_settings(cfg, revision)
+        reader = MemoryService(store, cfg)
+        found = await reader.retrieve('咖啡', subjects=['22'])
+        assert [(item['id'], item['group_id'], item['source_conversation']) for item in found] == [
+            (mid, '123', 'group:123')]
+    finally:
+        store.close()

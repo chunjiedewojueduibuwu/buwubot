@@ -434,6 +434,13 @@ class MessageArchive:
         rows = self.store.rows("SELECT * FROM members WHERE group_id=?", (group_id,))
         return [dict(row) | {"aliases": json.loads(row["aliases"])} for row in rows]
 
+    def set_preferred_name(self, group_id: str, user_id: str, preferred_name: str):
+        with self.store.transaction() as db:
+            db.execute("INSERT INTO members(group_id,user_id,display_name,aliases,updated_at,preferred_name) "
+                       "VALUES(?,?,?,'[]',?,?) ON CONFLICT(group_id,user_id) "
+                       "DO UPDATE SET preferred_name=excluded.preferred_name",
+                       (group_id, user_id, preferred_name, time.time(), preferred_name))
+
     def preferred_names(self, group_id: str, user_ids: set[str]) -> dict[str, str]:
         """Prefer this conversation's name. A QQ account may also have a name elsewhere."""
         if not user_ids:
