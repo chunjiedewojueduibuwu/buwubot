@@ -140,11 +140,14 @@ def reply_context(context: list[dict], targets: list[Message | dict]) -> list[di
     return _split_reply_context(context, targets)[0]
 
 
-def later_chat_context(context: list[dict], targets: list[Message | dict], limit: int = 12) -> list[dict]:
+def later_chat_context(context: list[dict], targets: list[Message | dict], limit: int = 12,
+                       *, immediate: list[dict] | None = None) -> list[dict]:
     """Keep immediate follow-ups and the latest incoming messages in chronological order."""
     if limit <= 0:
         return []
     later = _split_reply_context(context, targets)[1]
+    if immediate:
+        later = list({item['id']: item for item in (*immediate, *later)}.values())
     if len(later) <= limit:
         return later
     first = min(4, limit // 2)
@@ -423,6 +426,24 @@ class MessageArchive:
             "received_order DESC LIMIT ?", (group_id, after_order, min(limit, 200))
         )
         return [self._decode(row) for row in reversed(rows)]
+
+    def immediate_followups(self, settings: Settings, targets: list[dict]) -> list[dict]:
+        """Use the same time and provider ordering as _split_reply_context."""
+        if not targets or any('time' not in item for item in targets):
+            return []
+        last = max(targets, key=lambda item: (item['time'], item.get('source_order') or 0))
+        rows = self.store.rows("""
+            SELECT * FROM messages WHERE group_id=? AND user_id<>? AND time>=?
+            AND (time>? OR (json_extract(payload,'$.source_provider')=?
+                            AND json_extract(payload,'$.source_order')>?))
+            AND id NOT IN (SELECT alias_id FROM message_aliases)
+            AND id NOT IN (SELECT value FROM json_each(?))
+            ORDER BY time, COALESCE(json_extract(payload,'$.source_order'),received_order),
+                     received_order LIMIT 4
+            """, (settings.group_id, settings.self_id, last['time'], last['time'],
+                  last.get('source_provider', ''), last.get('source_order'),
+                  json.dumps([item['id'] for item in targets])))
+        return [message_context(self._decode(row)) | {'role': 'user'} for row in rows]
 
     def incoming_order(self, group_id: str, self_id: str) -> int:
         rows = self.store.rows('SELECT max(received_order) FROM messages '

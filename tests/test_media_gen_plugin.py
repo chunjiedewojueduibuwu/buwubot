@@ -21,6 +21,25 @@ from buwubot.skill_plugins import SkillPlugins
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_video_prefers_video_links_and_skips_invalid_downloads(monkeypatch):
+    spec = importlib.util.spec_from_file_location('media_gen', ROOT / 'plugins/skills/media_gen/main.py')
+    media = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(media)
+    tried = []
+    video = b'\x1a\x45\xdf\xa3webm'
+
+    def download(url, **kwargs):
+        tried.append(url)
+        return video if url.endswith('clip.webm') else _sample_png_bytes()
+
+    monkeypatch.setattr(media, '_download_media', download)
+    text = '![封面](https://example.com/a.jpg) [视频](https://example.com/bad.mp4?part=1)'
+    data = {'choices': [{'message': {'content': text}}],
+            'data': [{'url': 'https://example.com/clip.webm'}]}
+    assert media._extract_video_bytes(data, timeout=1, api_key='') == video
+    assert tried == ['https://example.com/bad.mp4?part=1', 'https://example.com/clip.webm']
+
+
 def test_image_timeouts_cover_retry_backoff_and_download():
     manifest = json.loads((ROOT / 'plugins/skills/media_gen/plugin.json').read_text(encoding='utf-8'))
     for section, name in [('tools', 'generate_image'), ('commands', 'image_command')]:

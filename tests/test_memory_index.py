@@ -2,7 +2,7 @@ import pytest
 
 from buwubot.config import Settings
 from buwubot.coordinator import Coordinator
-from buwubot.embedding import EmbeddingIndex
+from buwubot.embedding import EmbeddingIndex, _QueryEncoder
 from buwubot.memory import MemoryProposal, MemoryService
 from buwubot.qq import MessageArchive
 from buwubot.store import Store
@@ -10,11 +10,34 @@ from buwubot.store import Store
 
 class SmallEncoderFixture:
     """An external inference substitute; Mem0, Qdrant, and SQLite stay real."""
+    def __init__(self):
+        self.calls = []
+
     def embed(self, text, memory_action=None):
+        self.calls.append(text)
         return [float("茶" in text), float("咖啡" in text), 0.1]
 
     def close(self):
         pass
+
+
+def test_query_cache_expires_and_does_not_affect_writes(monkeypatch):
+    from types import SimpleNamespace
+
+    now = 0
+    monkeypatch.setattr('buwubot.embedding.time', SimpleNamespace(monotonic=lambda: now))
+    encoder = SmallEncoderFixture()
+    cached = _QueryEncoder(encoder)
+    cached.embed('茶', 'search')[0] = 0
+    assert cached.embed('茶', 'search')[0] == 1
+    cached.embed('茶', 'add')
+    assert len(encoder.calls) == 2
+    now = 6
+    cached.embed('茶', 'search')
+    assert len(encoder.calls) == 3
+    for i in range(20):
+        cached.embed(str(i), 'search')
+    assert len(cached.cache) == 16
 
 
 async def test_mem0_outbox_replay_update_delete_and_stale_index_filter(tmp_path, monkeypatch):
@@ -36,6 +59,8 @@ async def test_mem0_outbox_replay_update_delete_and_stale_index_filter(tmp_path,
     assert index.status["state"] == "ready"
     assert await index.sync_pending() == 1
     assert (await index.search("茶", "123"))[0]["app_id"] == mid
+    assert await index.search("茶", "456") == []
+    assert index.encoder.calls.count("茶") == 1
     # Canonical deletion takes effect before the slower derived index is synchronized.
     await coordinator.commit(lambda: memory.delete(mid, expected_revision=1))
     memory.index = index

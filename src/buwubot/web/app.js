@@ -278,6 +278,18 @@ function table(headings, rows, emptyText = "暂无记录") {
     h("tbody", {}, rows.length ? rows.map(cells => h("tr", {}, cells.map(cell => h("td", {}, cell)))) :
       h("tr", {}, h("td", {colSpan:headings.length}, empty(emptyText))))));
 }
+const lastPageOffset = total => Math.max(0, Math.ceil(total / 50) - 1) * 50;
+async function fetchPage(resource, filters, nextOffset, seq) {
+  const query = new URLSearchParams({...filters, offset:nextOffset, limit:50});
+  let data = await api(resource + "?" + query);
+  const lastOffset = lastPageOffset(data.total);
+  if (seq === navSeq && nextOffset > lastOffset) {
+    nextOffset = lastOffset;
+    query.set("offset", nextOffset);
+    data = await api(resource + "?" + query);
+  }
+  return {data, nextOffset};
+}
 function pager(total, currentOffset) {
   const turn = delta => {
     if ($("#content").getAttribute("aria-busy") === "true") return;
@@ -300,26 +312,19 @@ function switchControl(name, checked, onChange, enabledText = "已开启", disab
 }
 function confirmDialog(title, message, confirmLabel = "确认") {
   return new Promise((resolve) => {
-    const dialog = $("#editor");
-    if (dialog.open) dialog.close();
-    $("#edit-title").textContent = title;
-    $("#edit-error").textContent = "";
-    $("#edit-form").querySelector('[type="submit"]').textContent = confirmLabel;
-    $("#edit-fields").replaceChildren(h("p", {}, message));
-    let settled = false;
-    const finish = (ok) => {
-      if (settled) return;
-      settled = true;
-      dialog.removeEventListener("close", onClose);
-      resolve(ok);
-    };
-    const onClose = () => finish(false);
-    dialog.addEventListener("close", onClose, {once: true});
-    $("#edit-form").onsubmit = (event) => {
-      event.preventDefault();
-      finish(true);
-      dialog.close();
-    };
+    // Keep the editor and its pending submit independent of this dialog's close event.
+    const cancel = () => dialog.close();
+    const dialog = h("dialog", {"aria-label":title, onClose:() => {
+      dialog.remove();
+      resolve(dialog.returnValue === "confirm");
+    }}, h("form", {method:"dialog"},
+      h("div", {class:"dialog-heading"}, h("h2", {}, title),
+        h("button", {type:"button", class:"text-button", "aria-label":"关闭确认窗口", onClick:cancel}, "×")),
+      h("p", {}, message),
+      h("div", {class:"form-actions"},
+        h("button", {type:"button", onClick:cancel}, "取消"),
+        h("button", {type:"submit", class:"primary", value:"confirm"}, confirmLabel))));
+    document.body.append(dialog);
     dialog.showModal();
   });
 }
@@ -899,21 +904,22 @@ function moodPanel(mood, fractionField) {
         button("恢复平静",async()=>{if(!await confirmDialog("恢复平静", "确定重置当前心情并恢复平静？", "确认重置"))return;await api("mood","POST",{revision:config.revision,operation_id:crypto.randomUUID(),reset:true});await loadMemories();})));
 }
 
-async function renderMemories(seq, nextOffset) {
+async function renderMemories(seq, requestedOffset) {
   const v2=config.memory_schema_version===2;
   const factualLayers=v2?["recent","long_term"]:["recent","secondary","important"];
-  if (page === "memory-settings") return renderMemorySettings(v2, factualLayers);
+  if (page === "memory-settings") {
+    renderMemorySettings(v2, factualLayers);
+    return requestedOffset;
+  }
   const layerOptions=["core","feeling","context","recent_batches",...factualLayers];
   const fractionField=(name,label,value,min=0,max=1)=>h("label",{class:"field"},label,
     h("input",{name,type:"number",min,max,step:"any",value,required:true}));
   const moodOnly = v2 && showMood;
-  let path = "mood";
-  if (!moodOnly) {
-    const query = new URLSearchParams({query:memoryQuery, offset:nextOffset, limit:50});
-    if (memoryTier) query.set("tier", memoryTier);
-    path = "memories?" + query;
-  }
-  const data = await api(path);
+  const filters = {query:memoryQuery};
+  if (memoryTier) filters.tier = memoryTier;
+  const {data, nextOffset} = moodOnly
+    ? {data:await api("mood"), nextOffset:requestedOffset}
+    : await fetchPage("memories", filters, requestedOffset, seq);
   if (seq !== navSeq) return;
   const search = h("form", {class:"filter-bar", onSubmit:event=>{event.preventDefault();showMood=false;memoryQuery=search.elements.query.value;memoryTier=search.elements.tier.value;offset=0;run(loadMemories);}},
     h("label",{class:"field"},"检索内容",h("input",{name:"query",value:memoryQuery,placeholder:"关键词或群友记忆"})),
@@ -926,14 +932,16 @@ async function renderMemories(seq, nextOffset) {
       moodOnly ? null : pager(data.total, nextOffset));
   if (moodOnly) {
     $("#content").replaceChildren(toolbar, moodPanel(data, fractionField));
-    return;
+    return nextOffset;
   }
+  const scopeBadge = item => scopes.memories === "all" && item.tier !== "core" && item.group_id
+    ? h("span", {class:"badge subtle"}, formatScope(item.group_id)) : null;
   const items = data.items.map(item=>item.tier==="context"?h("article",{class:"panel memory-item"},
-    h("div",{class:"item-meta"},h("span",{class:"badge"},item.display_name||item.user_id),h("span",{},date(item.time)),
+    h("div",{class:"item-meta"},h("span",{class:"badge"},item.display_name||item.user_id),scopeBadge(item),h("span",{},date(item.time)),
       item.role==="assistant"?h("span",{},"已发送"):null),
     h("p",{class:"item-text"},item.recalled?"[已撤回]":item.text||"[图片或其他消息]")):
     item.tier==="recent_batches"?h("article",{class:"panel memory-item"},
-    h("div",{class:"item-meta"},h("span",{class:"badge"},"最近批次"),h("span",{},date(item.created_at)),h("span",{},textLabel(item.state))),
+    h("div",{class:"item-meta"},h("span",{class:"badge"},"最近批次"),scopeBadge(item),h("span",{},date(item.created_at)),h("span",{},textLabel(item.state))),
     h("h3",{},"本批消息"),item.messages.map(message=>h("p",{class:"item-text"},
       `${message.display_name || message.nickname || message.user_id}：${message.recalled?"[已撤回]":message.text || "[图片或其他消息]"}`)),
     item.reason?h("p",{class:"hint"},item.reason):null,
@@ -944,7 +952,7 @@ async function renderMemories(seq, nextOffset) {
     h("article",{class:"panel memory-item"},
     h("div",{class:"item-meta"},
       h("span",{class:"badge"},textLabel(item.tier)),
-      scopes.memories==="all" && item.tier!=="core" && item.group_id ? h("span",{class:"badge subtle"},formatScope(item.group_id)) : null,
+      scopeBadge(item),
       h("span",{},item.tier==="core"?"角色共用":item.subject_id ? `QQ ${item.subject_id}` : "会话记忆"),
       h("span",{},`版本 ${item.revision}`),
       h("span",{},date(item.updated_at))),
@@ -994,6 +1002,7 @@ async function renderMemories(seq, nextOffset) {
         h("a",{href:"#persona"},"修改固定核心人设 →"))]:[]),
       h("div",{class:"memory-list"},items.length?items:empty("尚无符合条件的记忆")),
       pager(data.total, nextOffset));
+  return nextOffset;
 }
 function readFileAsBase64(file) {
   return new Promise((resolve, reject) => {
@@ -1041,7 +1050,7 @@ async function renderStickers(seq, nextOffset) {
   ]);
   if (seq !== navSeq) return;
   const missingCategory = stickerCategory && !categories.items.some(item => item.name === stickerCategory);
-  const lastOffset = Math.max(0, Math.ceil(result.total / 50) - 1) * 50;
+  const lastOffset = lastPageOffset(result.total);
   if (missingCategory || nextOffset > lastOffset) {
     nextOffset = missingCategory ? 0 : lastOffset;
     if (missingCategory) params.delete("category");
@@ -1133,9 +1142,12 @@ async function renderStickers(seq, nextOffset) {
     pager(result.total, nextOffset));
   return nextOffset;
 }
-function memberNameEditor(item, allScopes, seq) {
+function memberNameEditor(item, allScopes, seq, nameInputs) {
   const input = h("input", {type:"text", value:item.preferred_name || "", maxLength:64,
     placeholder:"留空可清除", "aria-label":`${formatScope(item.group_id)} QQ ${item.user_id} 的常用称呼`});
+  if (!nameInputs.has(item.user_id)) nameInputs.set(item.user_id, []);
+  const matching = nameInputs.get(item.user_id);
+  matching.push(input);
   const save = h("button", {type:"submit"}, "保存");
   return h("form", {class:"member-name", onSubmit:event => {
     event.preventDefault();
@@ -1145,15 +1157,15 @@ function memberNameEditor(item, allScopes, seq) {
       if (!allScopes) body.group_id = item.group_id;
       const result = await api("members/" + encodeURIComponent(item.user_id), "PATCH", body);
       if (seq !== navSeq) return;
-      input.value = result.preferred_name;
+      for (const field of matching) field.value = result.preferred_name;
       notify(result.preferred_name ? "已保存常用称呼" : "已清除常用称呼");
-      if (result.updated > 1) await loadRecords();
     }, save);
   }}, input, save);
 }
-async function renderRecords(seq, nextOffset) {
-  const params = new URLSearchParams({offset:nextOffset,limit:50}); if(recordType==="jobs" && jobState)params.set("state",jobState);
-  const [result, summary] = await Promise.all([api(recordType+"?"+params),
+async function renderRecords(seq, requestedOffset) {
+  const filters = recordType === "jobs" && jobState ? {state:jobState} : {};
+  const [{data:result, nextOffset}, summary] = await Promise.all([
+    fetchPage(recordType, filters, requestedOffset, seq),
     recordType==="jobs" ? api("jobs/summary") : null]);
   if (seq !== navSeq) return;
   const tabs = h("div",{class:"record-tabs"},[["events","决定与操作"],["jobs","后台任务"],["messages","聊天记录"],["members","成员资料"]].map(([key,title])=>
@@ -1169,10 +1181,11 @@ async function renderRecords(seq, nextOffset) {
       h("div",{},h("p",{class:"item-text"},item.message.text || "[图片或其他消息]"), item.recalled ? h("span",{class:"badge"},"已撤回") : null)]);
   } else if(recordType==="members") {
     const allScopes = scopes.records === "all";
+    const nameInputs = new Map();
     headings=["QQ 号","当前昵称",allScopes ? "常用称呼（同 QQ 全部会话）" : "常用称呼（本会话）","昵称历史"];
     rows=result.items.map(item=>[
       h("div",{},item.user_id,allScopes ? h("span",{class:"row-note"},formatScope(item.group_id)) : null),
-      item.display_name || item.nickname || "—", memberNameEditor(item, allScopes, seq),
+      item.display_name || item.nickname || "—", memberNameEditor(item, allScopes, seq, nameInputs),
       (item.aliases || []).join("、") || "—"]);
   } else {
     headings=["时间 / 类型","状态","最近情况","操作"];
@@ -1202,6 +1215,7 @@ async function renderRecords(seq, nextOffset) {
   const recordScope = ["messages", "members"].includes(recordType) ? h("div", {class:"scope-inline"}, scopeSelect(false, loadRecords)) : null;
   const topBar = h("div", {class:"bar-split bar-center"}, tabs, h("div", {class:"header-actions"}, recordScope, counts, ...jobControls, topPager));
   $("#content").replaceChildren(topBar, table(headings, rows), pager(totalCount, nextOffset));
+  return nextOffset;
 }
 const instantPages = new Set(["config", "retrieval", "memory-settings"]);
 // All filter changes and page turns share the same generation as navigation.
@@ -1237,11 +1251,11 @@ async function refresh({force = true, viewOnly = false, nextOffset = offset} = {
     setHeaderActions();
     if (page === "overview") await loadOverview(seq);
     else if (["config","persona","retrieval"].includes(page)) await loadConfig(page, seq);
-    else if (["memories","memory-settings"].includes(page)) await renderMemories(seq, nextOffset);
+    else if (["memories","memory-settings"].includes(page)) nextOffset = await renderMemories(seq, nextOffset);
     else if (page === "stickers") nextOffset = await renderStickers(seq, nextOffset);
     else if (page === "plugins") await renderPlugins(seq);
     else if (page.startsWith("activity-")) await loadActivity();
-    else await renderRecords(seq, nextOffset);
+    else nextOffset = await renderRecords(seq, nextOffset);
     if (seq !== navSeq) return;
     offset = nextOffset;
     $("#updated").textContent = "最近刷新 "+new Date().toLocaleTimeString("zh-CN",{hour12:false});

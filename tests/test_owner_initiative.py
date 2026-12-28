@@ -63,9 +63,9 @@ async def test_owner_initiative_sends_once_through_coordinator_and_does_not_nudg
             data = json.loads(payload[-1]['content'])
             assert data['persona_growth']==marker
             assert data['member_names']['22'] == 'Alex'
-            assert data['recent_chat'] == data['context']
+            assert 'context' not in data
             assert data['memory'] == [{'content':'fixture'}] and data['current_mood'] is not None
-            assert all(row['group_id'] == 'private:22' for row in data['context'])
+            assert all(row['group_id'] == 'private:22' for row in data['recent_chat'])
             return Completion('','gateway-candidate',{'text':'想和你聊会儿'})
     engine.models = Models()
     try:

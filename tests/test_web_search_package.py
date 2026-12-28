@@ -12,6 +12,22 @@ web=importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(web)
 
 
+@pytest.mark.parametrize('error, expected', [
+    (web.socket.gaierror(web.socket.EAI_NONAME, 'no such host'), 'failed'),
+    (web.socket.gaierror(web.socket.EAI_AGAIN, 'try again'), 'pending'),
+    (web.ssl.SSLCertVerificationError('invalid certificate'), 'failed'),
+    (web.ssl.SSLError('wrong version'), 'failed'),
+])
+def test_web_network_retry_classification(monkeypatch, error, expected):
+    def fail(url):
+        raise error
+
+    monkeypatch.setattr(web, 'fetch', fail)
+    result = web.execute({'tool': 'web_read', 'arguments': {'url': 'https://example.com/'}})
+    assert result['state'] == expected
+    assert ('operation_id' in result) == (expected == 'pending')
+
+
 @pytest.mark.parametrize("url",["file:///secret","http://127.0.0.1/","http://[::1]/","http://192.168.1.2/","https://user:password@example.com/","https://example.com:8765/"])
 def test_public_fetch_rejects_local_targets(url):
     with pytest.raises(ValueError):

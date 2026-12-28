@@ -178,11 +178,14 @@ async def test_adjacent_timeline_sources_remain_compact_with_sampling_count(tmp_
             'coverage': 'sampled_frames', 'sampled_frame_count': 3, 'audio_analyzed': False}
         return result
     engine.tools.handlers['read'] = read
+    engine.settings.chat_gateway_model = 'video-chat'
+    store.save_settings(engine.settings, store.settings()[1])
     class Models(SequenceModels):
         async def call(self, role, payload, **kwargs):
             data = json.loads(payload[-1]['content'])
             if data.get('task') == 'tool_sequence_notes':
-                return await super().call(role, payload, **kwargs)
+                notes = await super().call(role, payload, **kwargs)
+                return Completion('', 'video-chat', notes.data)
             assert data['sequence_notes'] == 'first second'
             assert len(data['sequence_sources']) == 1
             source = data['sequence_sources'][0]

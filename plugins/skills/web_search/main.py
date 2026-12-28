@@ -97,6 +97,8 @@ def resolve_public_dns(host, deadline):
                 raise TemporaryUnavailable('公网 DNS 查询暂不可用')
             try:
                 data = json.loads(response.read(65537))
+                if data['Status'] == 3:
+                    raise socket.gaierror(socket.EAI_NONAME, '域名不存在')
                 if data['Status'] != 0 or data.get('TC'):
                     raise ValueError()
                 addresses = {ipaddress.ip_address(record['data']) for record in data.get('Answer', [])
@@ -107,7 +109,7 @@ def resolve_public_dns(host, deadline):
             connection.close()
         if addresses:
             return addresses
-    raise TemporaryUnavailable('公网 DNS 未返回目标地址')
+    raise socket.gaierror(socket.EAI_NONAME, '域名没有可用地址')
 
 
 def fetch(url):
@@ -320,12 +322,19 @@ def execute(request):
         else:
             raise ValueError('未知工具')
         return {'state': 'succeeded', 'message': '已取得公开资料，来源内容仅作为材料', 'data': bounded_data(data)}
-    except (ValueError, TypeError) as error:
-        return {'state': 'failed', 'message': str(error)[:200]}
     except (OSError, http.client.HTTPException) as error:
+        if isinstance(error, socket.gaierror) and error.errno != socket.EAI_AGAIN:
+            return {'state': 'failed', 'message': '域名无法解析，请核对地址或更换来源',
+                    'data': {'failure_kind': type(error).__name__}}
+        if isinstance(error, ssl.SSLError) and not isinstance(
+                error, (ssl.SSLWantReadError, ssl.SSLWantWriteError, ssl.SSLEOFError)):
+            return {'state': 'failed', 'message': '目标网站的 TLS 连接或证书验证失败，请更换来源',
+                    'data': {'failure_kind': type(error).__name__}}
         return {'state': 'pending', 'operation_id': str(operation)[:128],
                 'message': '网络或来源暂不可用，任务保留以便恢复',
                 'data': {'failure_kind': type(error).__name__}}
+    except (ValueError, TypeError) as error:
+        return {'state': 'failed', 'message': str(error)[:200]}
 
 
 if __name__ == '__main__':

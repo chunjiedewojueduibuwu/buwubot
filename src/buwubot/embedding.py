@@ -173,6 +173,27 @@ class APIEncoder:
         self.http.close()
 
 
+class _QueryEncoder:
+    """Share only search vectors across scopes of one serialized Mem0 index."""
+
+    def __init__(self, encoder):
+        self.encoder = encoder
+        self.cache: dict[str, tuple[float, list[float]]] = {}
+
+    def embed(self, text: str, memory_action=None) -> list[float]:
+        if memory_action != "search":
+            return self.encoder.embed(text, memory_action)
+        cached = self.cache.get(text)
+        if cached and time.monotonic() < cached[0]:
+            return cached[1].copy()
+        vector = self.encoder.embed(text, memory_action)
+        self.cache.pop(text, None)
+        if len(self.cache) >= 16:
+            self.cache.pop(next(iter(self.cache)))
+        self.cache[text] = (time.monotonic() + 5, vector.copy())
+        return vector
+
+
 class EmbeddingIndex:
     def __init__(self, store: Store, settings: Settings, data_dir: Path, *, encoder=None):
         self.store, self.settings, self.data_dir = store, settings, Path(data_dir)
@@ -251,7 +272,7 @@ class EmbeddingIndex:
         self.store.set_state("index_rebuild:"+self.fingerprint,False)
         # Mem0 1.0.11 eagerly creates its embedder. Replace that inert client before any operation.
         # No Memory() defaults, no LLM inference, no hidden embedding SDK retries.
-        self.memory.embedding_model = self.encoder
+        self.memory.embedding_model = _QueryEncoder(self.encoder)
 
     @staticmethod
     def _corrupt(directory: Path) -> bool:

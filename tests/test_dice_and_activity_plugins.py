@@ -27,6 +27,15 @@ def _load_dice_module():
     return module
 
 
+def test_large_roll_keeps_every_round_total(monkeypatch):
+    dice = _load_dice_module()
+    monkeypatch.setattr(dice.RNG, 'randint', lambda low, high: 3)
+    reply = dice.handle_command({'prefix': '.r', 'args_text': '10#100d6'})['reply']
+    assert len(reply) <= 1900 and '10#100d6' in reply
+    assert reply.splitlines()[1:] == [f'第{i}次：300' for i in range(1, 11)]
+    assert '[3, 3]' in dice.handle_command({'prefix': '.r', 'args_text': '2d6'})['reply']
+
+
 def test_dice_commands_and_tool_outputs():
     dice = _load_dice_module()
     res = dice.handle_command({'prefix': '.r', 'args_text': '3d6+2 力量'})

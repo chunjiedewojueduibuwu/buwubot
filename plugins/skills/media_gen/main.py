@@ -165,26 +165,65 @@ def _extract_image_bytes(data: dict, *, timeout: float, api_key: str) -> bytes:
 
 
 def _extract_video_bytes(data: dict, *, timeout: float, api_key: str) -> bytes:
-    choices = data.get('choices')
-    if isinstance(choices, list) and choices:
-        msg = (choices[0] or {}).get('message') or {}
-        text = _flatten_content(msg.get('content'))
-        m = DATA_VIDEO_RE.search(text)
-        if m:
-            return _decode_b64(m.group(2))
-        for link in [*MARKDOWN_LINK_RE.findall(text), *RAW_MEDIA_URL_RE.findall(text)]:
-            if link.startswith(('http://', 'https://')):
-                return _download_media(link, max_bytes=MAX_VIDEO_BYTES, timeout=timeout, api_key=api_key)
-    items = data.get('data')
-    if isinstance(items, list):
-        for entry in items:
-            if not isinstance(entry, dict):
-                continue
-            if isinstance(entry.get('b64_json'), str) and entry['b64_json'].strip():
-                return _decode_b64(entry['b64_json'])
-            url = entry.get('url')
+    links, encoded, video_links = [], [], set()
+    entries = []
+    for choice in data.get('choices') or []:
+        if not isinstance(choice, dict):
+            continue
+        message = choice.get('message')
+        content = message.get('content') if isinstance(message, dict) else None
+        text = _flatten_content(content)
+        encoded.extend(match.group(2) for match in DATA_VIDEO_RE.finditer(text))
+        for match in MARKDOWN_LINK_RE.finditer(text):
+            links.append(match.group(1))
+            if not match.group().startswith('!'):
+                video_links.add(match.group(1))
+        links.extend(RAW_MEDIA_URL_RE.findall(text))
+        if isinstance(content, list):
+            entries.extend(content)
+    if isinstance(data.get('data'), list):
+        entries.extend(data['data'])
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        if isinstance(entry.get('b64_json'), str) and entry['b64_json'].strip():
+            encoded.append(entry['b64_json'])
+        for field in ('video_url', 'url'):
+            url = entry.get(field)
+            if isinstance(url, dict):
+                url = url.get('url')
             if isinstance(url, str) and url.startswith(('http://', 'https://')):
-                return _download_media(url, max_bytes=MAX_VIDEO_BYTES, timeout=timeout, api_key=api_key)
+                links.append(url)
+                if field == 'video_url':
+                    video_links.add(url)
+
+    def priority(url):
+        path = url.partition('?')[0].partition('#')[0].lower()
+        if path.endswith(('.mp4', '.webm')):
+            return 0
+        if path.endswith(('.png', '.jpg', '.jpeg', '.webp', '.gif')):
+            return 3
+        return 1 if url in video_links or 'video' in path else 2
+
+    last_error = None
+    for raw in encoded:
+        try:
+            content = _decode_b64(raw)
+            if len(content) > MAX_VIDEO_BYTES:
+                raise ValueError('生成的视频超过 50 MB 限制')
+            _detect_video_ext(content)
+            return content
+        except ValueError as error:
+            last_error = error
+    for url in sorted(dict.fromkeys(links), key=priority):
+        try:
+            content = _download_media(url, max_bytes=MAX_VIDEO_BYTES, timeout=timeout, api_key=api_key)
+            _detect_video_ext(content)
+            return content
+        except (ValueError, httpx.HTTPError, OSError) as error:
+            last_error = error
+    if last_error:
+        raise last_error
     raise ValueError('接口已返回但未找到生成的视频数据')
 
 

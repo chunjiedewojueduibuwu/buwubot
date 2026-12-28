@@ -22,6 +22,26 @@ async def pair(tmp_path):
     return store, memory, coordinator, ids
 
 
+async def test_recent_snapshot_searches_content_across_different_tags(tmp_path):
+    store, memory, coordinator = setup_memory(tmp_path)
+    try:
+        ids = []
+        memory.archive.accept({'time': 86500, 'post_type': 'message', 'message_type': 'group',
+            'group_id': 123, 'self_id': 11, 'user_id': 33, 'message_id': 2,
+            'message': [{'type': 'text', 'data': {'text': '今天讨论了 telescope 的使用'}}]},
+            memory.settings)
+        for subject, tag, source in [('22', '昨日', '123:id:1'), ('33', '今天', '123:id:2')]:
+            item = proposal().model_copy(update={'tier': 'recent', 'tags': [tag],
+                'source_message_ids': [source], 'subject_id': subject,
+                'content': f'{tag}讨论了 telescope 的使用'})
+            ids.append(await coordinator.commit(lambda p=item: memory.commit(p)))
+        snapshot = MemoryConsolidation(memory).snapshot(teaching_ids=[ids[1]])
+        assert snapshot['focus_ids'] == [ids[1]]
+        assert {row['id'] for row in snapshot['records']} == set(ids)
+    finally:
+        store.close()
+
+
 def result(ids, kind='correction'):
     return {'relations': [{'source_id': ids[1], 'target_id': ids[0], 'kind': kind,
                            'summary': '后来明确改变了饮品偏好，旧记录保留为历史'}]}

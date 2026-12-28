@@ -1313,7 +1313,7 @@ class MemoryService:
 
     async def propose(self, messages: list[Message], *, context_ids: list[str] | None = None,
                       review_feedback: dict | None = None, preserve_chat_mood: bool = False,
-                      prefetched=None) -> list[MemoryProposal]:
+                      prefetched=None, member_names: dict[str, str] | None = None) -> list[MemoryProposal]:
         inputs = self._proposal_input(messages, context_ids, review_feedback, preserve_chat_mood)
         if inputs is None:
             return []
@@ -1327,7 +1327,8 @@ class MemoryService:
         proposals = self._parse_model_proposals('主模型采纳', result, messages, epoch=epoch,
             context_ids=context_ids, source_refs=source_refs, preserve_chat_mood=preserve_chat_mood)
         names = result.data.get('member_names')
-        if isinstance(names, list) and names and not self.has_recalled_source(source_refs.values()):
+        if (member_names is not None and isinstance(names, list) and names
+                and not self.has_recalled_source(source_refs.values())):
             participants = {m.user_id for m in messages}
             participants.update(q['quoted_user_id'] for q in data['quote_references'])
             participants.update(q['user_id'] for q in data['quoted_messages'])
@@ -1339,7 +1340,7 @@ class MemoryService:
                 uid, name = entry.get('user_id'), entry.get('preferred_name')
                 if (isinstance(uid, str) and uid.strip() and uid in participants and uid != self.settings.self_id
                         and isinstance(name, str) and 1 <= len(name.strip()) <= 40):
-                    self.archive.set_preferred_name(self.settings.group_id, uid, name.strip())
+                    member_names[uid] = name.strip()
         return proposals
 
     def _parse_model_proposals(self, stage, result, messages, *, epoch, context_ids,

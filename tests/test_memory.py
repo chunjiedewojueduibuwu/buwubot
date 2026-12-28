@@ -449,8 +449,10 @@ async def test_member_introduction_preserves_quoted_identity_in_extraction_and_r
             return Completion('fixture', service.settings.primary_model, result)
     service.models = Models()
     try:
-        candidate, = await service.propose([introduction])
-        assert service.archive.preferred_names('123', {'22'}) == {'22': '木弓'}
+        names = {}
+        candidate, = await service.propose([introduction], member_names=names)
+        assert names == {'22': '木弓'}
+        assert service.archive.preferred_names('123', {'22'}) == {}
         assert store.rows("SELECT display_name FROM members WHERE user_id='22'")[0][0] == '甲'
         assert (await service.review(candidate, [vars(introduction)]))[0]
         assert calls == ['memory', 'review']
@@ -521,9 +523,10 @@ async def test_member_names_only_accept_batch_participants_and_valid_names(tmp_p
 
     service.models = Models()
     try:
-        assert await service.propose([message]) == []
-        rows = store.rows("SELECT user_id,display_name,preferred_name FROM members WHERE preferred_name<>''")
-        assert [tuple(row) for row in rows] == [('33', '阿简', '阿简')]
+        candidates = {}
+        assert await service.propose([message], member_names=candidates) == []
+        assert candidates == {'33': '阿简'}
+        assert not store.rows("SELECT 1 FROM members WHERE preferred_name<>''")
     finally:
         store.close()
 

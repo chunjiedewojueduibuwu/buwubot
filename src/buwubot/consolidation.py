@@ -134,7 +134,8 @@ class MemoryConsolidation:
         records = {item['id']: item for item in focus}
         # ponytail: bounded batches and existing lexical/person candidates; no new graph database.
         for item in focus:
-            for candidate in self.memory.search_text(' '.join(item['tags']), group_id=cfg.group_id,
+            query = ' '.join(item['tags']) + ' ' + item['content'][:120]
+            for candidate in self.memory.search_text(query, group_id=cfg.group_id,
                     subjects=[item['subject_id']], limit=12):
                 record = self._record(candidate['id'])
                 if record and len(records) < 48:

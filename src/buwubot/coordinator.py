@@ -403,6 +403,20 @@ class Coordinator:
             "WHERE o.status='sent' AND json_extract(j.payload,'$.delivery_parent')=? "
             "ORDER BY o.started_at,j.rowid",(jid,))]
 
+    def discard_ambient_draft(self, jid, payload, *, ready_at=None):
+        """Charge both generation and delivery invalidations to the root reply."""
+        for key in ('delivery_job_id', 'response_batches', 'segments', 'persona_hash', 'feeling_recalls'):
+            payload.pop(key, None)
+        payload['ambient_refreshes'] = int(payload.get('ambient_refreshes', 0)) + 1
+        exhausted = payload['ambient_refreshes'] >= 3
+        with self.store.transaction():
+            if exhausted:
+                payload['silence_reason'] = '群内连续出现新消息，停止重复重算非定向回复'
+                self.store.event('decision', payload['silence_reason'], {'job_id': jid})
+            self.queue.payload(jid, payload)
+            self.queue.finish(jid, 'skipped_silent' if exhausted else 'pending',
+                              ready_at=None if exhausted else ready_at)
+
     def refresh_ambient(self, job):
         """Under the send lock, discard only unsent drafts overtaken by new chat."""
         root = self.queue.get(job['payload'].get('delivery_parent','')) if job['kind']=='delivery' else job
@@ -423,10 +437,7 @@ class Coordinator:
                 if child['state']!='succeeded':
                     self.queue.finish(child['id'],'skipped_expired')
                 payload['delivery_serial'] = payload.get('delivery_serial',0)+1
-            for key in ('delivery_job_id','response_batches','segments','persona_hash','feeling_recalls'):
-                payload.pop(key,None)
-            self.queue.payload(root['id'],payload)
-            self.queue.finish(root['id'],'pending')
+            self.discard_ambient_draft(root['id'], payload)
         return True
 
     def _consume_response_child(self, root, child, now, finish_root):

@@ -103,16 +103,20 @@ def format_roll(label: str, results: list[dict], *, reason: str = '') -> str:
     head = f'🎲 掷骰（{reason}）' if reason else '🎲 掷骰 '
     if len(results) == 1:
         item = results[0]
-        if item['detail'] == str(item['total']):
-            return f'{head}{label} = {item["total"]}'
-        return f'{head}{label} = {item["detail"]} = {item["total"]}'
-    lines = [f'{head}{label}：']
-    for idx, item in enumerate(results, 1):
-        if item['detail'] == str(item['total']):
-            lines.append(f'第{idx}次：{item["total"]}')
-        else:
-            lines.append(f'第{idx}次：{item["detail"]} = {item["total"]}')
-    return '\n'.join(lines)
+        detailed = f'{head}{label} = {item["detail"]} = {item["total"]}'
+        if item['detail'] != str(item['total']) and len(detailed) <= 1900:
+            return detailed
+        totals = f' = {item["total"]}'
+    else:
+        lines = [f'{head}{label}：']
+        for idx, item in enumerate(results, 1):
+            detail = '' if item['detail'] == str(item['total']) else f'{item["detail"]} = '
+            lines.append(f'第{idx}次：{detail}{item["total"]}')
+        detailed = '\n'.join(lines)
+        if len(detailed) <= 1900:
+            return detailed
+        totals = '：' + ''.join(f'\n第{idx}次：{item["total"]}' for idx, item in enumerate(results, 1))
+    return (head + label)[:1900 - len(totals)] + totals
 
 
 def judge_check(roll: int, target: int) -> str:

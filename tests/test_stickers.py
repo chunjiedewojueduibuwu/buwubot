@@ -549,7 +549,7 @@ async def test_admin_curated_sticker_import_and_collection_endpoints(tmp_path):
 
 
 @pytest.mark.parametrize(("initial", "current", "status"), [
-    ("", "11", 200), ("", "", 409), ("11", "22", 409),
+    ("11", "11", 200), ("", "11", 409), ("", "", 409), ("11", "22", 409),
 ])
 def test_sticker_import_rechecks_account_at_commit(tmp_path, monkeypatch, initial, current, status):
     from types import SimpleNamespace

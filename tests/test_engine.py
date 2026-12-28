@@ -271,6 +271,52 @@ def command_message(engine, mid=1, text=".rh", segments=None):
                    "tester", "tester", text, segments or [])
 
 
+@pytest.mark.parametrize('change', ['unrelated', 'removed', 'endpoint', 'disabled'])
+async def test_direct_command_during_reconfiguration(command_engine, monkeypatch, change):
+    import buwubot.engine as runtime
+
+    engine, qq = command_engine
+    engine.channels = runtime.ChannelRegistry()
+    engine.channels.register('qq', lambda settings: QQFixture())
+    monkeypatch.setattr(runtime, 'ModelClient', lambda *args, **kwargs: ModelsFixture())
+    engine.skill_plugins.match_command = lambda text: {'command': None, 'plugin_id': 'image'}
+    running, release = asyncio.Event(), asyncio.Event()
+
+    async def generate(*args, **kwargs):
+        running.set()
+        await release.wait()
+        return {'handled': True, 'reply': '生成完成'}
+
+    engine.skill_plugins.run_command = generate
+    try:
+        engine.ingest(command_message(engine, text='.img cat'))
+        task, = engine._direct_command_tasks
+        await asyncio.wait_for(running.wait(), 1)
+        cfg, revision = engine.store.settings()
+        if change == 'removed':
+            cfg.group_id = '456'
+        elif change == 'endpoint':
+            cfg.qq_url = 'http://127.0.0.1:9000'
+        elif change == 'disabled':
+            cfg.runtime_enabled = False
+        else:
+            cfg.persona = '新设定'
+        engine.store.save_settings(cfg, revision)
+        engine.configuration_changed.set()
+        release.set()
+        await asyncio.sleep(0)
+        assert not qq.sent and not task.done()
+        await engine._configure()
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 1)
+        if change == 'unrelated':
+            assert engine.qq is qq and task.result() is None
+            assert [segments[0]['data']['text'] for _, segments, _ in qq.sent] == ['生成完成']
+        else:
+            assert task.cancelled() and not qq.sent
+    finally:
+        await engine.close()
+
+
 @pytest.mark.parametrize("delivery", ["disabled", "failed", "unconfirmed", "sent"])
 async def test_hidden_roll_checks_private_delivery_before_announcing(command_engine, delivery):
     engine, qq = command_engine
@@ -956,7 +1002,7 @@ async def test_reconfigure_stops_old_workers_before_closing_clients_and_resizes_
     engine.models = OldModels()
     worker = asyncio.create_task(old_worker())
     command = asyncio.create_task(asyncio.Event().wait())
-    engine._direct_command_tasks.add(command)
+    engine._direct_command_tasks[command] = '123'
     engine._workers = [worker]
     await entered.wait()
     cfg, revision = store.settings()
@@ -2461,9 +2507,11 @@ async def test_memory_worker_reviews_multiple_candidates_once(tmp_path, reject_s
         data = json.loads(payload[-1]['content'])
         if role == 'memory':
             assert 'prepared_candidates' not in data
-            return Completion('', engine.settings.primary_model, {'memories': [
-                {'subject_id': '22', 'tier': 'important', 'content': content,
+            return Completion('', engine.settings.primary_model, {
+                'member_names': [{'user_id': '22', 'preferred_name': '阿茶'}],
+                'memories': [{'subject_id': '22', 'tier': 'important', 'content': content,
                  'source_message_ids': ['M1'], 'confidence': .95} for content in ('喜欢茶', '不喜欢咖啡')]})
+        assert not engine.memory.archive.preferred_names('123', {'22'})
         assert role == 'review' and kwargs['exclude_model'] == engine.settings.primary_model
         assert [entry['index'] for entry in data['candidates']] == [0, 1]
         assert len(data['sources']) == 1
@@ -2480,7 +2528,42 @@ async def test_memory_worker_reviews_multiple_candidates_once(tmp_path, reject_s
         job = engine.queue.get(jid)
         assert job['payload']['applied'] == ([0] if reject_second else [0, 1])
         assert job['state'] == ('pending' if reject_second else 'succeeded')
+        assert engine.memory.archive.preferred_names('123', {'22'}) == (
+            {} if reject_second else {'22': '阿茶'})
         if reject_second:
             assert job['payload']['content_feedback']['index'] == 1
+    finally:
+        store.close()
+
+
+async def test_rejected_first_candidate_does_not_delay_or_repeat_approved_memory(tmp_path):
+    now = datetime(2026, 10, 25, 13, tzinfo=ZoneInfo('Asia/Shanghai'))
+    store, engine, _, models = build(tmp_path, lambda: now)
+    source = engine.ingest(command_message(engine, text='叫我阿茶，我喜欢茶'))
+    names = [{'user_id': '22', 'preferred_name': '阿茶'}]
+    batch = [{'subject_id': '22', 'tier': 'important', 'content': text,
+              'source_message_ids': ['M1']} for text in ('叫错名字', '喜欢茶')]
+    models.call = AsyncMock(side_effect=[
+        Completion('', engine.settings.primary_model, {'memories': batch, 'member_names': names}),
+        Completion('', 'reviewer', {'reviews': [
+            {'index': 0, 'approved': False, 'reason': '称呼不对'},
+            {'index': 1, 'approved': True, 'reason': '原文支持'}]}),
+        Completion('', engine.settings.primary_model, {'memories': [], 'member_names': names}),
+        Completion('', engine.settings.primary_model, {'memories': [], 'member_names': names}),
+    ])
+    try:
+        for key in ('mixed', 'name-only'):
+            jid = engine.queue.enqueue('memory', {'group_id': '123', 'messages': [vars(source)]},
+                dedupe_key=key, priority=2, source_time=source.time)
+            await engine.process(engine.queue.get(jid))
+            if key == 'mixed':
+                pending = engine.queue.get(jid)
+                assert pending['payload']['applied'] == [1]
+                assert pending['payload']['content_feedback']['index'] == 0
+                await engine.process(pending)
+                assert not engine.memory.archive.preferred_names('123', {'22'})
+        assert engine.memory.archive.preferred_names('123', {'22'}) == {'22': '阿茶'}
+        assert [row[0] for row in store.rows('SELECT content FROM memories')] == ['喜欢茶']
+        assert [call.args[0] for call in models.call.await_args_list] == ['memory', 'review', 'memory', 'memory']
     finally:
         store.close()

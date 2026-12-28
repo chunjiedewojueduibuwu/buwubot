@@ -862,6 +862,9 @@ def register_admin(app: FastAPI):
         state = request.app.state
         cfg, _ = state.store.settings()
         _, selected = scoped_services(state, conversation_id)
+        account = selected.settings.self_id
+        if not account:
+            raise HTTPException(409, "尚未确认 QQ 账号，请登录后重试")
         raw_b64 = body.content_base64.strip()
         if "," in raw_b64 and raw_b64.startswith("data:"):
             raw_b64 = raw_b64.split(",", 1)[1]
@@ -902,7 +905,7 @@ def register_admin(app: FastAPI):
             _, current = scoped_services(state, selected.settings.group_id)
             if not current.settings.self_id:
                 raise HTTPException(409, "尚未确认 QQ 账号，请登录后重试")
-            if selected.settings.self_id and selected.settings.self_id != current.settings.self_id:
+            if account != current.settings.self_id:
                 raise HTTPException(409, "QQ 账号已变化，请刷新后重试")
             return current.import_curated(
                 asset["hash"], category=category, meaning=meaning, tags=assessment.tags)

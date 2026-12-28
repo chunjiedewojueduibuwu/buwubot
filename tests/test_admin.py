@@ -302,3 +302,35 @@ def test_members_paginate_after_combining_scopes(tmp_path):
         assert group == {"total": 53, "items": last["items"][:2]}
         assert client.get("/api/members?offset=-1").status_code == 422
         assert client.get("/api/members?limit=201").status_code == 422
+
+
+def test_sticker_import_checks_account_before_media_and_again_at_commit(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from buwubot.config import Settings
+
+    with TestClient(create_app(tmp_path, run_bot=False), base_url="http://127.0.0.1:8765") as client:
+        state = client.app.state
+        state.bot = SimpleNamespace(settings=Settings(), models=object(), close=AsyncMock())
+        save = Mock(return_value={"hash": "a" * 64})
+        monkeypatch.setattr(state.media, "save", save)
+
+        async def switch_account(*args, **kwargs):
+            state.bot.settings.self_id = "22"
+            return SimpleNamespace(category="happy", meaning="cat", tags=[])
+
+        classify = AsyncMock(side_effect=switch_account)
+        monkeypatch.setattr("buwubot.admin.classify", classify)
+        body = {"content_base64": "Y2F0"}
+        missing = client.post("/api/stickers/import", json=body)
+        assert missing.status_code == 409
+        save.assert_not_called()
+        classify.assert_not_called()
+
+        state.bot.settings.self_id = "11"
+        changed = client.post("/api/stickers/import", json=body)
+        assert changed.status_code == 409
+        save.assert_called_once_with(b"cat")
+        classify.assert_awaited_once()
+        assert not state.store.rows("SELECT id FROM stickers")

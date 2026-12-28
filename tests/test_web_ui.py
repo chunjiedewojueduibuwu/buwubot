@@ -37,15 +37,25 @@ class Node {
     return "." + this.className === selector ? this : this.parent.closest(selector);
   }
   querySelector(selector) {
+    if (selector === '[type="submit"]') return [...this.descendants()].find(node => node.type === "submit");
     return [...this.descendants()].find(node => node.className?.split(" ").includes(selector.slice(1)));
   }
   replaceChildren(...values) { this.children = values; }
   setAttribute(key, value) { this[key] = value; }
   getAttribute(key) { return this[key]; }
-  addEventListener(key, handler) { this[key] = handler; }
+  addEventListener(key, handler) { this[key === "close" ? "onclose" : key] = handler; }
+  showModal() { this.open = true; }
+  close(value = "") {
+    this.open = false;
+    this.returnValue = value;
+    setImmediate(() => this.onclose?.());
+  }
+  remove() { this.parent.children = this.parent.children.filter(child => child !== this); }
   focus() { this.focused = true; }
 }
+class FormData {}
 const document = {
+  body: new Node(),
   querySelector(key) {
     if (!nodes.has(key)) nodes.set(key, new Node());
     return nodes.get(key);
@@ -67,6 +77,7 @@ let fetch = async url => response(url === "/api/config" ?
 (async () => {
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(page, "records");
+  const initialFetch = fetch;
   const urls = [];
   fetch = async url => {
     urls.push(url);
@@ -125,6 +136,81 @@ let fetch = async url => response(url === "/api/config" ?
   assert.equal(offset, 50);
   assert.equal(stickerCategory, "kept");
   assert.ok($("#content").querySelector(".sticker-grid"));
+
+  const patches = [];
+  fetch = async (url, options) => {
+    if (options?.method !== "PATCH") return initialFetch(url);
+    const body = JSON.parse(options.body);
+    patches.push(body);
+    return body.confirm_evictions ? response(config) : {ok:false, status:409, json:async () =>
+      ({detail:{eviction_count:1, eviction_preview:"preview"}})};
+  };
+  const editor = $("#editor"), form = $("#edit-form"), submitter = h("button", {type:"submit"});
+  form.append(submitter);
+  showEditor("容量设置", [], () => saveConfig({sticker_total:1}));
+  for (const confirm of [false, true]) {
+    const saving = form.onsubmit({preventDefault(){}, currentTarget:form, submitter});
+    await new Promise(resolve => setImmediate(resolve));
+    const dialog = document.body.children.at(-1);
+    assert.ok(editor.open && submitter.disabled && dialog.open);
+    const submit = dialog.querySelector('[type="submit"]');
+    assert.equal(dialog.children[0].method, "dialog");
+    assert.ok(!submit.disabled);
+    if (confirm) dialog.close(submit.value);
+    else submit.parent.children[0].click();
+    await saving;
+    assert.equal(editor.open, !confirm);
+    assert.equal(submitter.disabled, false);
+    assert.equal(document.body.children.length, 0);
+  }
+  assert.deepEqual(patches.map(p => p.confirm_evictions), [false, false, true]);
+  assert.equal(patches.at(-1).eviction_preview, "preview");
+
+  showMood = false;
+  scopes.memories = "all";
+  jobState = "retry_wait";
+  const fixtures = {
+    memories: [{tier:"context", group_id:"123"}, {tier:"recent_batches", group_id:"private:42",
+      messages:[], replies:[], already_answered:[]}],
+    members: ["11","11","22"].map((user_id, i) => ({user_id, group_id:String(i+1)})),
+    jobs: [],
+  };
+  for (const resource of ["memories", "jobs", "members"]) {
+    page = resource === "memories" ? "memories" : "records";
+    recordType = resource;
+    const starts = [];
+    fetch = async url => {
+      if (url === "/api/jobs/summary") return response({items:[{category:"timeout", retrying:1, stopped:0}]});
+      const {pathname, searchParams} = new URL(url, "http://localhost");
+      assert.equal(pathname, "/api/" + resource);
+      if (resource === "jobs") assert.equal(searchParams.get("state"), "retry_wait");
+      const start = Number(searchParams.get("offset"));
+      starts.push(start);
+      const total = resource === "members" ? 53 : resource === "jobs" ? 0 : 50;
+      return response({total, items:start >= total ? [] : fixtures[resource]});
+    };
+    await refresh({viewOnly:true, nextOffset:resource === "members" ? 100 : 50});
+    assert.deepEqual(starts, resource === "members" ? [100, 50] : [50, 0]);
+    assert.equal(offset, starts[1]);
+    if (resource === "memories") {
+      const badges = [...$("#content").descendants()].filter(node => node.className === "badge subtle");
+      assert.deepEqual(badges.map(node => node.children[0]), ["群 123", "私聊 42"]);
+    }
+    if (resource === "jobs") assert.ok($("#content").querySelector(".popover-details").querySelector(".popover-panel"));
+  }
+  const editors = [...$("#content").descendants()].filter(node => node.className === "member-name");
+  editors[0].children[0].value = " Alice ";
+  editors[2].children[0].value = "draft";
+  const saves = [];
+  fetch = async (url, options) => {
+    saves.push([url, options.method]);
+    return response({updated:2, preferred_name:"Alice"});
+  };
+  editors[0].submit({preventDefault(){}});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(saves, [["/api/members/11?conversation_id=all", "PATCH"]]);
+  assert.deepEqual(editors.map(form => form.children[0].value), ["Alice", "Alice", "draft"]);
+  clearTimeout(toastTimer);
   page = "records";
   offset = 0;
 
@@ -181,3 +267,10 @@ let fetch = async url => response(url === "/api/config" ?
 """
     subprocess.run([node, "-"], input=harness + script.read_text(encoding="utf-8") + checks,
                    encoding="utf-8", check=True, timeout=15)
+
+
+def test_mobile_job_summary_stays_in_flow():
+    css = (Path(__file__).parents[1] / "src/buwubot/web/app.css").read_text(encoding="utf-8")
+    mobile = css.split("@media (max-width: 760px) {", 1)[1].split("@media", 1)[0]
+    panel = mobile.split(".popover-panel {", 1)[1].split("}", 1)[0]
+    assert "position: static" in panel and "min-width: 0" in panel and "max-width: 100%" in panel
