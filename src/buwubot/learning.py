@@ -18,7 +18,7 @@ import certifi
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .coordinator import JobQueue, WorkPaused
+from .coordinator import WorkPaused
 from .memory import KNOWLEDGE_SCOPE, MemoryProposal, ReviewRequired
 from .store import Conflict
 from .video_links import video_references
@@ -226,7 +226,7 @@ class LearningSource:
         for position in (1, 3, 5):
             timestamp = start_seconds + (end - start_seconds) * position / 6
             data = await self._extract_frame(stream, timestamp, canonical)
-            asset = self.media.save(data)
+            asset = await asyncio.to_thread(self.media.save, data)
             frames.append(LearningFrame(timestamp=timestamp, asset_hash=asset["hash"]))
         return LearningSegment(url=canonical + (f"?p={part}" if part > 1 else ""), video_id=video_id,
             title=str(video["title"])[:300], uploader=str(video.get("owner", {}).get("name", ""))[:100],
@@ -396,7 +396,7 @@ class LearningService:
     def __init__(self, store, coordinator, memory, models, source, *, allowed):
         self.store, self.coordinator, self.memory = store, coordinator, memory
         self.models, self.source, self.allowed = models, source, allowed
-        self.queue = JobQueue(store)
+        self.queue = coordinator.queue
         self._lock = asyncio.Lock()
         self._interrupted = asyncio.Event()
         self._phase_tasks = set()
@@ -780,8 +780,10 @@ class LearningService:
                 review_data = json.dumps({"source":material.model_dump(),"fact":fact.model_dump()},ensure_ascii=False)
                 review_content = review_data
                 if material.frames:
-                    review_content = [{"type":"text", "text":review_data},
-                        *[part for frame in material.frames for part in self.source.media.vision_parts(frame.asset_hash)]]
+                    review_content = [{"type": "text", "text": review_data}]
+                    for frame in material.frames:
+                        review_content.extend(await asyncio.to_thread(
+                            self.source.media.vision_parts, frame.asset_hash))
                 result = await self._phase(self.models.call("vision" if material.frames else "review", [
                     {"role":"system","content":'审核是否值得形成可复用的长期知识，并对照实际字幕或附带的抽样原图核实，检查人物、否定和适用条件。'
                      '仅能在画面找到不等于值得存成知识。逐帧场景、孤立歌词/台词、平台水印、片尾标识和观看进度应留在学习笔记，'

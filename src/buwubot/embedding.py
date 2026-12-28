@@ -309,37 +309,48 @@ class EmbeddingIndex:
 
     def _sync(self, limit: int) -> int:
         rows = self.store.rows(
-            "SELECT o.* FROM index_outbox o WHERE NOT EXISTS "
+            "SELECT o.id,o.memory_id FROM index_outbox o WHERE NOT EXISTS "
             "(SELECT 1 FROM index_sync s WHERE s.fingerprint=? AND s.outbox_id=o.id) "
             "ORDER BY o.id LIMIT ?", (self.fingerprint, limit),
         )
-        completed = 0
+        # Cover only the IDs selected for this fingerprint. A concurrent edit must stay pending.
+        pending: dict[str, list[int]] = {}
         for row in rows:
-            found_rows = self.store.rows("SELECT * FROM memories WHERE id=?", (row["memory_id"],))
-            current = found_rows[0] if found_rows else None
-            if current:
-                found = self.memory.get_all(user_id=current["group_id"],
-                                            filters={"app_id": current["id"]}, limit=200)["results"]
-                if current["deleted"]:
-                    for old in found:
-                        self.memory.delete(old["id"])
+            pending.setdefault(row["memory_id"], []).append(row["id"])
+        completed = []
+        try:
+            for mid, ids in pending.items():
+                self._sync_memory(mid)
+                completed.extend(ids)
+        finally:
+            if completed:
+                with self.store.transaction() as db:
+                    db.executemany("INSERT OR IGNORE INTO index_sync VALUES(?,?)",
+                                   ((self.fingerprint, oid) for oid in completed))
+                    db.execute("UPDATE index_outbox SET state='done',error=NULL "
+                               "WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(completed),))
+        return len(completed)
+
+    def _sync_memory(self, mid: str):
+        found_rows = self.store.rows("SELECT * FROM memories WHERE id=?", (mid,))
+        current = found_rows[0] if found_rows else None
+        if current:
+            found = self.memory.get_all(user_id=current["group_id"],
+                                        filters={"app_id": current["id"]}, limit=200)["results"]
+            if current["deleted"]:
+                for old in found:
+                    self.memory.delete(old["id"])
+            else:
+                metadata = {"app_id": current["id"], "revision": current["revision"],
+                            "group_id": current["group_id"], "subject_id": current["subject_id"],
+                            "tier": current["tier"]}
+                if found:
+                    self.memory.update(found[0]["id"], current["content"], metadata=metadata)
+                    for extra in found[1:]:
+                        self.memory.delete(extra["id"])
                 else:
-                    metadata = {"app_id": current["id"], "revision": current["revision"],
-                                "group_id": current["group_id"], "subject_id": current["subject_id"],
-                                "tier": current["tier"]}
-                    if found:
-                        self.memory.update(found[0]["id"], current["content"], metadata=metadata)
-                        for extra in found[1:]:
-                            self.memory.delete(extra["id"])
-                    else:
-                        self.memory.add(current["content"], user_id=current["group_id"],
-                                        metadata=metadata, infer=False)
-            with self.store.transaction() as db:
-                db.execute("INSERT OR IGNORE INTO index_sync VALUES(?,?)",
-                           (self.fingerprint, row["id"]))
-                db.execute("UPDATE index_outbox SET state='done',error=NULL WHERE id=?", (row["id"],))
-            completed += 1
-        return completed
+                    self.memory.add(current["content"], user_id=current["group_id"],
+                                    metadata=metadata, infer=False)
 
     async def close(self):
         self.status.update(state="disabled", loaded=False)

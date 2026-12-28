@@ -238,6 +238,15 @@ class MemoryService:
             return None
         return self.decode(row) if row and (include_deleted or not row["deleted"]) else None
 
+    def _canonical_many(self, ids):
+        keys = list(dict.fromkeys(ids))
+        if not keys:
+            return {}
+        rows = self.store.rows(
+            "SELECT * FROM memories WHERE id IN (SELECT value FROM json_each(?)) AND deleted=0 "
+            "AND (tier!='feeling' OR persona_id=?)", (json.dumps(keys), self.settings.persona_id))
+        return {row['id']: self.decode(row) for row in rows}
+
     def with_reading_policy(self, item: dict, *, now: float | None = None) -> dict:
         if item.get('tier') in TIERS:
             view=item | self.lifecycle.view(item, self.settings.memory_policies,
@@ -273,12 +282,14 @@ class MemoryService:
                        "decay_basis_time":basis}
 
     def _core_items(self) -> list[dict]:
-        return [item for row in self.store.rows(
-            "SELECT id FROM memories WHERE group_id=? AND persona_id=? "
+        items = [self.decode(row) for row in self.store.rows(
+            "SELECT * FROM memories WHERE group_id=? AND persona_id=? "
             "AND tier='core' AND deleted=0 ORDER BY created_at,id",
-            (core_scope(self.settings.persona_id), self.settings.persona_id))
-            if (item:=self.get(row['id'])) and (not any(tag.startswith('persona_growth:') for tag in item['tags'])
-                or (self._growth_evidence_current(item) and not self.has_recalled_source(item['source_message_ids'])))]
+            (core_scope(self.settings.persona_id), self.settings.persona_id))]
+        growth = [item for item in items if any(
+            tag.startswith('persona_growth:') for tag in item['tags'])]
+        invalid = self._invalid_growth(growth)
+        return [item for item in items if item['id'] not in invalid]
 
     def core_context(self) -> list[str]:
         return [item['content'] for item in self._core_items()]
@@ -302,29 +313,46 @@ class MemoryService:
     def growth_context(self, *, now=None, include_core=True) -> list[dict]:
         """Derived ordinary memories, never authority to rewrite the protected identity."""
         result=[]
-        rows=self.store.rows("SELECT id FROM memories WHERE group_id IN (?,?) AND persona_id=? "
+        rows=self.store.rows("SELECT * FROM memories WHERE group_id IN (?,?) AND persona_id=? "
             "AND subject_id='' AND tier IN ('core','secondary','important','long_term') AND deleted=0 "
             "AND tags LIKE '%persona_growth:%' ORDER BY updated_at DESC,id",
             (self.settings.group_id,core_scope(self.settings.persona_id),self.settings.persona_id))
-        for row in rows:
-            item=self.get(row['id'])
-            if not include_core and item['tier']=='core':
-                continue
+        items = [self.decode(row) for row in rows if include_core or row['tier'] != 'core']
+        invalid = self._invalid_growth(items)
+        live = [item for item in items if item['id'] not in invalid]
+        views = self.lifecycle.views(live, self.settings.memory_policies,
+                                     now=time.time() if now is None else now)
+        for item in live:
             kind=next((tag.split(':',1)[1] for tag in item['tags'] if tag in {
                 'persona_growth:interest','persona_growth:habit','persona_growth:view','persona_growth:impression'}),None)
-            if (not kind or not self._growth_evidence_current(item)
-                    or self.has_recalled_source(item['source_message_ids'])
-                    or self.with_reading_policy(item,now=now).get('memory_remaining',1)<=0):
+            if not kind or views.get(item['id'], {}).get('memory_remaining', 1) <= 0:
                 continue
             result.append({'id':item['id'],'revision':item['revision'],'kind':kind,
                            'content':item['content'],'event_time':item['event_time']})
         return result
 
-    def _growth_evidence_current(self,item):
-        refs=self.store.rows('SELECT source_id,source_revision FROM memory_distillations '
-                             'WHERE target_id=? AND target_revision=?',(item['id'],item['revision']))
+    def _invalid_growth(self, items):
+        if not items:
+            return set()
+        refs = {}
+        for row in self.store.rows(
+                "SELECT * FROM memory_distillations WHERE target_id IN (SELECT value FROM json_each(?))",
+                (json.dumps([item['id'] for item in items]),)):
+            refs.setdefault((row['target_id'], row['target_revision']), []).append(row)
+        current = {item['id']: refs.get((item['id'], item['revision']), []) for item in items}
+        sources = self._canonical_many(ref['source_id'] for group in current.values() for ref in group)
+        recalled = self.archive.recalled_ids(mid for item in items for mid in item['source_message_ids'])
+        return {item['id'] for item in items if not recalled.isdisjoint(item['source_message_ids'])
+                or not self._valid_growth_sources(item, current[item['id']], sources.get)}
+
+    def _growth_evidence_current(self, item):
+        refs = self.store.rows('SELECT source_id,source_revision FROM memory_distillations '
+                               'WHERE target_id=? AND target_revision=?', (item['id'], item['revision']))
+        return self._valid_growth_sources(item, refs, self.get)
+
+    def _valid_growth_sources(self, item, refs, get_source):
         teaching=any(tag.startswith('owner_teaching:') for tag in item['tags'])
-        return len(refs)>=(1 if teaching else 2) and all((source:=self.get(ref['source_id']))
+        return len(refs)>=(1 if teaching else 2) and all((source:=get_source(ref['source_id']))
             and source['revision']==ref['source_revision'] and
             (((not teaching) and (source['subject_id'],source['persona_id'])==(item['subject_id'],item['persona_id']))
              or (teaching and source['subject_id']==self.settings.owner_id and source['persona_id'] is None))
@@ -389,29 +417,43 @@ class MemoryService:
             "AND created_at>=? ORDER BY created_at DESC,rowid DESC LIMIT ?",
             (self.settings.group_id, self.settings.persona_id, cutoff,
              self.settings.memory_policies.context.window_batches))
-        items = []
-        for batch in reversed(batches):
-            payload = json.loads(batch['payload'])
+        decoded = [(batch, json.loads(batch['payload'])) for batch in reversed(batches)]
+        archived = self.archive.get_many(raw['id'] for _, payload in decoded
+                                         for raw in payload.get('messages', []))
+        contexts = []
+        for batch, payload in decoded:
             messages = []
             for raw in payload.get('messages', []):
-                current = self.archive.get(raw['id'])
+                current = archived.get(raw['id'])
                 item = vars(current) if current else raw
                 if item.get('time', 0) >= cutoff:
                     messages.append(message_context(item))
             if not messages:
                 continue
-            replies = []
-            for row in self.store.rows("SELECT j.id,j.state,j.payload,o.status,o.segments FROM jobs j "
-                    "LEFT JOIN outgoing o ON o.job_id=j.id WHERE j.kind IN ('reply','tool','delivery') "
-                    "AND json_extract(j.payload,'$.batch_id')=? "
-                    "AND json_extract(j.payload,'$.group_id')=? "
-                    "AND json_extract(j.payload,'$.persona_id')=? ORDER BY j.created_at,j.rowid",
-                    (payload['batch_id'] if payload.get('direct_reply') else batch['id'],
-                     self.settings.group_id, self.settings.persona_id)):
-                request = json.loads(row['payload'])
-                replies.append({'job_id':row['id'], 'state':row['state'],
-                    'send_status':row['status'], 'source_message_ids':request.get('source_message_ids', []),
-                    'segments':json.loads(row['segments']) if row['status'] == 'sent' else []})
+            key = payload['batch_id'] if payload.get('direct_reply') else batch['id']
+            contexts.append((batch, payload, messages, key))
+        if not contexts:
+            return []
+
+        replies_by_batch = {}
+        rows = self.store.rows(
+            "SELECT j.id,j.state,j.payload,o.status,o.segments FROM jobs j "
+            "LEFT JOIN outgoing o ON o.job_id=j.id WHERE j.kind IN ('reply','tool','delivery') "
+            "AND json_extract(j.payload,'$.batch_id') IN (SELECT value FROM json_each(?)) "
+            "AND json_extract(j.payload,'$.group_id')=? "
+            "AND json_extract(j.payload,'$.persona_id')=? ORDER BY j.created_at,j.rowid",
+            (json.dumps([context[3] for context in contexts]), self.settings.group_id,
+             self.settings.persona_id))
+        for row in rows:
+            request = json.loads(row['payload'])
+            replies = replies_by_batch.setdefault(request['batch_id'], [])
+            replies.append({'job_id':row['id'], 'state':row['state'],
+                'send_status':row['status'], 'source_message_ids':request.get('source_message_ids', []),
+                'segments':json.loads(row['segments']) if row['status'] == 'sent' else []})
+
+        items = []
+        for batch, payload, messages, key in contexts:
+            replies = replies_by_batch.get(key, [])
             items.append({'id':batch['id'], 'tier':'context', 'group_id':self.settings.group_id,
                 'persona_id':self.settings.persona_id, 'created_at':batch['created_at'],
                 'state':batch['state'], 'messages':messages, 'replies':replies,
@@ -961,6 +1003,7 @@ class MemoryService:
                 candidates=list(merged.values())
             if self.index:
                 try:
+                    candidate_ids = {item["id"] for item in candidates}
                     vector_deadline = None if deadline is None else min(deadline, loop.time() + 3)
                     for scope in scopes:
                         if vector_deadline is not None and vector_deadline <= loop.time():
@@ -970,8 +1013,10 @@ class MemoryService:
                                                                   scope, vector_deadline - loop.time())
                         else:
                             hits = await self.index.search(query if lookup_terms == terms else lookup_terms, scope)
+                        hits = list(hits)
+                        canonical = self._canonical_many(hit["app_id"] for hit in hits)
                         for hit in hits:
-                            current = self.get(hit["app_id"])
+                            current = canonical.get(hit["app_id"])
                             if (current and current["group_id"] == scope
                                     and current["persona_id"] in {None, self.settings.persona_id}
                                     and current["revision"] == hit["revision"]):
@@ -979,7 +1024,8 @@ class MemoryService:
                                 vector_hits[current['id']]=(max(0.,min(1.,score))
                                     if isinstance(score,(int,float)) and not isinstance(score,bool) and math.isfinite(score)
                                     else None)
-                                if current["id"] not in {x["id"] for x in candidates}:
+                                if current["id"] not in candidate_ids:
+                                    candidate_ids.add(current["id"])
                                     candidates.append(current)
                 except Exception as exc:  # noqa: BLE001 -- preserve text fallback across provider failures
                     self.store.event("index", "语义检索暂不可用，使用文本候选",
@@ -997,9 +1043,13 @@ class MemoryService:
                 candidates=list(merged.values())
             candidates.extend(self.learning_experiences(lookup_terms))
             consolidation = MemoryConsolidation(self)
-            candidates = [item for item in candidates if self._current_candidate(item, scopes)]
+            candidates = self._current_candidates(candidates, scopes)
             if self.settings.memory_relation_expansion:
                 candidates.extend(consolidation.neighbors([item['id'] for item in candidates], now=recall_now, query=lookup_terms))
+            policy_views = self.lifecycle.views(
+                (item for item in candidates if not any(
+                    tag.startswith('persona_growth:') for tag in item.get('tags', []))),
+                self.settings.memory_policies, now=recall_now)
             views, relation_budget = [], 12000
             for item in candidates:
                 relations = consolidation.relations(item['id'], max_chars=relation_budget)
@@ -1007,9 +1057,10 @@ class MemoryService:
                     relation_budget -= len(json.dumps(relations, ensure_ascii=False))
                 source = (KNOWLEDGE_SCOPE if item['group_id'] == KNOWLEDGE_SCOPE
                           else ConversationRef.from_key(item['group_id']).id)
-                views.append(self.with_reading_policy(item, now=recall_now) |
-                             {'relations': relations, 'source_conversation': source,
-                              'source_weight': 1.05 if item['group_id'] == self.settings.group_id else 1.})
+                policy = policy_views.get(item['id'])
+                view = item | policy if policy is not None else self.with_reading_policy(item, now=recall_now)
+                views.append(view | {'relations': relations, 'source_conversation': source,
+                             'source_weight': 1.05 if item['group_id'] == self.settings.group_id else 1.})
             views=[item for item in views if item.get("memory_remaining",1)>0]
             if v2:
                 views=reader.annotate(views,query=query,lookup=lookup_terms,vector_hits=vector_hits)
@@ -1021,6 +1072,8 @@ class MemoryService:
                     if view:
                         fragment_chars-=sum(len(unit['content']) for unit in view.get('recall_fragments',[]))
                         projected.append(view)
+                        if not use_model and len(projected) == 10:
+                            break
                 return projected
             return sorted(views, key=lambda item: -item['source_weight'])
         candidates = await collect(terms)
@@ -1154,16 +1207,31 @@ class MemoryService:
             else:self.store.event('memory_recollection','重建参考缺少有效材料或格式不符，保留检索原件',{})
         return current
 
-    def _current_candidate(self, item, scopes):
-        if item.get('kind') == 'learning_experience':
-            return item['persona_id'] == self.settings.persona_id
-        current = self.get(item['id'])
-        return bool(current and current['group_id'] in scopes
+    def _current_candidates(self, items, scopes):
+        canonical = self._canonical_many(item['id'] for item in items
+                                         if item.get('kind') != 'learning_experience')
+        recalled = set()
+        if canonical and self.schema_version() == 2:
+            recalled = self.archive.recalled_ids(mid for item in canonical.values()
+                                                 for mid in item['source_message_ids'])
+        result = []
+        for item in items:
+            if item.get('kind') == 'learning_experience':
+                if item['persona_id'] == self.settings.persona_id:
+                    result.append(item)
+                continue
+            current = canonical.get(item['id'])
+            if (current and current['group_id'] in scopes
                     and (current['group_id'] in {self.settings.group_id, KNOWLEDGE_SCOPE}
                          or current['tier'] in SHARED_MEMORY_TIERS)
                     and current['persona_id'] in {None, self.settings.persona_id}
                     and current['revision'] == item['revision']
-                    and (self.schema_version()!=2 or not self.has_recalled_source(current['source_message_ids'])))
+                    and recalled.isdisjoint(current['source_message_ids'])):
+                result.append(item)
+        return result
+
+    def _current_candidate(self, item, scopes):
+        return bool(self._current_candidates([item], scopes))
 
     def forward_epoch(self, messages: list[Message]) -> int:
         epoch = self.epoch()
@@ -1277,7 +1345,7 @@ class MemoryService:
             raise InvalidMemoryOutput(f'{stage}：{exc}') from exc
 
     def has_recalled_source(self, ids):
-        return any((source := self.archive.get(mid)) and source.recalled for mid in ids)
+        return bool(self.archive.recalled_ids(ids))
 
     def _parse_proposals(self, result, messages, *, epoch, context_ids, source_refs, discard_bad_sources,
                          preserve_chat_mood=False):

@@ -347,7 +347,8 @@ class SkillPlugins:
         images: list[str] = []
         videos: list[str] = []
         if handled and result.get('result_files'):
-            images, videos = self._import_result_files(work, result.get('result_files'))
+            images, videos = await asyncio.to_thread(
+                self._import_result_files, work, result.get('result_files'))
         return {
             'handled': handled,
             'reply': reply,
@@ -521,6 +522,8 @@ class SkillPlugins:
         if (isinstance(result,dict) and result.get('next_arguments') is not None
                 and not declaration.continuation):
             raise ValueError('tool has no continuation permission')
+        if isinstance(result, dict) and (result.get('assets') or result.get('result_files')):
+            return await asyncio.to_thread(self._import_assets, result, work=work)
         return self._import_assets(result, work=work)
 
     def _import_result_files(self, work: Path, items):

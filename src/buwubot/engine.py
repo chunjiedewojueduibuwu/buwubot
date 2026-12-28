@@ -39,7 +39,6 @@ from .conversations import (
 from .coordinator import (
     MAX_JOB_RETRIES,
     Coordinator,
-    JobQueue,
     WorkPaused,
     failure_detail,
     job_failures,
@@ -157,7 +156,7 @@ class BotEngine:
         if store.get_state('memory_consolidation_mutation_since') is None:
             store.set_state('memory_consolidation_mutation_since', self.clock().timestamp())
         self.boot_time = boot_time or datetime.fromtimestamp(psutil.boot_time(), UTC)
-        self.queue = JobQueue(store)
+        self.queue = coordinator.queue
         self.configuration_changed = asyncio.Event()
         self.qq = None
         self.models = None
@@ -602,7 +601,7 @@ class BotEngine:
         for seg in image_segs[:4]:
             with suppress(ChannelError, httpx.HTTPError, ValueError, OSError):
                 content = await adapter.fetch_image(seg, max_bytes=self.media.MAX_BYTES)
-                saved = self.media.save(content)
+                saved = await asyncio.to_thread(self.media.save, content)
                 if saved['hash'] not in hashes:
                     hashes.append(saved['hash'])
         return hashes
@@ -2618,7 +2617,7 @@ class BotEngine:
         if receipt:
             self.queue.finish(job['id'],'skipped_expired' if receipt['outcome']=='superseded' else 'succeeded')
             return
-        current=next((row for row in stickers.list() if row['id']==payload['asset_hash']),None)
+        current = stickers.get(payload['asset_hash'])
         if current is not None and current.get('collection') == 'curated':
             self.queue.finish(job['id'],'skipped_expired')
             return
@@ -2632,7 +2631,7 @@ class BotEngine:
             return
         if 'classification' not in payload:
             result=await self._tool_phase(classify(payload['asset_hash'],self.media,self.models,
-                context=payload['context'],categories=[row['category'] for row in stickers.list()],
+                context=payload['context'], categories=stickers.categories(),
                 analysis=payload.get('analysis')),payload['group_id'])
             payload['classification']=result.model_dump()
             self.queue.payload(job['id'],payload)
@@ -2868,6 +2867,7 @@ class BotEngine:
 
         async def iteration():
             nonlocal next_kind, next_memory, fresh_streak
+            changed = self.queue.changed
             if (not self.settings.ready or not self.settings.runtime_enabled
                 or self.configuration_changed.is_set()):
                 permitted=[]
@@ -2912,7 +2912,11 @@ class BotEngine:
                         raise
                     except Exception as exc:  # noqa: BLE001 -- selection has a durable five-minute backoff
                         self.store.event("learning", "资料选择等待恢复", {"error_type":type(exc).__name__})
-                await asyncio.sleep(0.3)
+                try:
+                    async with asyncio.timeout(0.5):
+                        await changed.wait()
+                except TimeoutError:
+                    pass
                 return
             try:
                 await self.process(job)

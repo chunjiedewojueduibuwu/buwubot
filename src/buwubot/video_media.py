@@ -246,6 +246,7 @@ class TimelineSource(LearningSource):
         return LearningSegment(url=canonical+(f'?p={part}' if part>1 else ''),video_id=video_id,
             title=str(video['title'])[:300],uploader=str(video.get('owner',{}).get('name',''))[:100],
             part=part,start_seconds=start_seconds,end_seconds=end,duration=duration,
-            captions=captions,frames=self._sheets(paths,start_seconds),coverage='timeline_frames',
+            captions=captions,frames=await asyncio.to_thread(self._sheets, paths, start_seconds),
+            coverage='timeline_frames',
             visual_fps=1,audio_status=sound['audio_status'],speech=speech,
             audio_language=sound.get('language'),audio_language_probability=sound.get('language_probability'))

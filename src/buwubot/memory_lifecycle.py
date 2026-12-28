@@ -1,5 +1,6 @@
 """Ordinary memory retention; factual confidence is independent of remaining strength."""
 
+import json
 import math
 from dataclasses import replace
 
@@ -38,6 +39,10 @@ class MemoryLifecycle:
             operation_id TEXT NOT NULL, memory_id TEXT NOT NULL, recall_count INTEGER NOT NULL,
             gain REAL NOT NULL, before_remaining REAL NOT NULL, after_strength REAL NOT NULL, recalled_at REAL NOT NULL,
             PRIMARY KEY(operation_id,memory_id))''')
+        store.connection.execute('''CREATE INDEX IF NOT EXISTS memory_distillations_target
+            ON memory_distillations(target_id,target_revision)''')
+        store.connection.execute('''CREATE INDEX IF NOT EXISTS memory_merge_recalls_time
+            ON memory_merge_recalls(memory_id,recalled_at)''')
 
     def state(self, item):
         rows = self.store.rows('SELECT * FROM memory_lifecycle WHERE memory_id=?', (item['id'],))
@@ -68,12 +73,49 @@ class MemoryLifecycle:
                 'content': other['content'] if current else None, 'tier': other['tier']})
         return result
 
+    def views(self, items, policies, *, now):
+        """Read lifecycle and revision-bound dynamics for one set of canonical candidates."""
+        by_id = {item['id']: item for item in items if item.get('tier') in TIERS}
+        if not by_id:
+            return {}
+        rows = self.store.rows("""
+            SELECT m.id, m.revision AS current_revision, m.deleted, l.*, s.revision, s.anchor, s.policy,
+                   g.memory_id IS NOT NULL AS guarded
+            FROM memories m
+            LEFT JOIN memory_lifecycle l ON l.memory_id=m.id
+            LEFT JOIN memory_signals s ON s.memory_id=m.id
+            LEFT JOIN memory_manual_guards g ON g.memory_id=m.id
+            WHERE m.id IN (SELECT value FROM json_each(?))
+        """, (json.dumps(list(by_id)),))
+        result = {}
+        for row in rows:
+            item = by_id[row['id']]
+            state = row
+            if row['memory_id'] is None:
+                basis = item['event_time'] if item.get('event_time') is not None else item['created_at']
+                state = {'strength': 1., 'since': basis, 'half_life_override': None,
+                         'protected': row['guarded']}
+            signals = None
+            if row['revision'] is not None:
+                signals = self.signals.decode(item, row)
+                if row['deleted'] or row['current_revision'] != item['revision']:
+                    raise Conflict('memory changed before dynamics update')
+            result[item['id']] = self._view(item, policies, now, state, signals)
+        return result
+
     def view(self, item, policies, *, now):
         state = self.state(item)
+        signals = self.signals._read(item)
+        if signals:
+            self.signals._current(item)
+        return self._view(item, policies, now, state, signals)
+
+    @staticmethod
+    def _view(item, policies, now, state, dynamics_state):
         policy = getattr(policies, item['tier'])
-        signals=self.signals.view(item,now=now)
-        if signals is not None:
-            anchor,dynamics=self.signals._read(item)
+        if dynamics_state is not None:
+            anchor, dynamics = dynamics_state
+            signals = advance(anchor, dynamics, now=now)
             level=signals['remaining']
             if policy.forget_threshold and not state['protected'] and level<=policy.forget_threshold:
                 level=0.

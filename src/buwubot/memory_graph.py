@@ -4,10 +4,13 @@ import hashlib
 import json
 import re
 import unicodedata
-from typing import Literal
+from collections.abc import Callable
+from functools import cache
+from typing import Literal, NamedTuple
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from .config import Settings
 from .coordinator import require_coordinator
 from .store import Conflict
 
@@ -54,6 +57,11 @@ class GraphQuery(BaseModel):
         return names
 
 
+class _Traversal(NamedTuple):
+    active: Settings
+    record: Callable[[str], dict | None]
+
+
 class MemoryGraph:
     def __init__(self, memory):
         self.memory, self.store = memory, memory.store
@@ -85,6 +93,10 @@ class MemoryGraph:
     def _record(self, mid):
         from .consolidation import MemoryConsolidation
         return MemoryConsolidation(self.memory)._record(mid)
+
+    def _traversal(self):
+        # No cached permissions or evidence may outlive a synchronous traversal.
+        return _Traversal(self.store.settings()[0], cache(self._record))
 
     def apply(self, drafts, *, origin_model, reviewed, edges=()):
         require_coordinator()
@@ -190,7 +202,8 @@ class MemoryGraph:
 
     def entity_relations(self, name, *, include_history=False):
         cfg = self.memory.settings
-        anchors = [node['id'] for node in self.lookup(name)]
+        traversal = self._traversal()
+        anchors = [node['id'] for node in self.lookup(name, traversal=traversal)]
         if not anchors:
             return []
         placeholders = ','.join('?' for _ in anchors)
@@ -199,15 +212,18 @@ class MemoryGraph:
             ORDER BY valid_from IS NULL,valid_from,id LIMIT 80""", (cfg.group_id, cfg.persona_id, *anchors, *anchors))
         result = []
         for row in rows:
-            if view := self.edge_view(row['id'], include_history=include_history):
+            if view := self._edge_view(row, include_history, traversal):
                 result.append(view)
         return result
 
     def edge_view(self, edge_id, *, include_history=False):
         rows = self.store.rows('SELECT * FROM memory_graph_edges WHERE id=?', (edge_id,))
-        if not rows or not self.edge_current(rows[0], include_history=include_history):
+        return self._edge_view(rows[0], include_history, self._traversal()) if rows else None
+
+    def _edge_view(self, row, include_history, traversal):
+        if not self.edge_current(row, include_history=include_history, traversal=traversal):
             return None
-        row = rows[0]
+        edge_id = row['id']
         closure = self.store.rows('SELECT valid_to,new_edge_id FROM memory_graph_supersessions WHERE old_edge_id=?',
                                   (edge_id,))
         return dict(row) | {'source_memory_ids': [mid for mid, _ in json.loads(row['evidence'])],
@@ -215,21 +231,21 @@ class MemoryGraph:
             'superseded_by': closure[0]['new_edge_id'] if closure else None,
             'is_current': not bool(closure)}
 
-    def edge_current(self, edge, *, include_history=False):
+    def edge_current(self, edge, *, include_history=False, traversal=None):
         cfg = self.memory.settings
-        active, _ = self.store.settings()
+        active, record = traversal or self._traversal()
         if (edge['group_id'] != cfg.group_id or edge['persona_id'] != cfg.persona_id
                 or active.persona_id != cfg.persona_id or not active.allows_conversation(cfg.group_id)):
             return False
         if not include_history and self.store.rows(
                 'SELECT 1 FROM memory_graph_supersessions WHERE old_edge_id=?', (edge['id'],)):
             return False
-        return all((item := self._record(mid)) and item['revision'] == revision
+        return all((item := record(mid)) and item['revision'] == revision
                    for mid, revision in json.loads(edge['evidence']))
 
-    def lookup(self, name, *, limit=40):
+    def lookup(self, name, *, limit=40, traversal=None):
         cfg = self.memory.settings
-        active, _ = self.store.settings()
+        active, record = traversal or self._traversal()
         if active.persona_id != cfg.persona_id or not active.allows_conversation(cfg.group_id):
             return []
         rows = self.store.rows("""SELECT e.*,a.memory_id,a.revision,a.name,a.is_primary
@@ -240,7 +256,7 @@ class MemoryGraph:
             (cfg.group_id, cfg.persona_id, normalize_name(name), max(0, min(limit, 200))))
         result = {}
         for row in rows:
-            item = self._record(row['memory_id'])
+            item = record(row['memory_id'])
             if not item or item['revision'] != row['revision']:
                 continue
             node = result.setdefault(row['id'], {key: row[key] for key in
@@ -263,8 +279,9 @@ class MemoryGraph:
             terms = list(dict.fromkeys([query, *(row['name'] for row in names), *terms]))[:13]
         result, seen = [], set()
         budget = min(max_chars, 12000)
+        traversal = self._traversal()
         for term in terms:
-            for node in self.lookup(term):
+            for node in self.lookup(term, traversal=traversal):
                 for evidence in node['source_memories']:
                     mid = evidence['id']
                     if mid in seen:
@@ -287,11 +304,11 @@ class MemoryGraph:
 
     def paths(self, source_name, target_name, *, max_hops=3, max_chars=12000):
         from .consolidation import MemoryConsolidation
-        seeds = [item['id'] for item in self.timeline(source_name)]
-        targets = {item['id'] for item in self.timeline(target_name)}
         typed = self.entity_paths(source_name, target_name, max_hops=max_hops, max_chars=max_chars)
         if typed:
             return typed
+        seeds = [item['id'] for item in self.timeline(source_name)]
+        targets = {item['id'] for item in self.timeline(target_name)}
         return [item for item in MemoryConsolidation(self.memory).neighbors(
             seeds, max_hops=max_hops, max_chars=max_chars, query=target_name) if item['id'] in targets]
 
@@ -332,8 +349,10 @@ class MemoryGraph:
         if max_hops not in (1, 2, 3):
             raise ValueError('entity path depth must be 1, 2 or 3')
         cfg = self.memory.settings
-        roots = [node['id'] for node in self.lookup(source_name)]
-        targets = {node['id'] for node in self.lookup(target_name)}
+        traversal = self._traversal()
+        roots = [node['id'] for node in self.lookup(source_name, traversal=traversal)]
+        targets = {node['id'] for node in self.lookup(target_name, traversal=traversal)}
+        evidence = {}
         frontier = [(node, []) for node in roots]
         visited, result, returned = set(roots), [], set()
         budget = min(max_chars, 12000)
@@ -344,17 +363,15 @@ class MemoryGraph:
                     WHERE group_id=? AND persona_id=? AND (source_id=? OR target_id=?)
                     ORDER BY confidence DESC,valid_from DESC,id LIMIT 48""", (cfg.group_id, cfg.persona_id, node, node))
                 for edge in edges:
-                    if not self.edge_current(edge):
-                        continue
                     target = edge['target_id'] if edge['source_id'] == node else edge['source_id']
-                    if target in visited:
+                    if target in visited or not self.edge_current(edge, traversal=traversal):
                         continue
+                    evidence[edge['id']] = json.loads(edge['evidence'])
                     path = steps + [{'edge_id': edge['id'], 'source_id': node, 'target_id': target,
                         'direction': 'forward' if edge['source_id'] == node else 'reverse'}]
                     if target in targets:
                         for step in path:
-                            stored = self.store.rows('SELECT evidence FROM memory_graph_edges WHERE id=?', (step['edge_id'],))[0]
-                            for mid, _ in json.loads(stored['evidence']):
+                            for mid, _ in evidence[step['edge_id']]:
                                 if mid in returned:
                                     continue
                                 item = self.memory.get(mid) | {'entity_path': {'steps': path}}
@@ -372,9 +389,10 @@ class MemoryGraph:
         return result
 
     def entity_path_current(self, path):
+        traversal = self._traversal()
         return bool(path.get('steps')) and all(
             (rows := self.store.rows('SELECT * FROM memory_graph_edges WHERE id=?', (step['edge_id'],)))
-            and self.edge_current(rows[0]) for step in path['steps'])
+            and self.edge_current(rows[0], traversal=traversal) for step in path['steps'])
 
     def context(self, records, *, max_chars=12000):
         """Current edges linked to exact source records or stable QQ identities, never other scopes."""
@@ -388,8 +406,9 @@ class MemoryGraph:
             IN (SELECT value FROM json_each(?)))) ORDER BY r.valid_from DESC,r.id LIMIT 80""",
             (cfg.group_id, cfg.persona_id, json.dumps(people), json.dumps(ids)))
         result, budget = [], max_chars
+        traversal = self._traversal()
         for row in rows:
-            if not self.edge_current(row):
+            if not self.edge_current(row, traversal=traversal):
                 continue
             item = dict(row) | {'source_memory_ids': [mid for mid, _ in json.loads(row['evidence'])]}
             cost = len(json.dumps(item, ensure_ascii=False)) + 2

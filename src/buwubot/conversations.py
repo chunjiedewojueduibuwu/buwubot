@@ -162,6 +162,8 @@ class MessageArchive:
                 message_id TEXT NOT NULL, time REAL NOT NULL, payload TEXT NOT NULL,
                 recalled INTEGER NOT NULL DEFAULT 0, received_order INTEGER);
             CREATE INDEX IF NOT EXISTS messages_group_time ON messages(group_id,time);
+            CREATE INDEX IF NOT EXISTS messages_group_order ON messages(group_id,received_order);
+            CREATE INDEX IF NOT EXISTS messages_group_native_time ON messages(group_id,message_id,time);
             CREATE TABLE IF NOT EXISTS message_aliases(
                 alias_id TEXT PRIMARY KEY, canonical_id TEXT NOT NULL,
                 provider TEXT NOT NULL);
@@ -302,6 +304,27 @@ class MessageArchive:
     def get(self, message_key: str) -> Message | None:
         rows = self.store.rows("SELECT * FROM messages WHERE id=?", (self.canonical_id(message_key),))
         return self._decode(rows[0]) if rows else None
+
+    def _message_rows(self, ids, *, recalled_only=False):
+        keys = list(dict.fromkeys(ids))
+        if not keys:
+            return []
+        columns = "k.value" if recalled_only else "k.value AS requested_id, m.*"
+        condition = "WHERE m.recalled=1" if recalled_only else ""
+        return self.store.rows(f"""
+            SELECT {columns}
+            FROM json_each(?) k
+            LEFT JOIN message_aliases a ON a.alias_id=k.value
+            JOIN messages m ON m.id=coalesce(a.canonical_id,k.value)
+            {condition}
+        """, (json.dumps(keys),))
+
+    def get_many(self, ids) -> dict[str, Message]:
+        """Return found messages keyed by requested ID, including transport aliases."""
+        return {row["requested_id"]: self._decode(row) for row in self._message_rows(ids)}
+
+    def recalled_ids(self, ids) -> set[str]:
+        return {row[0] for row in self._message_rows(ids, recalled_only=True)}
 
     def quoted(self, messages: list[Message], *, limit: int = 12,
                settings: Settings | None = None) -> list[Message]:

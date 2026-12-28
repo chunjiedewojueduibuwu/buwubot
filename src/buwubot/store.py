@@ -41,6 +41,8 @@ class Store:
                 last_error TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL);
             CREATE INDEX IF NOT EXISTS jobs_ready
                 ON jobs(state,next_attempt,priority,source_time,created_at);
+            CREATE INDEX IF NOT EXISTS jobs_kind_ready
+                ON jobs(kind,state,next_attempt,priority,source_time,created_at);
             CREATE INDEX IF NOT EXISTS jobs_created ON jobs(created_at);
             CREATE INDEX IF NOT EXISTS jobs_state_created ON jobs(state,created_at);
             CREATE INDEX IF NOT EXISTS jobs_scene_parent

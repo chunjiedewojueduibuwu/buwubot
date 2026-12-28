@@ -1,5 +1,6 @@
 """Same-origin, local administration endpoints; all formal mutations use Coordinator."""
 
+import asyncio
 import base64
 import binascii
 import hashlib
@@ -833,17 +834,16 @@ def register_admin(app: FastAPI):
                  offset: int = Query(0, ge=0),
                  limit: int = Query(50, ge=1, le=200), conversation_id: str | None = None):
         _, selected = scoped_services(request.app.state, conversation_id)
-        items = selected.list(category=category, collection=collection)
-        return {"items": items[offset:offset + limit], "total": len(items),
-                "counts": selected.counts()}
+        total = selected.count(category=category, collection=collection)
+        items = selected.list(category=category, collection=collection,
+                              limit=limit, offset=min(offset, total))
+        return {"items": items, "total": total, "counts": selected.counts()}
 
     @app.get("/api/sticker-categories")
     def categories(request: Request, collection: Literal["auto", "curated"] | None = None,
                    conversation_id: str | None = None):
         _, selected = scoped_services(request.app.state, conversation_id)
-        values = {}
-        for item in selected.list(collection=collection):
-            values[item["category"]] = values.get(item["category"], 0) + 1
+        values = selected.category_counts(collection=collection)
         return {"items": [{"name": name, "count": count} for name, count in sorted(values.items())]}
 
     @app.post("/api/stickers/import")
@@ -856,11 +856,11 @@ def register_admin(app: FastAPI):
         if "," in raw_b64 and raw_b64.startswith("data:"):
             raw_b64 = raw_b64.split(",", 1)[1]
         try:
-            content = base64.b64decode(raw_b64, validate=True)
+            content = await asyncio.to_thread(base64.b64decode, raw_b64, validate=True)
         except (binascii.Error, ValueError):
             raise HTTPException(422, "图片数据编码无效") from None
         try:
-            asset = state.media.save(content)
+            asset = await asyncio.to_thread(state.media.save, content)
         except ValueError as exc:
             raise HTTPException(422, f"图片校验失败：{exc}") from None
         bot = getattr(state, "bot", None)
@@ -873,7 +873,7 @@ def register_admin(app: FastAPI):
             assessment = await classify(
                 asset["hash"], state.media, models,
                 context="用户手动精选导入的表情包，请直接识别它适合表达的情绪或回应类别、适用含义与标签，不要输出“不收藏”。",
-                categories=[row["category"] for row in selected.list()],
+                categories=selected.categories(),
             )
         except ModelUnavailable as exc:
             raise HTTPException(503, f"识图模型暂不可用：{exc}") from None
@@ -936,15 +936,15 @@ def register_admin(app: FastAPI):
     def members(request: Request, conversation_id: str | None = None,
                 offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200)):
         state = request.app.state
-        if conversation_id == "all":
-            items = []
-            for scope in all_scopes(state):
-                for member in state.memory.archive.members(scope):
-                    items.append(member | {"group_id": scope})
-        else:
-            items = state.memory.archive.members(scope_key(state, conversation_id))
-        items.sort(key=lambda item: (item["group_id"], item["user_id"]))
-        return {"items": items[offset:offset + limit], "total": len(items)}
+        scopes = all_scopes(state) if conversation_id == "all" else [scope_key(state, conversation_id)]
+        where = "group_id IN (SELECT value FROM json_each(?))"
+        keys = json.dumps(scopes)
+        total = state.store.rows(f"SELECT COUNT(*) FROM members WHERE {where}", (keys,))[0][0]
+        rows = state.store.rows(
+            f"SELECT * FROM members WHERE {where} ORDER BY group_id,user_id LIMIT ? OFFSET ?",
+            (keys, limit, min(offset, total)))
+        items = [dict(row) | {"aliases": json.loads(row["aliases"])} for row in rows]
+        return {"items": items, "total": total}
 
     @app.get("/api/{resource}")
     def records(resource: str, request: Request, kind: str | None = None,

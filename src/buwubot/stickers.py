@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -165,7 +166,8 @@ class MediaStore:
         return removed
 
     async def acquire(self, segment: dict, channel) -> dict:
-        return self.save(await channel.fetch_image(segment, max_bytes=self.MAX_BYTES))
+        content = await channel.fetch_image(segment, max_bytes=self.MAX_BYTES)
+        return await asyncio.to_thread(self.save, content)
 
     def vision_parts(self, digest: str) -> list[dict]:
         path = self.path(digest)
@@ -191,10 +193,11 @@ class MediaStore:
                                "AND context_hash=?", (digest, scope_key, context_hash))
         if rows:
             return json.loads(rows[0]["payload"])
+        parts = await asyncio.to_thread(self.vision_parts, digest)
         result = await models.call("vision", [
             {"role": "system", "content": VISION_PROMPT},
             {"role": "user", "content": [{"type": "text", "text": context[:3000]},
-                                           *self.vision_parts(digest)]},
+                                           *parts]},
         ], json_mode=True)
         if not isinstance(result.data, dict):
             raise TypeError("invalid image description")
@@ -279,7 +282,16 @@ class StickerService:
                 if not any(row["name"] == "collection" for row in columns):
                     db.execute("ALTER TABLE stickers ADD COLUMN collection TEXT NOT NULL DEFAULT 'auto'")
 
-    def list(self, *, category: str | None = None, collection: str | None = None) -> list[dict]:
+    def get(self, digest: str) -> dict | None:
+        rows = self.store.rows("SELECT * FROM stickers WHERE bot_id=? AND id=?",
+                               (self.settings.self_id, digest))
+        return self._decode(rows[0]) if rows else None
+
+    @staticmethod
+    def _decode(row) -> dict:
+        return dict(row) | {"tags": json.loads(row["tags"])}
+
+    def _filters(self, category, collection):
         clauses = ["bot_id=?"]
         args: list = [self.settings.self_id]
         if collection is not None:
@@ -290,9 +302,35 @@ class StickerService:
         if category:
             clauses.append("category=?")
             args.append(category)
-        where = " AND ".join(clauses)
-        return [dict(row) | {"tags": json.loads(row["tags"])} for row in self.store.rows(
-            f"SELECT * FROM stickers WHERE {where} ORDER BY collected_at DESC,id", args)]
+        return " AND ".join(clauses), args
+
+    def list(self, *, category: str | None = None, collection: str | None = None,
+             limit: int = -1, offset: int = 0) -> list[dict]:
+        where, args = self._filters(category, collection)
+        rows = self.store.rows(
+            f"SELECT * FROM stickers WHERE {where} ORDER BY collected_at DESC,id LIMIT ? OFFSET ?",
+            (*args, limit, offset))
+        return [self._decode(row) for row in rows]
+
+    def count(self, *, category: str | None = None, collection: str | None = None) -> int:
+        where, args = self._filters(category, collection)
+        return self.store.rows(f"SELECT COUNT(*) FROM stickers WHERE {where}", args)[0][0]
+
+    def category_counts(self, *, collection: str | None = None) -> dict[str, int]:
+        where, args = self._filters(None, collection)
+        rows = self.store.rows(
+            f"SELECT category, COUNT(*) FROM stickers WHERE {where} GROUP BY category", args)
+        return {row[0]: row[1] for row in rows}
+
+    def categories(self) -> list[str]:
+        # Preserve first occurrence order for the classifier's normalized 100-category limit.
+        rows = self.store.rows("""
+            SELECT category FROM (
+                SELECT category, row_number() OVER (ORDER BY collected_at DESC,id) AS position
+                FROM stickers WHERE bot_id=?
+            ) GROUP BY category ORDER BY min(position)
+        """, (self.settings.self_id,))
+        return [row[0] for row in rows]
 
     def counts(self) -> dict[str, int]:
         result = {"curated": 0, "auto": 0}
@@ -553,7 +591,7 @@ class StickerService:
 
     def edit(self, digest: str, changes: dict, expected_revision: int):
         require_coordinator()
-        current = next((row for row in self.list() if row["id"] == digest), None)
+        current = self.get(digest)
         if not current or current["revision"] != expected_revision:
             raise Conflict("sticker changed; reload first")
         value = StickerCandidate.model_validate({"asset_hash": digest, "is_sticker": True,

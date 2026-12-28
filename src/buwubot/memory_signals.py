@@ -33,11 +33,13 @@ class MemorySignals:
 
     def _read(self,item):
         rows=self.store.rows('SELECT * FROM memory_signals WHERE memory_id=?',(item['id'],))
-        if not rows:
-            return None
-        if rows[0]['revision']!=item['revision']:
+        return self.decode(item, rows[0]) if rows else None
+
+    @staticmethod
+    def decode(item, row):
+        if row['revision']!=item['revision']:
             raise Conflict('memory dynamics require revision synchronization')
-        return (MemoryAnchor(**json.loads(rows[0]['anchor'])),DynamicsPolicy(**json.loads(rows[0]['policy'])))
+        return (MemoryAnchor(**json.loads(row['anchor'])),DynamicsPolicy(**json.loads(row['policy'])))
 
     def _write(self,item,anchor,policy):
         self.store.connection.execute('INSERT INTO memory_signals VALUES(?,?,?,?) '

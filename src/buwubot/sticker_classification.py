@@ -1,5 +1,6 @@
 """Separate visual classification of reusable reactions, independent of normal image reading."""
 
+import asyncio
 import json
 import re
 import unicodedata
@@ -87,11 +88,12 @@ async def classify(digest, media, models, *, context='', categories=(), analysis
             continue
         if normalized not in existing:
             existing.append(normalized)
+    parts = await asyncio.to_thread(media.vision_parts, digest)
     result=await models.call('vision',[
         {'role':'system','content':CLASSIFICATION_PROMPT},
         {'role':'user','content':[{'type':'text','text':json.dumps({'context':context[:3000],
             'existing_categories':existing[:100],'previous_analysis':analysis},ensure_ascii=False)},
-            *media.vision_parts(digest)]}],json_mode=True)
+            *parts]}],json_mode=True)
     if not isinstance(result.data,dict):
         raise TypeError('sticker classification must be an object')
     return StickerAssessment.model_validate(result.data|{'asset_hash':digest})

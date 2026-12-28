@@ -23,10 +23,14 @@ def terms(text,aliases=()):
 
 
 def text_cue(query_terms,text,weights=None):
+    return _folded_cue(query_terms, text.casefold(), weights)
+
+
+def _folded_cue(query_terms, text, weights=None):
     if not query_terms:
         return 0.
     weights=weights or {term:1. for term in query_terms}
-    hits=sum(weights[term] for term in query_terms if term in text.casefold())
+    hits=sum(weights[term] for term in query_terms if term in text)
     return .55+.45*hits/sum(weights[term] for term in query_terms) if hits else 0.
 
 
@@ -49,13 +53,13 @@ class MemoryRecall:
     def annotate(self,items,*,query,lookup,vector_hits):
         original=terms(query,self.memory.settings.aliases)
         expanded=terms(lookup,self.memory.settings.aliases)
-        texts=[item['content']+' '+ ' '.join(item.get('tags',[])) for item in items]
-        weights={term:math.log1p(len(items)/max(1,sum(term in text.casefold() for text in texts)))
+        texts = [(item['content'] + ' ' + ' '.join(item.get('tags', []))).casefold()
+                 for item in items]
+        weights={term:math.log1p(len(items)/max(1,sum(term in text for text in texts)))
                  for term in original|expanded}
         cues={}
-        for item in items:
-            text=item['content']+' '+ ' '.join(item.get('tags',[]))
-            cue=max(text_cue(original,text,weights),.85*text_cue(expanded,text,weights))
+        for item, text in zip(items, texts):
+            cue = max(_folded_cue(original, text, weights), .85 * _folded_cue(expanded, text, weights))
             if item['id'] in vector_hits:
                 score=vector_hits[item['id']]
                 cue=max(cue,.65 if score is None else score)
@@ -117,8 +121,9 @@ class MemoryRecall:
                 query_terms=terms(query,self.memory.settings.aliases)
                 outline=max(outlines,key=lambda other:text_cue(query_terms,other['content']))
                 # A concrete surviving clue recovers the original stored details, never generated ones.
-                specific=any(term in current['content'].casefold() and term not in outline['content'].casefold()
-                             for term in query_terms)
+                original_text = current['content'].casefold()
+                outline_text = outline['content'].casefold()
+                specific = any(term in original_text and term not in outline_text for term in query_terms)
                 if specific:
                     mode='stored_detail'
                 else:
@@ -129,23 +134,26 @@ class MemoryRecall:
                    for parent in originals}
         detail_strength=sum(strengths.values())/len(originals) if originals else view.get('detail_integrity',1)
         nominal=fragment_budget(len(originals),detail_strength)
-        query_terms=terms(query,self.memory.settings.aliases)
-        def needed(parent):
-            text=parent['content'].casefold()
-            specific=any(term in text and term not in source['content'].casefold() for term in query_terms)
-            return specific
-        ranked=sorted(originals,key=lambda other:(not needed(other),
-            -text_cue(query_terms,other['content'])*strengths[other['id']]))
+        query_terms = terms(query, self.memory.settings.aliases)
+        source_text = source['content'].casefold()
+        specific_ids, priorities = set(), {}
+        for parent in originals:
+            text = parent['content'].casefold()
+            if any(term in text and term not in source_text for term in query_terms):
+                specific_ids.add(parent['id'])
+            priorities[parent['id']] = _folded_cue(query_terms, text) * strengths[parent['id']]
+        ranked = sorted(originals, key=lambda other: (
+            other['id'] not in specific_ids, -priorities[other['id']]))
         fragments=[];used=0
         for parent in ranked:
             cost=len(parent['content'])
             if not detail and (used+cost>fragment_chars or
-                    (not needed(parent) and cost>fragment_chars*strengths[parent['id']]**2)):
+                    (parent['id'] not in specific_ids and cost>fragment_chars*strengths[parent['id']]**2)):
                 continue
             fragments.append({'memory_id':parent['id'],'revision':parent['revision'],
                 'subject_id':parent['subject_id'],'event_time':parent['event_time'],
                 'content':parent['content'],'evidence_kind':'stored_fact',
-                'detail_priority':text_cue(query_terms,parent['content'])*strengths[parent['id']],
+                'detail_priority':priorities[parent['id']],
                 'detail_integrity':strengths[parent['id']]})
             used+=cost
         view.update(content=source['content'],confidence=min(current['confidence'],source['confidence']),

@@ -55,16 +55,26 @@ def require_coordinator():
 class JobQueue:
     def __init__(self, store: Store):
         self.store = store
+        self.changed = asyncio.Event()
+
+    def _notify(self):
+        # Rotate before waking so every worker observing this generation is notified.
+        changed, self.changed = self.changed, asyncio.Event()
+        changed.set()
 
     def enqueue(self, kind: str, payload: dict, *, dedupe_key: str, priority: int,
                 source_time: float) -> str:
         jid, now = uuid.uuid4().hex, time.time()
         with self.store.transaction() as db:
-            db.execute("INSERT OR IGNORE INTO jobs(id,dedupe_key,kind,priority,source_time,payload,"
-                       "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
-                       (jid, dedupe_key, kind, priority, source_time,
-                        json.dumps(payload, ensure_ascii=False), now, now))
-            return db.execute("SELECT id FROM jobs WHERE dedupe_key=?", (dedupe_key,)).fetchone()[0]
+            inserted = db.execute(
+                "INSERT OR IGNORE INTO jobs(id,dedupe_key,kind,priority,source_time,payload,"
+                "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                (jid, dedupe_key, kind, priority, source_time,
+                 json.dumps(payload, ensure_ascii=False), now, now))
+            if not inserted.rowcount:
+                return db.execute("SELECT id FROM jobs WHERE dedupe_key=?", (dedupe_key,)).fetchone()[0]
+        self._notify()
+        return jid
 
     def get(self, jid: str) -> dict | None:
         rows = self.store.rows("SELECT * FROM jobs WHERE id=?", (jid,))
@@ -72,17 +82,23 @@ class JobQueue:
 
     def promote(self, jid: str, priority: int):
         with self.store.transaction() as db:
-            db.execute("UPDATE jobs SET priority=? WHERE id=? AND priority>? "
-                       "AND state IN ('pending','retry_wait','needs_attention')", (priority, jid, priority))
+            changed = db.execute(
+                "UPDATE jobs SET priority=? WHERE id=? AND priority>? "
+                "AND state IN ('pending','retry_wait','needs_attention')", (priority, jid, priority))
+        if changed.rowcount:
+            self._notify()
 
     def claim(self, now: float, *, kinds: list[str] | None = None, prefer_fresh: bool = False,
               recovery_turn: bool = False, accept: Callable[[dict], bool] | None = None) -> dict | None:
+        args: list[float | str] = [now]
+        condition = "state IN ('pending','retry_wait') AND next_attempt<=?"
+        if kinds:
+            condition += " AND kind IN (" + ",".join("?" for _ in kinds) + ")"
+            args.extend(kinds)
+        if not self.store.rows(f"SELECT 1 FROM jobs WHERE {condition} LIMIT 1", args):
+            return None
+        # Re-select under the write lock. Another worker may have claimed or promoted a job.
         with self.store.transaction() as db:
-            args = [now]
-            condition = "state IN ('pending','retry_wait') AND next_attempt<=?"
-            if kinds:
-                condition += " AND kind IN (" + ",".join("?" for _ in kinds) + ")"
-                args.extend(kinds)
             order = "priority,source_time,created_at"
             columns = "id"
             if prefer_fresh:
@@ -193,6 +209,8 @@ class JobQueue:
                        "next_attempt=COALESCE(?,next_attempt),"
                        "attempts=CASE WHEN ?='pending' THEN 0 ELSE attempts END WHERE id=? AND state!='failed_review'",
                        (state, time.time(), ready_at, state, jid))
+        if state == 'pending':
+            self._notify()
 
     def defer(self, jid: str, reason: str, *, now: float, retry_after: float = 0,
               needs_attention: bool = False, review_only: bool = False, count_failure: bool = True,
@@ -225,6 +243,7 @@ class JobQueue:
             db.execute("UPDATE jobs SET state=?,last_error=?,next_attempt=?,updated_at=?,payload=? WHERE id=?",
                        (state, reason[:500], 0 if review_only else now + delay, now,
                         json.dumps(payload, ensure_ascii=False), jid))
+        self._notify()
 
     def retry(self, jid: str):
         with self.store.transaction() as db:
@@ -243,23 +262,30 @@ class JobQueue:
                     payload.pop(field, None)
             db.execute("UPDATE jobs SET state='pending',attempts=0,next_attempt=0,last_error=NULL,payload=?,updated_at=? WHERE id=?",
                        (json.dumps(payload,ensure_ascii=False),time.time(),jid))
+        self._notify()
         return True
 
     def resume_gateway_lane(self, lane, now):
         with self.store.transaction() as db:
-            return db.execute("UPDATE jobs SET next_attempt=? WHERE state='retry_wait' AND next_attempt>? "
+            count = db.execute("UPDATE jobs SET next_attempt=? WHERE state='retry_wait' AND next_attempt>? "
                               "AND json_extract(payload,'$.gateway_wait_lane')=?", (now, now, lane)).rowcount
+        if count:
+            self._notify()
+        return count
 
     def requeue_model_corrections(self, now):
         output_errors = ('invalid or truncated model response', 'model output reached its token limit')
         with self.store.transaction() as db:
-            return db.execute("""UPDATE jobs SET state='pending',next_attempt=?,updated_at=?
+            count = db.execute("""UPDATE jobs SET state='pending',next_attempt=?,updated_at=?
                 WHERE state='retry_wait' AND (
                     last_error IN (?,?,?,?)
                     OR (kind='memory' AND last_error LIKE '记忆模型输出待修正：%')
                     OR (kind='scan' AND last_error LIKE '话题判断校验失败：%')
                 )""", (now, now, *output_errors, '; '.join(output_errors),
                        '; '.join(reversed(output_errors)))).rowcount
+        if count:
+            self._notify()
+        return count
 
     def parked_gateway_kinds(self):
         return {row['kind'] for row in self.store.rows("SELECT DISTINCT kind FROM jobs WHERE state='needs_attention' "
@@ -279,13 +305,17 @@ class JobQueue:
             return 0
         marks = ','.join('?' for _ in kinds)
         with self.store.transaction() as db:
-            return db.execute(f"""UPDATE jobs SET state='pending',last_error=NULL,next_attempt=?,updated_at=?,
+            count = db.execute(f"""UPDATE jobs SET state='pending',last_error=NULL,next_attempt=?,updated_at=?,
                 payload=json_set(payload,'$.last_failure',last_error)
                 WHERE id IN (
                     SELECT id FROM jobs WHERE state='needs_attention' AND kind IN ({marks})
                     AND last_error IN (?,?,?,?)
                     ORDER BY priority,created_at LIMIT 8
                 )""", (now, now, *kinds, *GATEWAY_FAILURES)).rowcount
+        if count:
+            self._notify()
+        return count
+
 
 class Coordinator:
     def __init__(self, store: Store, qq, settings: Settings,
@@ -302,6 +332,10 @@ class Coordinator:
                 job_id TEXT PRIMARY KEY REFERENCES jobs(id), group_id TEXT NOT NULL,
                 reply_id TEXT, segments TEXT NOT NULL, started_at REAL NOT NULL,
                 status TEXT NOT NULL, qq_message_id TEXT);
+            CREATE INDEX IF NOT EXISTS outgoing_group_status_time ON outgoing(group_id,status,started_at);
+            CREATE INDEX IF NOT EXISTS outgoing_sent_native ON outgoing(group_id,qq_message_id)
+                WHERE status='sent';
+            CREATE INDEX IF NOT EXISTS outgoing_status ON outgoing(status);
         """)
 
     async def commit(self, operation: Callable, *, background: bool = False):
