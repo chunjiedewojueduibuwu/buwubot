@@ -101,6 +101,33 @@ let fetch = async url => response(url === "/api/config" ?
   assert.equal(offset, 0);
   assert.equal($("#content").getAttribute("aria-busy"), "false");
 
+  page = "stickers";
+  stickerCategory = "removed";
+  const requests = [];
+  fetch = async url => {
+    if (url.startsWith("/api/sticker-categories?")) return response({items:[{name:"kept",count:51}]});
+    const params = new URL(url, "http://localhost").searchParams;
+    const category = params.get("category");
+    const start = Number(params.get("offset"));
+    requests.push([category, start]);
+    const total = category === "removed" ? 0 : 51;
+    const items = start >= total ? [] : [{category:"kept", collection:"curated", collected_at:1}];
+    return response({items, total});
+  };
+  await refresh({viewOnly:true, nextOffset:50});
+  assert.deepEqual(requests.splice(0), [["removed", 50], [null, 0]]);
+  assert.equal(stickerCategory, "");
+  assert.equal(offset, 0);
+  assert.ok($("#content").querySelector(".sticker-grid"));
+  stickerCategory = "kept";
+  await refresh({viewOnly:true, nextOffset:100});
+  assert.deepEqual(requests, [["kept", 100], ["kept", 50]]);
+  assert.equal(offset, 50);
+  assert.equal(stickerCategory, "kept");
+  assert.ok($("#content").querySelector(".sticker-grid"));
+  page = "records";
+  offset = 0;
+
   fetch = url => url === "/api/config" ? new Promise(resolve => { release = resolve; }) :
     Promise.resolve(response({items:[]}));
   const stale = refresh();

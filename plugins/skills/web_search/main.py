@@ -140,7 +140,9 @@ def fetch(url):
                     raise ValueError('网页跳转缺少目标')
                 url = urljoin(url, location)
                 continue
-            if response.status in {401, 403, 408, 425, 429} or response.status >= 500:
+            if response.status in {401, 403}:
+                raise ValueError(f'网页拒绝访问（HTTP {response.status}），请改用可公开读取的来源')
+            if response.status in {408, 425, 429} or response.status >= 500:
                 raise TemporaryUnavailable()
             if response.status != 200:
                 raise ValueError('网页不可读取，HTTP状态' + str(response.status))

@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import time
+import uuid
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -20,6 +21,7 @@ from .learning import LearningFrame, LearningSegment, LearningSource, SourceUnav
 
 MAX_MEDIA_BYTES = 128 * 1024 * 1024
 INTERVAL_SECONDS = 12
+CAPTION_CACHE_BYTES = 3_000_000
 
 
 def clean_streams(root, current):
@@ -27,7 +29,7 @@ def clean_streams(root, current):
     for folder in root.iterdir():
         if folder.is_symlink() or not folder.is_dir() or not re.fullmatch('[a-f0-9]{64}',folder.name):
             continue
-        files = [p for p in folder.iterdir() if p.name in {'source.mp4','source.part','metadata.json'}
+        files = [p for p in folder.iterdir() if p.name in {'source.mp4','source.part','metadata.json','captions.json'}
                  and p.is_file() and not p.is_symlink()]
         rows.append((folder,files,sum(p.stat().st_size for p in files),folder.stat().st_mtime))
     total = sum(row[2] for row in rows)
@@ -44,13 +46,23 @@ def clean_streams(root, current):
                 pass  # An active decoder may still own this file on Windows.
 
 
-async def run_media(*arguments, timeout=15):
+async def run_media(*arguments, timeout=15, asr=False):
     process = await asyncio.create_subprocess_exec(*map(str,arguments),
         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
         **({'creationflags':subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {}))
     try:
         output,_ = await asyncio.wait_for(process.communicate(),timeout)
+        if asr and process.returncode and len(output) <= 65536:
+            try:
+                report = json.loads(output)
+            except ValueError:
+                report = None
+            code = report.get('error') if isinstance(report, dict) else None
+            if code == 'missing_dependency':
+                raise SourceUnavailable('请在视频技能配置的 Python 环境中安装或修复 numpy 和 faster-whisper 依赖')
+            if code == 'invalid_model':
+                raise SourceUnavailable('请检查视频技能的本地语音模型目录，确保模型完整且 model.bin 不超过 100 MB')
         if process.returncode or len(output) > 65536:
             raise OSError('视频解码或转写暂不可用，保留片段进度')
         return output
@@ -70,6 +82,101 @@ class TimelineSource(LearningSource):
     def _stream_folder(self, canonical, part):
         key = hashlib.sha256(f'{canonical}:{part}'.encode()).hexdigest()
         return self.folder.parent / 'streams' / key
+
+    async def _fetch_caption_track(self, page_url, video_id, part):
+        html = (await self._read(page_url, limit=3_000_000)).decode('utf-8', errors='replace')
+        match = re.search(r'(?:window\.)?__INITIAL_STATE__\s*=\s*', html)
+        if not match:
+            raise SourceUnavailable('页面没有可验证的视频资料')
+        state, _ = json.JSONDecoder().raw_decode(html[match.end():])
+        video = state['videoData']
+        pages = video.get('pages') or [{'page':1, 'duration':video.get('duration')}]
+        page = next((p for p in pages if p.get('page') == part), None)
+        if video.get('bvid') != video_id or not page:
+            raise ValueError('invalid video metadata')
+        track = {'video_id':video_id, 'part':part, 'duration':float(page['duration']),
+                 'title':str(video['title'])[:300], 'uploader':str(video.get('owner', {}).get('name', ''))[:100],
+                 'body':None}
+        tracks = video.get('subtitle', {}).get('list', [])
+        if not isinstance(tracks, list):
+            raise TypeError('invalid subtitle metadata')
+        if not tracks:
+            return track
+        available = [t for t in tracks if t.get('subtitle_url')]
+        selected = next((t for t in available if t.get('lan') == 'zh-CN'), None)
+        if not available:
+            raise SourceUnavailable('没有可读取的公开字幕地址')
+        url = (selected or available[0])['subtitle_url']
+        if url.startswith('//'):
+            url = 'https:' + url
+        parsed = urlsplit(url)
+        if (parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password
+                or parsed.port not in (None, 443)
+                or not (parsed.hostname == 'hdslb.com' or parsed.hostname.endswith('.hdslb.com'))):
+            raise SourceUnavailable('字幕地址不属于允许的公开内容域名')
+        body = json.loads(await self._read(url, limit=2_000_000))['body']
+        if not isinstance(body, list) or len(body) > 30000:
+            raise ValueError('invalid subtitle body')
+        track['body'] = [{'from':row['from'], 'to':row['to'], 'content':row['content']} for row in body]
+        return track
+
+    async def _caption_segment(self, url, part, start_seconds, span_seconds):
+        video_id = self.identity(url)
+        if (type(part) is not int or part < 1 or not math.isfinite(start_seconds)
+                or start_seconds < 0 or not 0 < span_seconds <= 300):
+            raise SourceUnavailable('片段时间或分 P 无效')
+        canonical = f'https://www.bilibili.com/video/{video_id}/'
+        page_url = canonical + (f'?p={part}' if part > 1 else '')
+        path = self._stream_folder(canonical, part) / 'captions.json'
+        track = None
+        try:
+            stat = path.stat()
+            if stat.st_size <= CAPTION_CACHE_BYTES and time.time() - stat.st_mtime < 600:
+                track = json.loads(path.read_bytes())
+                segment = self._caption_interval(track, page_url, video_id, part, start_seconds, span_seconds)
+        except (OSError, ValueError, TypeError, KeyError, OverflowError):
+            track = None  # Missing or damaged checkpoint.
+        if track is None:
+            try:
+                track = await self._fetch_caption_track(page_url, video_id, part)
+                segment = self._caption_interval(track, page_url, video_id, part, start_seconds, span_seconds)
+                encoded = json.dumps(track, ensure_ascii=False, separators=(',', ':')).encode()
+            except SourceUnavailable:
+                raise
+            except (ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
+                raise SourceUnavailable('视频或字幕资料格式无法可靠解析') from exc
+            if len(encoded) <= CAPTION_CACHE_BYTES:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                clean_streams(path.parent.parent, path.parent)
+                temporary = path.with_name('.' + uuid.uuid4().hex + '.tmp')
+                try:
+                    temporary.write_bytes(encoded)
+                    os.replace(temporary, path)
+                finally:
+                    temporary.unlink(missing_ok=True)
+        if track['body'] is None:
+            raise SourceUnavailable('页面没有可读取的字幕；不能根据标题推断内容')
+        return segment
+
+    @staticmethod
+    def _caption_interval(track, page_url, video_id, part, start, span):
+        duration, body = track['duration'], track['body']
+        if (track['video_id'] != video_id or track['part'] != part
+                or not math.isfinite(duration) or duration <= start
+                or body is not None and (not isinstance(body, list) or len(body) > 30000)):
+            raise ValueError('invalid caption track')
+        end = min(start + span, duration)
+        captions = []
+        for row in body or ():
+            a, b, text = float(row['from']), float(row['to']), row['content']
+            if (not math.isfinite(a) or not math.isfinite(b) or not 0 <= a < b
+                    or not isinstance(text, str) or len(text) > 8000):
+                raise ValueError('invalid caption')
+            if a < end and b > start:
+                captions.append({'start':a, 'end':b, 'text':text})
+        return LearningSegment(url=page_url, video_id=video_id, title=track['title'],
+            uploader=track['uploader'], part=part, start_seconds=start,
+            end_seconds=end, duration=duration, captions=captions)
 
     async def _playback(self, url, part, start_seconds):
         video_id = self.identity(url)
@@ -172,11 +279,16 @@ class TimelineSource(LearningSource):
         result_path = audio.with_suffix('.speech')
         if result_path.is_file():
             return json.loads(result_path.read_text(encoding='utf-8'))
-        if (not self.asr_python or not Path(self.asr_python).is_file()
-                or not self.asr_model_dir or not (Path(self.asr_model_dir)/'model.bin').is_file()):
-            raise SourceUnavailable('请在视频技能设置中配置已准备的本地语音转写环境与模型')
-        result = json.loads(await run_media(self.asr_python,'-I','-X','utf8',self.worker,
-                                            audio,self.asr_model_dir))
+        if not self.asr_python or not Path(self.asr_python).is_file():
+            raise SourceUnavailable('请在视频技能设置中配置本地语音转写环境的 Python 可执行文件')
+        if not self.asr_model_dir or not (Path(self.asr_model_dir)/'model.bin').is_file():
+            raise SourceUnavailable('请在视频技能设置中配置包含 model.bin 的本地语音模型目录')
+        try:
+            output = await run_media(self.asr_python,'-I','-X','utf8',self.worker,
+                                     audio,self.asr_model_dir,asr=True)
+        except (FileNotFoundError, PermissionError) as exc:
+            raise SourceUnavailable('请检查视频技能的本地语音转写 Python 路径和执行权限') from exc
+        result = json.loads(output)
         if result.get('audio_status') not in ('transcribed','no_speech_detected') or not isinstance(result.get('speech'),list):
             raise OSError('语音转写未返回可确认的时间段，保留片段')
         temporary = result_path.with_suffix('.tmp')

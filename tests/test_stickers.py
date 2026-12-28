@@ -1,6 +1,9 @@
+import asyncio
 import base64
 import hashlib
 from io import BytesIO
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from PIL import Image
@@ -9,6 +12,60 @@ from buwubot.config import Settings
 from buwubot.coordinator import Coordinator
 from buwubot.stickers import MediaStore, StickerCandidate, StickerService
 from buwubot.store import Store
+
+
+async def test_concurrent_analysis_shares_only_identical_work_and_survives_cancellation(tmp_path):
+    store = Store(tmp_path / "bot.db")
+    media = MediaStore(store, tmp_path / "media")
+    digest = media.save(image_bytes("red"))["hash"]
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def vision(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return SimpleNamespace(data={"category": "other", "meaning": "red", "confidence": 1})
+
+    models = SimpleNamespace(call=AsyncMock(side_effect=vision))
+
+    def analyze(context="same", scope="123"):
+        return asyncio.create_task(media.analyze(digest, context, models, scope_key=scope))
+
+    first = analyze()
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        second, third = analyze(), analyze()
+        other_context, other_scope = analyze("new"), analyze(scope="456")
+        await asyncio.sleep(0)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        release.set()
+        results = await asyncio.gather(second, third, other_context, other_scope)
+        assert results[0] == results[1]
+        assert models.call.await_count == 3
+        assert not media._analyses
+    finally:
+        release.set()
+        store.close()
+
+
+async def test_shared_analysis_failure_allows_retry(tmp_path):
+    store = Store(tmp_path / "bot.db")
+    media = MediaStore(store, tmp_path / "media")
+    digest = media.save(image_bytes("blue"))["hash"]
+    models = SimpleNamespace(call=AsyncMock(side_effect=[
+        OSError("offline"),
+        SimpleNamespace(data={"category": "other", "meaning": "blue", "confidence": 1}),
+    ]))
+    try:
+        failed = await asyncio.gather(*(media.analyze(digest, "", models, scope_key="123")
+                                        for _ in range(2)), return_exceptions=True)
+        assert all(isinstance(item, OSError) for item in failed)
+        assert models.call.await_count == 1
+        assert (await media.analyze(digest, "", models, scope_key="123"))["meaning"] == "blue"
+        assert models.call.await_count == 2
+    finally:
+        store.close()
 
 
 def image_bytes(color):
@@ -199,15 +256,26 @@ async def test_media_retention_pins_stickers_and_unfinished_job_snapshots(tmp_pa
     media = MediaStore(store, tmp_path / "media")
     stickers = StickerService(store, cfg, media)
     coordinator = Coordinator(store, None, cfg)
-    assets = [media.save(image_bytes(color))["hash"] for color in ("red","green","blue")]
+    assets = [media.save(image_bytes(color))["hash"] for color in ("red","green","blue","yellow")]
     await coordinator.commit(lambda:stickers.commit(StickerCandidate(asset_hash=assets[0],
         category="开心",meaning="开心",confidence=1,is_sticker=True)))
     coordinator.queue.enqueue("image", {"asset_hash":assets[1]}, dedupe_key="unfinished-image",
                               priority=2,source_time=0)
+    coordinator.queue.enqueue("reply", {"file":media.path(assets[3]).as_uri()},
+                              dedupe_key="unfinished-reply", priority=1, source_time=0)
+    done = coordinator.queue.enqueue("image", {"asset_hash":assets[2]}, dedupe_key="done-image",
+                                     priority=2, source_time=0)
+    coordinator.queue.finish(done)
     with store.transaction() as db:
         db.execute("UPDATE media SET last_seen=0")
     removable = media.path(assets[2])
+    queries = []
+    store.connection.set_trace_callback(queries.append)
     assert media.cleanup(now=8*86400, retention_days=7) == 1
+    store.connection.set_trace_callback(None)
+    job_queries = [query for query in queries if "from jobs" in query.lower()]
+    assert len(job_queries) == 1 and "instr(" not in job_queries[0].lower()
+    assert media.path(assets[3]).exists()
     assert not removable.exists()
     assert media.path(assets[0]).exists() and media.path(assets[1]).exists()
     store.close()

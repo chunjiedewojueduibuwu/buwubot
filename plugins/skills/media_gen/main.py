@@ -258,6 +258,7 @@ def generate_image(prompt: str, config: dict, *, ref_paths: list[str] | None = N
     api_key = str(config.get('api_key') or '').strip()
     model = str(config.get('image_model') or 'gemini-3.1-flash-image').strip()
     endpoint = str(config.get('image_endpoint') or '/images/generations').strip()
+    # Both image process limits budget two 300s attempts, 2s backoff and a 45s download.
     timeout = float(_clamp(config.get('image_timeout'), 15, 300, 180))
     if not base_url:
         raise ValueError('尚未配置生图与视频插件的接口地址（api_base_url）')

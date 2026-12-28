@@ -21,6 +21,37 @@ from buwubot.skill_plugins import SkillPlugins
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_image_timeouts_cover_retry_backoff_and_download():
+    manifest = json.loads((ROOT / 'plugins/skills/media_gen/plugin.json').read_text(encoding='utf-8'))
+    for section, name in [('tools', 'generate_image'), ('commands', 'image_command')]:
+        entry = next(item for item in manifest[section] if item['name'] == name)
+        assert entry['timeout'] > 2 * 300 + 2 + 45
+
+
+@pytest.mark.parametrize('status', [502, 503, 504])
+@pytest.mark.parametrize('recovered', [True, False])
+def test_image_gateway_retries_once_after_backoff(monkeypatch, status, recovered):
+    spec = importlib.util.spec_from_file_location('media_gen', ROOT / 'plugins/skills/media_gen/main.py')
+    media = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(media)
+    attempts, sleeps = [], []
+
+    def post(client, url, **kwargs):
+        attempts.append(client.timeout.read)
+        code = 200 if recovered and len(attempts) == 2 else status
+        return media.httpx.Response(code, json={'ok':code == 200})
+
+    monkeypatch.setattr(media.httpx.Client, 'post', post)
+    monkeypatch.setattr(media.time, 'sleep', sleeps.append)
+    kwargs = {'headers': {}, 'body': {}, 'timeout': 300, 'label': '生图'}
+    if recovered:
+        assert media._post_with_retry('https://example.com/', **kwargs) == {'ok':True}
+    else:
+        with pytest.raises(ValueError, match=str(status)):
+            media._post_with_retry('https://example.com/', **kwargs)
+    assert attempts == [300, 300] and sleeps == [2.0]
+
+
 def _load_packager():
     spec = importlib.util.spec_from_file_location('package_skills', ROOT / 'scripts/package_skills.py')
     module = importlib.util.module_from_spec(spec)

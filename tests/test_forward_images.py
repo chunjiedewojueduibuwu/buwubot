@@ -27,6 +27,30 @@ class Models:
         return Completion('fixture','glm-fixture',self.data)
 
 
+@pytest.mark.parametrize('positions', [[5, 1], list(range(8)), [1], [1, 1], [1, 2]])
+async def test_retry_requires_exact_overflow_positions_or_full_batch(positions):
+    original = response()
+    for index in (1, 5):
+        original['items'][index]['description'] = '字' * 151
+    corrections = [response()['items'][i] | {'description':f'改{i}'} for i in positions]
+
+    class Retry(Models):
+        async def call(self, *args, **kwargs):
+            if self.calls:
+                self.data = {'items':corrections}
+            return await super().call(*args, **kwargs)
+
+    model = Retry(original)
+    if not {1, 5}.issubset(positions):
+        with pytest.raises(ValueError):
+            await summarize_batch(inputs(), '总结', model)
+        return
+    result = await summarize_batch(inputs(), '总结', model)
+    assert model.calls == 2
+    assert [row['analysis']['description'] for row in result] == [
+        f'改{i}' if i in (1, 5) else f'材料{i}' for i in range(8)]
+
+
 async def test_batch_keeps_all_positions_in_source_order_and_uses_server_asset_ids():
     data=response()
     data['items'].reverse()

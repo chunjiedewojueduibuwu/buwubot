@@ -7,11 +7,19 @@ import wave
 from pathlib import Path
 
 
+class InvalidModel(ValueError):
+    pass
+
+
 def transcribe(audio, model_dir):
     audio, model_dir = Path(audio), Path(model_dir)
     weights = model_dir / 'model.bin'
-    if not weights.is_file() or not 0 < weights.stat().st_size <= 100_000_000:
-        raise ValueError('a prepared local model below 100MB is required')
+    try:
+        valid = weights.is_file() and 0 < weights.stat().st_size <= 100_000_000
+    except OSError as exc:
+        raise InvalidModel('cannot read local model') from exc
+    if not valid:
+        raise InvalidModel('a prepared local model below 100MB is required')
     with wave.open(str(audio), 'rb') as stream:
         if (stream.getnchannels(), stream.getsampwidth(), stream.getframerate()) != (1,2,16000):
             raise ValueError('expected mono 16kHz PCM audio')
@@ -21,10 +29,16 @@ def transcribe(audio, model_dir):
         pcm = stream.readframes(stream.getnframes())
         if len(pcm) != round(duration * 16000) * 2:
             raise ValueError('incomplete PCM audio')
-    import numpy as np
-    from faster_whisper import WhisperModel
-    model = WhisperModel(str(model_dir), device='cpu', compute_type='int8', cpu_threads=1,
-                         num_workers=1, local_files_only=True)
+    try:
+        import numpy as np
+        from faster_whisper import WhisperModel
+    except (OSError, RuntimeError) as exc:
+        raise ImportError('cannot load speech dependencies') from exc
+    try:
+        model = WhisperModel(str(model_dir), device='cpu', compute_type='int8', cpu_threads=1,
+                             num_workers=1, local_files_only=True)
+    except (ValueError, OSError, RuntimeError, TypeError, KeyError) as exc:
+        raise InvalidModel('cannot load local model') from exc
     # FFmpeg already decoded PCM. Avoid a second decode and PyAV version skew.
     samples = np.frombuffer(pcm,dtype='<i2').astype(np.float32) / 32768.0
     # The task needs speech for this interval, not generated timestamp tokens
@@ -44,11 +58,21 @@ def transcribe(audio, model_dir):
             'language':info.language, 'language_probability':info.language_probability}
 
 
-if __name__ == '__main__':
+def main(audio, model_dir):
     try:
-        result = transcribe(sys.argv[1],sys.argv[2])
+        result = transcribe(audio, model_dir)
         print(json.dumps(result,ensure_ascii=False,allow_nan=False))
-    except (ValueError, OSError, ImportError, RuntimeError, TypeError):
-        # No paths, raw decoder errors or credentials go back to the language model.
-        print(json.dumps({'error':'本地语音转写暂不可用，保留片段等待恢复'},ensure_ascii=False))
-        sys.exit(1)
+        return 0
+    except ImportError:
+        error = 'missing_dependency'
+    except InvalidModel:
+        error = 'invalid_model'
+    except (ValueError, OSError, RuntimeError, TypeError, wave.Error, EOFError):
+        error = 'decode_failed'
+    # Only stable codes cross the process boundary, never paths or raw errors.
+    print(json.dumps({'error': error}))
+    return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1], sys.argv[2]))

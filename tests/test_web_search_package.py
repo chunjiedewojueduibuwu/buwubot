@@ -233,6 +233,7 @@ def test_successful_body_read_restores_timeout_within_remaining_budget(monkeypat
 
 
 @pytest.mark.parametrize(('status', 'headers', 'body', 'expected'), [
+    (401, {}, b'', 'failed'), (403, {}, b'', 'failed'),
     (429, {}, b'', 'pending'), (503, {}, b'', 'pending'), (404, {}, b'', 'failed'),
     (200, {'Content-Length':'1048577'}, b'', 'failed'),
     (200, {'Content-Encoding':'gzip'}, b'', 'failed'),
@@ -243,6 +244,9 @@ def test_fetch_failures_have_honest_structured_state(monkeypatch, status, header
     responses(monkeypatch, [(status, headers, body)])
     result = web.execute({'tool':'web_read', 'arguments':{'url':'https://example.com/', 'request_id':'stable'}})
     assert result['state'] == expected
+    if status in {401, 403}:
+        assert '拒绝访问' in result['message'] and str(status) in result['message']
+        assert 'operation_id' not in result
     if expected == 'pending':
         assert result['operation_id'] == 'stable'
 

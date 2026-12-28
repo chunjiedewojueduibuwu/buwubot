@@ -73,6 +73,7 @@ from .sticker_classification import POLICY_VERSION as STICKER_POLICY_VERSION
 from .store import Conflict
 
 CONSOLIDATION_CHECK_SECONDS = 15 * 60
+CHAT_BATCH_SIZE = 100
 MAX_MEMORY_CONTENT_CORRECTIONS = 3
 HELP_PRIORITY, DIRECT_CHAT_PRIORITY, CHAT_PRIORITY, BACKGROUND_PRIORITY = range(4)
 HELP_CUE = re.compile(
@@ -583,28 +584,30 @@ class BotEngine:
                                        source_time=message.time)
         return message
 
+    def _sent_image_asset(self, source: Message, segment: dict) -> dict | None:
+        # Only our own receipts can refer to local media. Never open an incoming file URI.
+        if source.user_id != self.settings.self_id or not source.id.startswith("outgoing:"):
+            return None
+        uri = segment.get("data", {}).get("file", "")
+        if not isinstance(uri, str) or not uri.startswith("file:"):
+            return None
+        digest = Path(urlparse(uri).path).stem
+        path = self.media.path(digest)
+        if path.as_uri() != uri or not path.is_file():
+            raise FileNotFoundError("sent image unavailable")
+        return {"hash": digest}
+
     async def _collect_command_reference_images(self, message: Message, adapter) -> list[str]:
-        if self.media is None:
-            return []
-        image_segs = [
-            seg for seg in (message.segments or [])
-            if isinstance(seg, dict) and seg.get('type') == 'image'
-        ]
-        if len(image_segs) < 4:
-            quotes = self.memory.archive.quoted([message], limit=1, settings=self.settings)
-            if quotes:
-                for seg in (quotes[0].segments or []):
-                    if isinstance(seg, dict) and seg.get('type') == 'image':
-                        image_segs.append(seg)
-                        if len(image_segs) >= 4:
-                            break
+        quotes = self.memory.archive.quoted([message], limit=1, settings=self.settings)
+        images = [(source, seg) for source in [message, *quotes] for seg in (source.segments or [])
+                  if isinstance(seg, dict) and seg.get('type') == 'image']
         hashes: list[str] = []
-        for seg in image_segs[:4]:
-            with suppress(ChannelError, httpx.HTTPError, ValueError, OSError):
-                content = await adapter.fetch_image(seg, max_bytes=self.media.MAX_BYTES)
-                saved = await asyncio.to_thread(self.media.save, content)
-                if saved['hash'] not in hashes:
-                    hashes.append(saved['hash'])
+        for source, seg in images[:4]:
+            if self.media is None:
+                raise ValueError("media storage unavailable")
+            saved = self._sent_image_asset(source, seg) or await self.media.acquire(seg, adapter)
+            if saved['hash'] not in hashes:
+                hashes.append(saved['hash'])
         return hashes
 
     async def _run_direct_command(self, message: Message, match: dict, adapter=None):
@@ -613,6 +616,12 @@ class BotEngine:
         def can_send(key):
             return (adapter is self.qq and self._qq_send_allowed() and getattr(adapter, 'connected', True)
                     and self.settings.allows_conversation(key))
+
+        async def report_error(text):
+            if can_send(message.group_id):
+                with suppress(ChannelError, httpx.HTTPError, OSError):
+                    await adapter.send(message.group_id, [{'type': 'text', 'data': {'text': text}}],
+                                       reply_id=message.message_id)
 
         if not can_send(message.group_id):
             return
@@ -630,7 +639,11 @@ class BotEngine:
                     ack_msg_id = ''
             if not can_send(message.group_id):
                 return
-            ref_hashes = await self._collect_command_reference_images(message, adapter)
+            try:
+                ref_hashes = await self._collect_command_reference_images(message, adapter)
+            except (ChannelError, httpx.HTTPError, ValueError, OSError, sqlite3.Error):
+                await report_error('参考图片获取失败，未提交指令。请重新发送图片后再试。')
+                return
             if not can_send(message.group_id):
                 return
             result = await self.skill_plugins.run_command(
@@ -646,6 +659,23 @@ class BotEngine:
                 return
             if not can_send(message.group_id):
                 return
+            if result.get('private_reply'):
+                try:
+                    private_key = ConversationRef('private', message.user_id).storage_key
+                    if not can_send(private_key):
+                        await report_error('未开启与你的私聊，无法发送暗骰结果。')
+                        return
+                    private_id = await adapter.send(private_key, [
+                        {'type': 'text', 'data': {'text': result['private_reply']}},
+                    ])
+                    if not private_id:
+                        await report_error('未能确认暗骰结果是否已通过私聊送达。')
+                        return
+                except (ChannelError, httpx.HTTPError, ValueError, OSError):
+                    await report_error('暗骰结果私聊发送失败，请检查私聊设置。')
+                    return
+                if not can_send(message.group_id):
+                    return
             segments = []
             if result.get('reply'):
                 segments.append({'type': 'text', 'data': {'text': result['reply']}})
@@ -655,39 +685,19 @@ class BotEngine:
                 segments.append({'type': 'video', 'data': {'file': self.media.path(asset).as_uri()}})
             if not segments:
                 return
+            started_at = self.clock().timestamp()
             sent_id = await adapter.send(message.group_id, segments, reply_id=message.message_id)
             if not can_send(message.group_id):
                 return
-            now = self.clock().timestamp()
-            own_id = f'{message.group_id}:id:{sent_id}' if sent_id else f'direct:{message.id}'
-            archive_text = result['reply'] or (
-                '[视频]' if result.get('videos') else ('[图片]' if result.get('images') else '')
-            )
-            self.memory.archive.accept(
-                Message(
-                    id=own_id,
-                    message_id=str(sent_id or ''),
-                    group_id=message.group_id,
-                    user_id=self.settings.self_id or 'self',
-                    self_id=self.settings.self_id or 'self',
-                    time=now,
-                    nickname=self.settings.persona_name,
-                    display_name=self.settings.persona_name,
-                    text=archive_text,
-                    segments=segments,
-                ),
-                self.settings,
+            self.memory.archive.record_command_reply(
+                message, self.settings, segments, sent_id=str(sent_id or ''), started_at=started_at,
             )
             self.store.event('command', f'直通指令回复：{match["plugin_id"]}',
                              {'group_id': message.group_id, 'message_id': message.message_id})
-            if result.get('private_reply') and message.user_id:
-                try:
-                    private_key = ConversationRef('private', message.user_id).storage_key
-                    if can_send(private_key):
-                        await adapter.send(private_key, [{'type': 'text', 'data': {'text': result['private_reply']}}])
-                except ChannelError:
-                    pass
-        except (ChannelError, TimeoutError, ValueError, TypeError, OSError) as exc:
+        except (TimeoutError, httpx.TimeoutException):
+            await report_error('指令执行超时，未能确认结果。')
+            self.store.event('command', '直通指令超时', {'plugin_id': match['plugin_id']})
+        except (ChannelError, ValueError, TypeError, OSError) as exc:
             self.store.event('command', f'直通指令跳过：{str(exc)[:160]}', {'plugin_id': match['plugin_id']})
         finally:
             if ack_msg_id and can_send(message.group_id):
@@ -1060,7 +1070,8 @@ class BotEngine:
         cursor = self.store.get_state(f"{purpose}_cursor:{key}", 0)
         rows = self.store.rows("SELECT * FROM messages WHERE group_id=? AND received_order>? "
                                "AND id NOT IN (SELECT alias_id FROM message_aliases) "
-                               "ORDER BY received_order LIMIT ?", (key, cursor, 30 if purpose == 'memory' else 100))
+                               "ORDER BY received_order LIMIT ?",
+                               (key, cursor, 30 if purpose == 'memory' else CHAT_BATCH_SIZE))
         next_cursor=rows[-1]["received_order"] if rows else cursor
         if purpose=="memory" and rows and cursor:
             context=self.store.rows("SELECT * FROM messages WHERE group_id=? AND received_order<=? "
@@ -1080,9 +1091,10 @@ class BotEngine:
             interval = max(interval, self.settings.learning_sleep_max_seconds)
         if not self._force_scan and now - self._last_scan < interval:
             return
+        self._force_scan = False
         for key in self.settings.conversation_keys:
             self._enqueue_conversation(key)
-        self._force_scan, self._last_scan = False, now
+        self._last_scan = now
 
     def _is_chat_model(self, model):
         return model == self.settings.primary_model or model in self.settings.chat_models
@@ -1180,6 +1192,9 @@ class BotEngine:
                     self._schedule_chat(pending, memory)
                 self.store.set_state(f"chat_cursor:{key}", cursor)
             self._direct_handled_ids.difference_update(m.id for m in messages)
+            if len(messages) == CHAT_BATCH_SIZE:
+                # Give each conversation one bounded pass per supervisor tick.
+                self._force_scan = True
         messages, cursor = self._unprocessed("memory", key)
         if messages:
             old_cursor=self.store.get_state(f"memory_cursor:{key}",0)
@@ -1679,7 +1694,8 @@ class BotEngine:
                             image_assets = payload.setdefault('downloaded_assets', {})
                             asset = asset or self.media.cached_asset(image_assets.get(f'{message.id}:{position}'))
                             if not asset:
-                                asset = await self._acquire_image(segment, foreground=True)
+                                asset = self._sent_image_asset(message, segment) or await self._acquire_image(
+                                    segment, foreground=True)
                                 image_assets[f'{message.id}:{position}'] = asset['hash']
                                 self.queue.payload(job['id'], payload)
                         except (ValueError, FileNotFoundError, ImageDownloadDeferred, httpx.HTTPStatusError) as exc:
@@ -2860,8 +2876,7 @@ class BotEngine:
                 and not any(field in payload for field in ('proposals', 'review_feedback', 'output_feedback',
                                                             'content_feedback', 'failure_history')))
 
-    async def _worker(self, kinds: list[str], *, fair: bool = False):
-        next_kind = 0
+    async def _worker(self, kinds: list[str]):
         fresh_streak = 0
         fresh_turns = {'scan': 4, 'image': 1, 'memory': 1}.get(kinds[0], 0)
         next_memory = None
@@ -2887,7 +2902,7 @@ class BotEngine:
             next_memory['_prefetched'] = self._memory_prefetch
 
         async def iteration():
-            nonlocal next_kind, next_memory, fresh_streak, active_claim
+            nonlocal next_memory, fresh_streak, active_claim
             changed = self.queue.changed
             if (not self.settings.ready or not self.settings.runtime_enabled
                 or self.configuration_changed.is_set()):
@@ -2904,16 +2919,7 @@ class BotEngine:
                     permitted = [kind for kind in permitted if kind != 'initiative']
             job = None
             now = self.clock().timestamp()
-            if permitted and fair:
-                # Keep rolling context current even while long-term extraction has a backlog.
-                for offset in range(len(kinds)):
-                    position = (next_kind + offset) % len(kinds)
-                    if kinds[position] in permitted:
-                        job = self.queue.claim(self.clock().timestamp(), kinds=[kinds[position]])
-                        if job:
-                            next_kind = (position + 1) % len(kinds)
-                            break
-            elif permitted:
+            if permitted:
                 if next_memory is not None:
                     job, next_memory = next_memory, None
                 else:

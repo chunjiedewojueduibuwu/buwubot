@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,108 @@ def plugin():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.mark.parametrize(('code', 'hint'), [
+    ('missing_dependency', 'faster-whisper'), ('invalid_model', 'model.bin'), ('missing_path', 'model.bin'),
+    ('decode_failed', None), ('unknown', None),
+])
+async def test_asr_nonzero_exit_classification(plugin, tmp_path, monkeypatch, code, hint):
+    if code != 'missing_path':
+        (tmp_path / 'model.bin').write_bytes(b'weights')
+
+    class Process:
+        returncode = 1
+
+        async def communicate(self):
+            return json.dumps({'error':code, 'detail':'private path'}).encode(), None
+
+    async def launch(*args, **kwargs):
+        assert code != 'missing_path'
+        return Process()
+
+    async def read(self, *args):
+        await self._transcribe(self.folder / 'clip.wav')
+        pytest.fail('failed worker produced a transcript')
+
+    monkeypatch.setattr(plugin.asyncio, 'create_subprocess_exec', launch)
+    monkeypatch.setattr(plugin.CachedSource, 'read_segment', read)
+    result = await plugin.execute({'tool':'video_read', 'arguments':{'url':URL},
+        'config':{'asr_python':sys.executable, 'asr_model_dir':str(tmp_path)}}, root=tmp_path)
+    assert 'private path' not in json.dumps(result)
+    if hint:
+        assert result['state'] == 'failed' and hint in result['message']
+        assert 'operation_id' not in result
+    else:
+        assert result['state'] == 'pending' and result['operation_id']
+
+
+@pytest.mark.parametrize('available', [True, False])
+async def test_shared_subtitles_across_operations_are_scoped_by_part(plugin, tmp_path, monkeypatch, available):
+    calls = []
+    track_url = 'https://aisubtitle.hdslb.com/public.json'
+
+    async def fetch(self, url, *, limit):
+        calls.append(url)
+        if url == track_url:
+            return json.dumps({'body':[
+                {'from':0, 'to':12, 'content':'first'},
+                {'from':12, 'to':24, 'content':'second'}]}).encode()
+        tracks = [{'subtitle_url':track_url}] if available else []
+        video = {'title':'title', 'bvid':'BV1234567890', 'subtitle':{'list':tracks},
+                 'pages':[{'page':1, 'duration':36}, {'page':2, 'duration':36}]}
+        return ('window.__INITIAL_STATE__=' + json.dumps({'videoData':video})).encode()
+
+    monkeypatch.setattr(plugin.LearningSource, '_read', fetch)
+    for index, (part, start) in enumerate([(1, 0), (1, 12), (2, 0)]):
+        folder = tmp_path / str(index)
+        folder.mkdir()
+        source = plugin.CachedSource(folder, media=None)
+        try:
+            if available:
+                segment = await source._caption_segment(URL, part, start, 12)
+                assert [c['text'] for c in segment.captions] == ['second' if start else 'first']
+            else:
+                with pytest.raises(plugin.SourceUnavailable, match='字幕'):
+                    await source._caption_segment(URL, part, start, 12)
+            plugin.clear_intermediates(folder)
+        finally:
+            await source.close()
+    expected = [URL, URL + '?p=2']
+    assert calls == ([URL, track_url, URL + '?p=2', track_url] if available else expected)
+
+
+@pytest.mark.parametrize('failure', ['timeout', 'malformed', 'invalid_later_caption'])
+async def test_inconclusive_subtitle_lookup_is_not_cached_as_absence(plugin, tmp_path, monkeypatch, failure):
+    calls = []
+    track_url = 'https://aisubtitle.hdslb.com/public.json'
+
+    async def fetch(self, url, *, limit):
+        calls.append(url)
+        if url == track_url:
+            return b'{"body":[{"from":0,"to":1,"content":"ok"},{"from":24,"to":23,"content":"bad"}]}'
+        if len(calls) == 1:
+            if failure == 'timeout':
+                raise TimeoutError
+            if failure == 'invalid_later_caption':
+                video = {'bvid':'BV1234567890', 'duration':36, 'title':'title',
+                         'subtitle':{'list':[{'subtitle_url':track_url}]}}
+                return ('__INITIAL_STATE__=' + json.dumps({'videoData':video})).encode()
+            return b'not a video page'
+        return (b'__INITIAL_STATE__={"videoData":{"bvid":"BV1234567890","duration":36,'
+                b'"title":"title","subtitle":{"list":[]}}}')
+
+    monkeypatch.setattr(plugin.LearningSource, '_read', fetch)
+    for index in range(3):
+        folder = tmp_path / str(index)
+        folder.mkdir()
+        source = plugin.CachedSource(folder, media=None)
+        try:
+            with pytest.raises((TimeoutError, plugin.SourceUnavailable)):
+                await source._caption_segment(URL, 1, index * 12, 12)
+        finally:
+            await source.close()
+    assert calls == ([URL, track_url, URL] if failure == 'invalid_later_caption' else [URL, URL])
 
 
 @pytest.mark.parametrize('url', ['file:///secret', 'https://127.0.0.1/',

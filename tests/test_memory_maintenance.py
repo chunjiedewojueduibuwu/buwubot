@@ -7,6 +7,28 @@ from buwubot.models import Completion
 from buwubot.store import Conflict
 
 
+def test_retention_skips_already_cleared_jobs_and_receipts(tmp_path):
+    store, memory, coordinator = setup_memory(tmp_path)
+    try:
+        jid = coordinator.queue.enqueue("reply", {"text": "old"}, dedupe_key="old-reply",
+                                        priority=1, source_time=0)
+        with store.transaction() as db:
+            db.execute("UPDATE jobs SET state='succeeded', updated_at=0, last_error='old' WHERE id=?",
+                       (jid,))
+            db.execute("INSERT INTO outgoing(job_id,group_id,segments,started_at,status) "
+                       "VALUES(?,'123','[{}]',0,'sent')", (jid,))
+        now = (memory.settings.retention_days + 1) * 86400
+        memory.cleanup(now=now, prune_limit=0)
+        assert coordinator.queue.get(jid)["payload"] == {}
+        assert coordinator.queue.get(jid)["last_error"] is None
+        assert store.rows("SELECT segments FROM outgoing WHERE job_id=?", (jid,))[0][0] == "[]"
+        changes = store.connection.total_changes
+        memory.cleanup(now=now + 86400, prune_limit=0)
+        assert store.connection.total_changes == changes
+    finally:
+        store.close()
+
+
 class Reviewer:
     def __init__(self, *, approve=True, invalid=False, after=None):
         self.calls=[]

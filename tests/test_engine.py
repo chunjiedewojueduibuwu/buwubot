@@ -1,10 +1,14 @@
 import asyncio
 from datetime import datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 import pytest
 
+from buwubot.channels import ChannelError
 from buwubot.config import Settings
+from buwubot.conversations import Message
 from buwubot.coordinator import Coordinator, JobQueue
 from buwubot.engine import BotEngine
 from buwubot.memory import MemoryService
@@ -255,6 +259,120 @@ def build(tmp_path, clock):
     engine.qq, engine.models = qq, models
     memory.models = models
     return store, engine, qq, models
+
+
+@pytest.fixture
+def command_engine(tmp_path):
+    now = datetime(2026, 10, 21, 10, tzinfo=ZoneInfo("Asia/Shanghai"))
+    store, engine, qq, _ = build(tmp_path, lambda: now)
+    engine.skill_plugins = SimpleNamespace(run_command=AsyncMock())
+    try:
+        yield engine, qq
+    finally:
+        store.close()
+
+
+def command_message(engine, mid=1, text=".rh", segments=None):
+    return Message(f"123:id:{mid}", str(mid), "123", "22", "11", engine.clock().timestamp(),
+                   "tester", "tester", text, segments or [])
+
+
+@pytest.mark.parametrize("delivery", ["disabled", "failed", "unconfirmed", "sent"])
+async def test_hidden_roll_checks_private_delivery_before_announcing(command_engine, delivery):
+    engine, qq = command_engine
+    if delivery != "disabled":
+        engine.settings.private_ids = ["22"]
+    engine.skill_plugins.run_command.return_value = {
+        "handled": True, "reply": "已暗骰", "private_reply": "1d100 = 93",
+    }
+    attempts = []
+
+    async def send(key, segments, reply_id=None):
+        attempts.append(key)
+        value = segments[0]["data"]["text"]
+        if key == "private:22":
+            assert value == "1d100 = 93"
+            if delivery == "failed":
+                raise ChannelError(value)
+            if delivery == "unconfirmed":
+                return ""
+        else:
+            assert reply_id == "1" and "93" not in value
+            if delivery == "sent":
+                assert value == "已暗骰"
+            else:
+                assert "私聊" in value and "已暗骰" not in value
+        return "10"
+
+    qq.send = send
+    await engine._run_direct_command(command_message(engine), {"command": None, "plugin_id": "dice"})
+    assert attempts == (["123"] if delivery == "disabled" else ["private:22", "123"])
+    assert "1d100 = 93" not in str(engine.memory.archive.context(engine.settings))
+
+
+@pytest.mark.parametrize("media", [False, True])
+async def test_command_receipt_is_assistant_context_and_quote_target(command_engine, media):
+    from test_stickers import image_bytes
+
+    engine, qq = command_engine
+    archive = engine.memory.archive
+    source = archive.accept(command_message(engine, text=".img cat" if media else ".r"), engine.settings)
+    result = {"images": [engine.media.save(image_bytes("red"))["hash"]]} if media else {"reply": "1d6 = 4"}
+    engine.skill_plugins.run_command.return_value = {"handled": True, **result}
+    await engine._run_direct_command(source, {"command": None, "plugin_id": "test"})
+    context = archive.context(engine.settings)
+    assert [item["role"] for item in context] == ["user", "assistant"]
+    assert context[-1]["segments"] == qq.sent[0][1]
+    assert context[-1]["reply_to"] == source.message_id
+    followup = command_message(engine, 2, "?", [{"type": "reply", "data": {"id": "ack-1"}}])
+    reply, original = archive.quoted([followup], settings=engine.settings)
+    assert reply.user_id == engine.settings.self_id and original.id == source.id
+    assert reply.text == context[-1]["text"] == ("[图片]" if media else "1d6 = 4")
+    assert engine._directed(followup, engine.memory)
+    assert archive.recent("123") == [source]
+    if media:
+        assert await engine._collect_command_reference_images(followup, qq) == result["images"]
+
+
+@pytest.mark.parametrize("quoted", [False, True])
+async def test_command_missing_reference_never_runs_generation(command_engine, quoted):
+    engine, qq = command_engine
+    images = [{"type": "image", "data": {"file": "unavailable"}}]
+    if quoted:
+        engine.memory.archive.accept(command_message(engine, segments=images), engine.settings)
+        images = [{"type": "reply", "data": {"id": "1"}}]
+    qq.fetch_image = AsyncMock(side_effect=ChannelError("download failed"))
+    qq.delete_msg = AsyncMock()
+    match = {"command": SimpleNamespace(ack_reply="生成中"), "plugin_id": "media_gen", "args_text": "cat"}
+    await engine._run_direct_command(command_message(engine, 2, ".img cat", images), match)
+    engine.skill_plugins.run_command.assert_not_awaited()
+    assert "参考图片获取失败" in qq.sent[-1][1][0]["data"]["text"]
+    qq.delete_msg.assert_awaited_once_with("ack-1")
+
+
+async def test_command_timeout_is_visible(command_engine):
+    engine, qq = command_engine
+    engine.skill_plugins.run_command.side_effect = TimeoutError("internal")
+    await engine._run_direct_command(command_message(engine), {"command": None, "plugin_id": "test"})
+    assert len(qq.sent) == 1 and qq.sent[0][2] == "1"
+    assert "超时" in qq.sent[0][1][0]["data"]["text"]
+
+
+async def test_full_chat_batch_rearms_planning_for_mention_without_clock_advance(command_engine):
+    engine, _ = command_engine
+    engine.skill_plugins = None
+    engine.settings.group_ids = ["123", "456"]
+    for mid in range(1, 102):
+        message = command_message(engine, mid, "hello")
+        message.called = mid == 101
+        engine.ingest(message)
+    await engine.plan_pending()
+    assert engine.store.get_state("chat_cursor:123") == 100
+    assert not engine.store.rows("SELECT 1 FROM jobs WHERE kind='reply'")
+    await engine.plan_pending()
+    rows = engine.store.rows("SELECT payload FROM jobs WHERE kind='reply'")
+    assert len(rows) == 1 and "123:id:101" in rows[0]["payload"]
+    assert not engine._force_scan
 
 
 @pytest.mark.parametrize("transition", ["defer", "finish"])

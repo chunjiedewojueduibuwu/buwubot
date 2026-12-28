@@ -3,6 +3,7 @@
 import json
 import re
 import time
+import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Literal
@@ -197,6 +198,28 @@ class MessageArchive:
                 self._member(db,settings.group_id,user,str(row.get("nickname") or ""),
                              str(row.get("card") or ""),observed_at)
 
+    def record_command_reply(self, source: Message, settings: Settings, segments: list[dict],
+                             *, sent_id: str, started_at: float):
+        """Archive an already-sent command as a completed receipt, never as incoming work."""
+        jid = uuid.uuid4().hex
+        payload = {"group_id": source.group_id, "persona_id": settings.persona_id,
+                   "source_message_ids": [source.id]}
+        with self.store.transaction() as db:
+            db.execute("INSERT INTO jobs(id,dedupe_key,kind,priority,source_time,payload,state,"
+                       "created_at,updated_at) VALUES(?,?,'command',0,?,?,'succeeded',?,?)",
+                       (jid, "command:" + jid, source.time, json.dumps(payload), started_at, started_at))
+            db.execute("INSERT INTO outgoing(job_id,group_id,reply_id,segments,started_at,status,"
+                       "qq_message_id) VALUES(?,?,?,?,?,'sent',?)",
+                       (jid, source.group_id, source.message_id, json.dumps(segments, ensure_ascii=False),
+                        started_at, sent_id))
+
+    @staticmethod
+    def _outgoing_text(parts: list[dict]) -> str:
+        text = "".join(str(p.get("data", {}).get("text", "")) for p in parts if p.get("type") == "text")
+        if text:
+            return text
+        return "".join({"image": "[图片]", "video": "[视频]"}.get(p.get("type"), "") for p in parts)
+
     def accept(self, event: Message | RecallEvent | dict | None, settings: Settings) -> Message | None:
         if isinstance(event, dict):
             # Compatibility for old callers; native decoding belongs to the plugin.
@@ -357,8 +380,7 @@ class MessageArchive:
                             parts = [{'type':'reply','data':{'id':row['reply_id']}}, *parts]
                         sources.append(Message('outgoing:'+row['job_id'], str(native), row['group_id'],
                             settings.self_id, settings.self_id, row['started_at'], settings.persona_name,
-                            settings.persona_name, ''.join(str(p.get('data',{}).get('text',''))
-                                for p in parts if p.get('type') == 'text'), parts))
+                            settings.persona_name, self._outgoing_text(parts), parts))
                 if len(sources) != 1:
                     continue
                 source = sources[0]
@@ -422,7 +444,7 @@ class MessageArchive:
                     "group_id":row["group_id"],"message_id":row["qq_message_id"],
                     "persona_id":settings.persona_id,"display_name":settings.persona_name,
                     "user_id":settings.self_id,"time":row["started_at"],"reply_to":row["reply_id"],
-                    "text":"".join(str(s.get("data",{}).get("text","")) for s in segments if s.get("type")=="text"),
+                    "text":self._outgoing_text(segments),
                     "segments":segments})
         return sorted(items,key=lambda item:(item["time"],item["role"]=="assistant"))[-limit:]
 

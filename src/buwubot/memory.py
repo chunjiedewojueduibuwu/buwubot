@@ -1599,7 +1599,8 @@ class MemoryService:
             db.execute("DELETE FROM context_summaries WHERE created_at<?", (cutoff,))
             db.execute(
                 f"UPDATE jobs SET payload='{{}}',last_error=NULL "
-                f"WHERE updated_at<? AND state IN ({marks}){receipt_guard}",
+                f"WHERE (payload <> '{{}}' OR last_error IS NOT NULL) "
+                f"AND updated_at<? AND state IN ({marks}){receipt_guard}",
                 (cutoff, *states),
             )
             has_outgoing = bool(
@@ -1607,7 +1608,7 @@ class MemoryService:
             )
             if has_outgoing:
                 db.execute(
-                    f"UPDATE outgoing SET segments='[]' WHERE job_id IN "
+                    f"UPDATE outgoing SET segments='[]' WHERE segments <> '[]' AND job_id IN "
                     f"(SELECT id FROM jobs WHERE updated_at<? AND state IN ({marks}){receipt_guard})",
                     (cutoff, *states),
                 )

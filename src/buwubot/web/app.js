@@ -1036,11 +1036,21 @@ async function renderStickers(seq, nextOffset) {
   const params = new URLSearchParams({offset:nextOffset, limit:50, collection:stickerCollection});
   if (stickerCategory) params.set("category", stickerCategory);
   const catParams = new URLSearchParams({collection:stickerCollection});
-  const [result, categories] = await Promise.all([
+  let [result, categories] = await Promise.all([
     api("stickers?" + params),
     api("sticker-categories?" + catParams),
   ]);
   if (seq !== navSeq) return;
+  const missingCategory = stickerCategory && !categories.items.some(item => item.name === stickerCategory);
+  const lastOffset = Math.max(0, Math.ceil(result.total / 50) - 1) * 50;
+  if (missingCategory || nextOffset > lastOffset) {
+    nextOffset = missingCategory ? 0 : lastOffset;
+    if (missingCategory) params.delete("category");
+    params.set("offset", nextOffset);
+    result = await api("stickers?" + params);
+    if (seq !== navSeq) return;
+    if (missingCategory) stickerCategory = "";
+  }
   const counts = result.counts || {curated: 0, auto: 0};
   const tabs = h("div", {class:"record-tabs"}, [
     ["curated", `精选库（${counts.curated}）`],
@@ -1122,6 +1132,7 @@ async function renderStickers(seq, nextOffset) {
       pager(result.total, nextOffset)),
     items.length ? h("div", {class:"sticker-grid"}, items) : panel(empty(stickerCollection === "curated" ? "精选库为空，点击「导入精选」添加" : "自动收集库为空")),
     pager(result.total, nextOffset));
+  return nextOffset;
 }
 async function renderRecords(seq, nextOffset) {
   const params = new URLSearchParams({offset:nextOffset,limit:50}); if(recordType==="jobs" && jobState)params.set("state",jobState);
@@ -1206,7 +1217,7 @@ async function refresh({force = true, viewOnly = false, nextOffset = offset} = {
     if (page === "overview") await loadOverview(seq);
     else if (["config","persona","retrieval"].includes(page)) await loadConfig(page, seq);
     else if (["memories","memory-settings"].includes(page)) await renderMemories(seq, nextOffset);
-    else if (page === "stickers") await renderStickers(seq, nextOffset);
+    else if (page === "stickers") nextOffset = await renderStickers(seq, nextOffset);
     else if (page === "plugins") await renderPlugins(seq);
     else if (page.startsWith("activity-")) await loadActivity();
     else await renderRecords(seq, nextOffset);

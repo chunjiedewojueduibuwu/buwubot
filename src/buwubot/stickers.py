@@ -11,6 +11,7 @@ import re
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 
@@ -38,6 +39,12 @@ class StickerCandidate(BaseModel):
         return self.is_sticker and not self.context_sensitive and self.confidence >= .85
 
 
+@dataclass
+class _PendingAnalysis:
+    task: asyncio.Task[dict]
+    waiters: int = 0
+
+
 class MediaStore:
     MAX_BYTES = 20 * 1024 * 1024
     MAX_VIDEO_BYTES = 50 * 1024 * 1024
@@ -45,6 +52,7 @@ class MediaStore:
     def __init__(self, store: Store, directory: Path):
         self.store, self.directory = store, Path(directory).resolve()
         self._publication_lock = threading.Lock()
+        self._analyses: dict[tuple[str, str, str], _PendingAnalysis] = {}
         self.directory.mkdir(parents=True, exist_ok=True)
         store.connection.executescript("""
             CREATE TABLE IF NOT EXISTS media(
@@ -133,17 +141,22 @@ class MediaStore:
         return None
 
     def cleanup(self, *, now: float, retention_days: int) -> int:
-        with self.store.transaction() as db:
-            db.execute("DELETE FROM media_analysis WHERE created_at<?", (now - retention_days * 86400,))
         cutoff = now - retention_days * 86400
         removed = 0
-        # ponytail: daily scan over retained media/jobs; add a media-reference table
-        # only if the one-week archive grows enough to make this measurable.
         with self._publication_lock, self.store.transaction() as db:
+            db.execute("DELETE FROM media_analysis WHERE created_at<?", (cutoff,))
             rows = db.execute("SELECT hash,filename FROM media m WHERE last_seen<? AND NOT EXISTS "
-                "(SELECT 1 FROM stickers s WHERE s.id=m.hash) AND NOT EXISTS "
-                "(SELECT 1 FROM jobs j WHERE instr(j.payload,m.hash)>0)", (cutoff,)).fetchall()
+                "(SELECT 1 FROM stickers s WHERE s.id=m.hash)", (cutoff,)).fetchall()
+            if not rows:
+                return 0
+            # Both asset IDs and published media paths contain the SHA-256 digest.
+            referenced = set()
+            for job in db.execute("SELECT payload FROM jobs WHERE state IN "
+                                  "('pending','running','retry_wait','needs_attention')"):
+                referenced.update(re.findall(r"[a-f0-9]{64}", job["payload"]))
             for row in rows:
+                if row["hash"] in referenced:
+                    continue
                 path = (self.directory / row["filename"]).resolve()
                 if path.parent != self.directory:
                     continue
@@ -176,10 +189,28 @@ class MediaStore:
         identity = [context[:3000],VISION_PROMPT,INPUT_POLICY_VERSION,
                     *[getattr(cfg,key,'') for key in ('workbuddy_url','auxiliary_model','reviewer_model')]]
         context_hash = hashlib.sha256(json.dumps(identity,ensure_ascii=False).encode()).hexdigest()
-        rows = self.store.rows("SELECT payload FROM media_analysis WHERE hash=? AND scope_key=? "
-                               "AND context_hash=?", (digest, scope_key, context_hash))
-        if rows:
-            return json.loads(rows[0]["payload"])
+        key = digest, scope_key, context_hash
+        pending = self._analyses.get(key)
+        if pending is None:
+            rows = self.store.rows("SELECT payload FROM media_analysis WHERE hash=? AND scope_key=? "
+                                   "AND context_hash=?", key)
+            if rows:
+                return json.loads(rows[0]["payload"])
+            task = asyncio.create_task(self._analyze(digest, context, models, scope_key, context_hash))
+            pending = self._analyses[key] = _PendingAnalysis(task)
+        pending.waiters += 1
+        try:
+            # A cancelled foreground reply must not abort a background worker's vision call.
+            return await asyncio.shield(pending.task)
+        finally:
+            pending.waiters -= 1
+            if not pending.waiters:
+                del self._analyses[key]
+                if not pending.task.done():
+                    pending.task.cancel()
+                    await asyncio.gather(pending.task, return_exceptions=True)
+
+    async def _analyze(self, digest, context, models, scope_key, context_hash):
         parts = await asyncio.to_thread(self.vision_parts, digest)
         result = await models.call("vision", [
             {"role": "system", "content": VISION_PROMPT},

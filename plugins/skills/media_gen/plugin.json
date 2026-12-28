@@ -10,7 +10,7 @@
     {
       "name": "generate_image",
       "description": "当用户用自然语言请求画图、生成图片、改图或参考原图创作时调用。传入清晰具体的画面描述 prompt；如果用户附带了图片或引用了图片要求参考/改图，务必把 image_analyses 里对应的 asset_hash 放进 reference_images 数组传入。",
-      "timeout": 240,
+      "timeout": 660,
       "interruptible": false,
       "input": {
         "type": "object",
@@ -68,7 +68,7 @@
       "prefixes": [".img", "。img", ".draw", "。draw", ".画图", "。画图", ".生图", "。生图"],
       "description": "直接根据提示词生成图片（例如 .img 戴宇航员头盔的橘猫）",
       "direct_reply": true,
-      "timeout": 240,
+      "timeout": 660,
       "ack_reply": "🎨 正在生成图片，请稍等~"
     },
     {

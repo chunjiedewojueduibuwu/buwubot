@@ -135,8 +135,9 @@ class CachedSource(TimelineSource):
 
     async def _read(self, url, *, limit):
         path = self.folder / (hashlib.sha256(url.encode()).hexdigest() + '.response')
-        # Playback URLs expire; always request a fresh address after interruption.
-        cacheable = '/x/player/playurl?' not in url
+        # TimelineSource shares only validated captions across operations. Never
+        # checkpoint unvalidated pages, subtitle responses or expiring playback URLs.
+        cacheable = urlsplit(url).hostname == 'api.bilibili.com' and '/x/player/playurl?' not in url
         if cacheable and path.is_file() and time.time() - path.stat().st_mtime < 600:
             data = path.read_bytes()
             if len(data) <= limit:

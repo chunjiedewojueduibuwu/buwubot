@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import sys
 import wave
 from pathlib import Path
@@ -37,6 +38,19 @@ def fake_model(monkeypatch, segments):
             return iter(segments), SimpleNamespace(language='zh', language_probability=.95)
     monkeypatch.setitem(sys.modules, 'faster_whisper', SimpleNamespace(WhisperModel=Whisper))
     return calls
+
+
+@pytest.mark.parametrize('code', ['missing_dependency', 'invalid_model', 'decode_failed'])
+def test_worker_reports_safe_error_codes(worker, tmp_path, monkeypatch, capsys, code):
+    path, model = audio(tmp_path)
+    if code == 'missing_dependency':
+        monkeypatch.setitem(sys.modules, 'faster_whisper', None)
+    elif code == 'invalid_model':
+        (model / 'model.bin').write_bytes(b'')
+    else:
+        path.write_bytes(b'broken audio')
+    assert worker.main(path, model) == 1
+    assert json.loads(capsys.readouterr().out) == {'error':code}
 
 
 def test_asr_preserves_relative_timestamps_and_uses_only_local_single_thread_cpu(worker, tmp_path, monkeypatch):
