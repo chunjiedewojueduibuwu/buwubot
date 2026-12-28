@@ -429,6 +429,33 @@ class Coordinator:
             self.queue.finish(root['id'],'pending')
         return True
 
+    def _consume_response_child(self, root, child, now, finish_root):
+        """Checkpoint a delivered batch, including receipts recovered after a restart."""
+        payload = root['payload']
+        batches = payload['response_batches']
+        if child['state'] == 'succeeded':
+            confirmed = batches[0] if batches else child['payload'].get('segments', [])
+            payload['response_batches'] = batches[1:]
+            for part in confirmed:
+                if part['type'] in {'image', 'video'} and (uri := part['data'].get('file')):
+                    payload.setdefault('confirmed_attachments', []).append(uri)
+        elif child['state'] == 'skipped_uncertain' and not finish_root:
+            # Never resend an ambiguous prefix. The tool itself still needs to run.
+            payload.update(response_batches=[], response_unconfirmed=True)
+        else:
+            return False
+        payload.pop('delivery_job_id')
+        payload['delivery_serial'] = payload.get('delivery_serial', 0) + 1
+        pending = bool(payload['response_batches']) or not finish_root
+        if not finish_root and not payload['response_batches']:
+            payload.update(tool_ack_done=True, tool_ack_unconfirmed=bool(payload.get('response_unconfirmed')))
+            payload.pop('response_batches')
+            payload.pop('segments', None)
+        with self.store.transaction():
+            self.queue.payload(root['id'], payload)
+            self.queue.finish(root['id'], 'pending' if pending else 'succeeded', ready_at=now+0.5)
+        return True
+
     async def continue_response(self, jid, *, now, finish_root=True):
         """One durable child per opportunity; existing send/reconcile remains the only boundary."""
         async with self.lock:
@@ -439,23 +466,23 @@ class Coordinator:
             if 'response_batches' not in payload:
                 return False
             child = self.queue.get(payload.get('delivery_job_id',''))
+            if child and self._consume_response_child(root, child, now, finish_root):
+                return True
             if child and child['state'] == 'failed_review':
                 self.queue.defer(jid, child['last_error'] or '分条回复重试耗尽', now=now,
                                  review_only=True, count_failure=False)
                 return True
             if child and child['state'].startswith('skipped_'):
-                if finish_root or child['state'] != 'skipped_uncertain':
-                    self.queue.finish(jid, child['state'])
-                    return True
-            elif self.refresh_ambient(root):
-                return False
+                self.queue.finish(jid, child['state'])
+                return True
+            if self.refresh_ambient(root):
+                return True
             if not self.allowed() or not self.send_allowed(payload.get('group_id')):
                 self.queue.finish(jid,'pending')
                 return True
             record = self.store.rows('SELECT status FROM outgoing WHERE job_id=?',(child['id'],)) if child else []
             ambiguous = bool(record and record[0]['status'] in {'inflight','uncertain'})
-            terminal = bool(child and delivery_terminal(child['state']))
-            if (not ambiguous and not terminal and self.draft_fingerprint
+            if (not ambiguous and self.draft_fingerprint
                     and payload.get('persona_hash') != self.draft_fingerprint()):
                 with self.store.transaction():
                     if child:
@@ -465,7 +492,7 @@ class Coordinator:
                         payload.pop(key,None)
                     self.queue.payload(jid,payload)
                     self.queue.finish(jid,'pending')
-                return False
+                return True
             if not child:
                 if not payload['response_batches']:
                     self.queue.finish(jid,'succeeded' if finish_root else 'pending')
@@ -474,6 +501,8 @@ class Coordinator:
                           'persona_id','persona_hash','batch_id')
                 draft = {key:payload[key] for key in fields if key in payload}
                 draft.update(delivery_parent=jid,segments=payload['response_batches'][0])
+                if origin := payload.get('origin_job_id') or payload.get('delivery_parent'):
+                    draft['origin_job_id'] = origin
                 with self.store.transaction():
                     cid = self.queue.enqueue('delivery',draft,
                         dedupe_key=f"delivery:{jid}:{payload.get('delivery_serial',0)}",
@@ -494,24 +523,9 @@ class Coordinator:
             payload = root['payload']
             if payload.get('delivery_job_id') != child['id']:
                 return True  # The final send check already invalidated this child.
-            if child['state'] == 'succeeded' or (child['state'] == 'skipped_uncertain' and not finish_root):
-                if child['state'] == 'succeeded':
-                    batches = payload['response_batches']
-                    confirmed = batches[0] if batches else child['payload'].get('segments', [])
-                    payload['response_batches'] = batches[1:]
-                    for part in confirmed:
-                        if part['type'] in {'image', 'video'} and (uri := part['data'].get('file')):
-                            payload.setdefault('confirmed_attachments', []).append(uri)
-                else:
-                    # The prefix is not resent; the root still owns work that has not started.
-                    payload.update(response_batches=[], response_unconfirmed=True)
-                payload.pop('delivery_job_id')
-                payload['delivery_serial'] = payload.get('delivery_serial', 0) + 1
-                pending = bool(payload['response_batches']) or not finish_root
-                with self.store.transaction():
-                    self.queue.payload(jid, payload)
-                    self.queue.finish(jid, 'pending' if pending else 'succeeded', ready_at=now+0.5)
-            elif child['state'].startswith('skipped_'):
+            if self._consume_response_child(root, child, now, finish_root):
+                return True
+            if child['state'].startswith('skipped_'):
                 self.queue.finish(jid,child['state'])
             elif child['state'] == 'failed_review':
                 self.queue.defer(jid, child['last_error'] or '分条回复重试耗尽', now=now,
@@ -568,14 +582,20 @@ class Coordinator:
             source_ids = payload.get("source_message_ids", [])
             canonical = {self.archive.canonical_id(key) for key in source_ids}
             if canonical and canonical != set(source_ids):
+                # A delivery belongs to its immediate owner, which may itself be
+                # a tool continuing a partially delivered reply.
+                request_ids = {jid, payload.get('delivery_parent'), payload.get('origin_job_id')}
+                if job['kind'] == 'delivery':
+                    request_ids.update((parent['payload'].get('delivery_parent'),
+                                        parent['payload'].get('origin_job_id')))
+                request_ids.discard(None)
                 answered = set()
-                for prior in self.store.rows("SELECT j.payload FROM outgoing o JOIN jobs j ON j.id=o.job_id "
+                for prior in self.store.rows("SELECT j.id,j.payload FROM outgoing o JOIN jobs j ON j.id=o.job_id "
                                              "WHERE o.group_id=? AND o.status='sent' AND o.job_id<>?",
                                              (target, jid)):
                     prior_payload = json.loads(prior['payload'])
-                    if prior_payload.get('delivery_parent') == jid:
-                        continue
-                    if payload.get('delivery_parent') and prior_payload.get('delivery_parent') == payload['delivery_parent']:
+                    if (prior['id'] in request_ids or prior_payload.get('delivery_parent') in request_ids
+                            or prior_payload.get('origin_job_id') in request_ids):
                         continue
                     if prior_payload.get('persona_id', self.settings.persona_id) == self.settings.persona_id:
                         answered.update(self.archive.canonical_id(key)

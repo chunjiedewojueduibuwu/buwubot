@@ -32,7 +32,8 @@ def test_memory_search_filters_before_limit_and_uses_result_scope(tmp_path, monk
                               if sql.startswith("SELECT * FROM memories WHERE group_id IN"))
             count_index = next(i for i, sql in enumerate(statements)
                                if sql.startswith("SELECT count(*) n FROM memories WHERE group_id IN"))
-            assert statements[page_index - 1].startswith("BEGIN")
+            assert next(sql for sql in reversed(statements[:page_index])
+                        if sql.startswith(("BEGIN", "COMMIT", "ROLLBACK"))).startswith("BEGIN")
             assert count_index > page_index
             assert "COMMIT" not in statements[page_index:count_index]
             assert any(s == "COMMIT" for s in statements[count_index + 1:])
@@ -46,6 +47,32 @@ def test_memory_search_filters_before_limit_and_uses_result_scope(tmp_path, monk
                           "tier": "important", "offset": 200, "limit": 2}).json()
         assert page["total"] == 202
         assert {item["id"] for item in page["items"]} == {"0", "target"}
+
+
+def test_core_search_keeps_request_persona_after_query(tmp_path, monkeypatch):
+    from buwubot.consolidation import MemoryConsolidation
+
+    with TestClient(create_app(tmp_path, run_bot=False), base_url="http://127.0.0.1:8765") as client:
+        state = client.app.state
+        settings, revision = state.store.settings()
+        other = state.store.create_persona("other", "Other", "Another persona", ["Other"])
+        record = client.post("/api/memories", json={
+            "config_revision": revision, "content": "needle", "tier": "core"}).json()
+        decode = state.memory.decode
+
+        def switch_before_view(row):
+            monkeypatch.setattr(state.memory, "decode", decode)
+            state.memory.settings, _ = state.store.switch_persona("other", revision, other["revision"])
+            return decode(row)
+
+        monkeypatch.setattr(state.memory, "decode", switch_before_view)
+        monkeypatch.setattr(MemoryConsolidation, "relations",
+                            lambda self, mid: [self.memory.settings.persona_id])
+        result = client.get("/api/memories", params={"tier": "core", "query": "needle"}).json()
+        assert state.store.settings()[0].persona_id == "other"
+        assert result["config_revision"] == revision
+        assert result["items"][0]["id"] == record["id"]
+        assert result["items"][0]["relations"] == [settings.persona_id]
 
 
 def test_learning_management_is_persistent_paused_and_never_starts_network_in_setup(tmp_path):

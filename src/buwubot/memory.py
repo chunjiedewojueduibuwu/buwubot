@@ -1583,6 +1583,13 @@ class MemoryService:
         prune_cutoff = current - max(self.settings.retention_days, self.JOB_PRUNE_MIN_DAYS) * 86400
         states = self.TERMINAL_JOB_STATES
         marks = ",".join("?" for _ in states)
+        # Unfinished parents may still need legacy receipts to reconstruct sent media.
+        receipt_guard = (
+            " AND (kind!='delivery' OR NOT EXISTS (SELECT 1 FROM jobs AS parent "
+            "WHERE parent.id=json_extract(jobs.payload,'$.delivery_parent') "
+            "AND parent.state NOT IN ('succeeded','failed_review','skipped_uncertain',"
+            "'skipped_expired','skipped_ineligible','skipped_silent','abandoned')))"
+        )
         pruned = 0
         with self.store.transaction() as db:
             db.execute("DELETE FROM messages WHERE time<?", (cutoff,))
@@ -1592,7 +1599,7 @@ class MemoryService:
             db.execute("DELETE FROM context_summaries WHERE created_at<?", (cutoff,))
             db.execute(
                 f"UPDATE jobs SET payload='{{}}',last_error=NULL "
-                f"WHERE updated_at<? AND state IN ({marks})",
+                f"WHERE updated_at<? AND state IN ({marks}){receipt_guard}",
                 (cutoff, *states),
             )
             has_outgoing = bool(
@@ -1601,7 +1608,7 @@ class MemoryService:
             if has_outgoing:
                 db.execute(
                     f"UPDATE outgoing SET segments='[]' WHERE job_id IN "
-                    f"(SELECT id FROM jobs WHERE updated_at<? AND state IN ({marks}))",
+                    f"(SELECT id FROM jobs WHERE updated_at<? AND state IN ({marks}){receipt_guard})",
                     (cutoff, *states),
                 )
             if prune_limit > 0:
@@ -1613,7 +1620,7 @@ class MemoryService:
                 pruned = db.execute(
                     f"DELETE FROM jobs WHERE id IN ("
                     f"SELECT id FROM jobs WHERE state IN ({marks}) "
-                    f"AND created_at<? AND updated_at<?{outgoing_guard} LIMIT ?)",
+                    f"AND created_at<? AND updated_at<?{receipt_guard}{outgoing_guard} LIMIT ?)",
                     (*states, prune_cutoff, prune_cutoff, prune_limit),
                 ).rowcount
         return pruned

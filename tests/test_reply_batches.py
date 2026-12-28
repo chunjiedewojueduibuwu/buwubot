@@ -239,6 +239,36 @@ async def test_recover_confirmed_child_after_retention(tmp_path):
         store.close()
 
 
+async def test_completed_ambient_delivery_precedes_refresh(tmp_path):
+    store, engine, qq, jid, models = setup_reply(tmp_path)
+    try:
+        attach_delivery(engine, jid, 'succeeded', ambient_participation=True, ambient_order='old',
+                        response_batches=[[{'type': 'text', 'data': {'text': 'sent'}}]])
+        await engine.process(engine.queue.get(jid))
+        root = engine.queue.get(jid)
+        assert root['state'] == 'succeeded' and root['payload']['response_batches'] == []
+        assert not qq.sent and not models.calls
+    finally:
+        store.close()
+
+
+async def test_stale_reply_waits_for_a_new_claim(tmp_path):
+    store, engine, qq, jid, models = setup_reply(tmp_path)
+    try:
+        attach_delivery(engine, jid, 'held', persona_hash='old', response_batches=[[]])
+        now = engine.clock().timestamp()
+        stale = engine.queue.claim(now, kinds=['reply'])
+        await engine.process(stale)
+        assert engine.queue.get(jid)['state'] == 'pending'
+        assert not models.calls and not qq.sent
+        fresh = engine.queue.claim(now, kinds=['reply'])
+        assert fresh['claim_token'] and fresh['claim_token'] != stale['claim_token']
+        await engine.process(fresh)
+        assert models.calls == len(qq.sent) == 1
+    finally:
+        store.close()
+
+
 async def test_persona_change_rolls_back_child_expiry_with_parent(tmp_path, monkeypatch):
     store, engine, _, jid, _ = setup_reply(tmp_path)
     try:
@@ -282,6 +312,26 @@ def queued_ack(tmp_path):
     return store,engine,qq,jid,calls
 
 
+async def test_ack_consumption_checkpoints_completion_before_requeue(tmp_path, monkeypatch):
+    store, engine, qq, jid, calls = queued_ack(tmp_path)
+    finish = engine.queue.finish
+
+    def check_requeue(key, state='succeeded', **kwargs):
+        if key == jid and state == 'pending':
+            payload = engine.queue.get(jid)['payload']
+            assert store.connection.in_transaction and payload['tool_ack_done']
+            assert 'delivery_job_id' not in payload and 'response_batches' not in payload
+        finish(key, state, **kwargs)
+
+    try:
+        monkeypatch.setattr(engine.queue, 'finish', check_requeue)
+        await engine.process(engine.queue.get(jid))
+        assert engine.queue.get(jid)['payload']['tool_ack_done']
+        assert len(qq.sent) == 1 and not calls
+    finally:
+        store.close()
+
+
 @pytest.mark.parametrize('core_changed',[False,True])
 async def test_ack_receipt_survives_crash_before_ack_done_checkpoint(tmp_path,core_changed):
     store, engine, qq, jid, calls = queued_ack(tmp_path)
@@ -295,7 +345,11 @@ async def test_ack_receipt_survives_crash_before_ack_done_checkpoint(tmp_path,co
         with pytest.raises(OSError,match='simulated crash'):
             await engine.process(engine.queue.get(jid))
         assert len(qq.sent) == 1 and not calls
-        assert engine.queue.get(jid)['state'] == 'pending'
+        root = engine.queue.get(jid)
+        assert root['state'] == 'pending'
+        assert engine.queue.get(root['payload']['delivery_job_id'])['state'] == 'succeeded'
+        store.connection.execute("UPDATE jobs SET updated_at=1 WHERE kind='delivery'")
+        engine.memory.cleanup(now=engine.clock().timestamp())
     finally:
         store.close()
     store, engine, qq, same, calls = queued_ack(tmp_path)
@@ -404,6 +458,39 @@ async def test_legacy_consumed_ack_does_not_own_result_batches(tmp_path, done):
         store.close()
 
 
+@pytest.mark.parametrize('state', ['skipped_uncertain', 'succeeded'])
+async def test_legacy_ack_preserves_prepared_tool_batches(tmp_path, state):
+    store, engine, qq, jid, calls = queued_ack(tmp_path)
+    batches = [[{'type': 'text', 'data': {'text': 'ready'}}],
+               [{'type': 'video', 'data': {'file': 'file:///clip'}}]]
+    try:
+        cid = attach_delivery(engine, jid, state, tool_ack_done=True, response_batches=batches,
+                              persona_hash=engine.draft_fingerprint())
+        engine.queue.payload(cid, {'delivery_parent': jid, 'segments': [
+            {'type': 'text', 'data': {'text': engine.queue.get(jid)['payload']['tool_ack']}}]})
+        for _ in batches:
+            await engine.process(engine.queue.get(jid))
+        assert not calls and [parts for _, parts, _ in qq.sent] == batches
+        assert engine.queue.get(jid)['state'] == 'succeeded'
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize('state', ['skipped_uncertain', 'succeeded'])
+async def test_recovered_result_child_is_not_a_legacy_ack(tmp_path, state):
+    store, engine, qq, jid, calls = queued_ack(tmp_path)
+    try:
+        result = [{'type': 'video', 'data': {'file': 'file:///clip'}}]
+        cid = attach_delivery(engine, jid, state, tool_ack_done=True, response_batches=[result],
+                              persona_hash=engine.draft_fingerprint())
+        engine.queue.payload(cid, {'delivery_parent': jid, 'segments': result})
+        await engine.process(engine.queue.get(jid))
+        assert engine.queue.get(jid)['state'] == state
+        assert not qq.sent and not calls
+    finally:
+        store.close()
+
+
 def change_core(store,engine):
     cfg, rev = store.settings()
     cfg = cfg.model_copy(update={'persona':'新的核心设定'})
@@ -453,6 +540,10 @@ async def test_core_change_regenerates_only_unsent_tool_attachments(tmp_path):
         checkpoint = engine.queue.get(jid)["payload"]
         assert len(checkpoint.pop("confirmed_attachments")) == 2
         engine.queue.payload(jid, checkpoint)
+        store.connection.execute("UPDATE jobs SET created_at=1,updated_at=1 WHERE kind='delivery'")
+        engine.memory.cleanup(now=engine.clock().timestamp())
+        old = engine.coordinator.response_history(jid)
+        assert len(old) == 2 and all(entry['segments'] for entry in old)
         change_core(store, engine)
         for _ in range(3):
             await engine.process(engine.queue.get(jid))
@@ -460,6 +551,11 @@ async def test_core_change_regenerates_only_unsent_tool_attachments(tmp_path):
                  if part["type"] in {"image", "video"}]
         assert files == [(tmp_path / asset).as_uri() for asset in ("cover", "first", "second")]
         assert engine.queue.get(jid)["state"] == "succeeded"
+        engine.memory.cleanup(now=engine.clock().timestamp())
+        for entry in old:
+            assert engine.queue.get(entry['job_id'])['payload'] == {}
+            assert store.rows("SELECT segments FROM outgoing WHERE job_id=?",
+                              (entry['job_id'],))[0]['segments'] == '[]'
     finally:
         store.close()
 
@@ -494,6 +590,7 @@ async def test_partial_core_change_regenerates_tail_with_confirmed_prefix(tmp_pa
             return Completion('',engine.settings.primary_model,{'terms':[],'ids':[]})
         engine.models.call = call
         await engine.process(engine.queue.get(jid))
+        await engine.process(engine.queue.claim(engine.queue.get(jid)['next_attempt'], kinds=['reply']))
         assert [r[1][0]['data']['text'] for r in qq.sent]==['来啦','新设定的补充']
         assert engine.queue.get(jid)['state']=='succeeded'
     finally:
@@ -598,6 +695,7 @@ async def test_empty_continuation_only_finishes_after_confirmed_prefix(tmp_path)
                               {'messages':[]} if role=='chat' else {'terms':[],'ids':[]})
         engine.models.call = call
         await engine.process(engine.queue.get(jid))
+        await engine.process(engine.queue.claim(engine.queue.get(jid)['next_attempt'], kinds=['reply']))
         assert len(qq.sent)==1 and engine.queue.get(jid)['state']=='succeeded'
         assert len(store.rows('SELECT job_id FROM outgoing'))==1
     finally:
@@ -665,6 +763,7 @@ async def test_partial_reply_tool_handoff_preserves_prefix_across_transport_alia
             return Completion('',engine.settings.primary_model,{'tool':'lookup','tool_args':{}})
         engine.models.call=call
         await engine.process(engine.queue.get(jid))
+        await engine.process(engine.queue.claim(engine.queue.get(jid)['next_attempt'], kinds=['reply']))
         tool=engine.queue.get(store.rows("SELECT id FROM jobs WHERE kind='tool'")[0]['id'])
         await engine.process(tool)
         assert [r[1][0]['data']['text'] for r in qq.sent]==['来啦','查到的补充']
@@ -685,6 +784,32 @@ async def test_stale_tool_ack_can_be_regenerated_by_configured_chat_model(tmp_pa
         engine.queue.payload(jid, engine.queue.get(jid)['payload'] | {'tool_ack_stamp':'stale'})
         await engine.process(engine.queue.get(jid))
         assert qq.sent[0][1][0]['data']['text'] == '我去看看' and not calls
+    finally:
+        store.close()
+
+
+async def test_alias_allows_multipart_tool_continuation_only_for_same_request(tmp_path):
+    store, engine, qq, jid, _ = setup_reply(tmp_path)
+    try:
+        await engine.process(engine.queue.get(jid))
+        payload = engine.queue.get(jid)['payload']
+        engine.queue.finish(jid)
+        source = payload['source_message_ids'][0]
+        store.connection.execute('INSERT INTO message_aliases VALUES(?,?,?)', (source, 'new', 'other'))
+        batches = [[{'type': 'text', 'data': {'text': 'result'}}],
+                   [{'type': 'video', 'data': {'file': 'file:///clip'}}]]
+        payload.update(delivery_parent=jid, response_batches=batches)
+        tool = engine.queue.enqueue('tool', payload, dedupe_key='continuation', priority=0, source_time=1)
+        for _ in batches:
+            await engine.process(engine.queue.get(tool))
+        assert engine.queue.get(tool)['state'] == 'succeeded'
+        assert [entry['segments'] for entry in engine.coordinator.response_history(tool)] == batches
+        assert len(engine.coordinator.response_history(jid)) == 1
+        payload.pop('delivery_parent')
+        other = engine.queue.enqueue('reply', payload, dedupe_key='other', priority=0, source_time=1)
+        await engine.process(engine.queue.get(other))
+        assert engine.queue.get(other)['state'] == 'skipped_duplicate'
+        assert len(qq.sent) == 3
     finally:
         store.close()
 

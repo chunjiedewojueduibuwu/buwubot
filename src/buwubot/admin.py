@@ -734,7 +734,9 @@ def register_admin(app: FastAPI):
 
         def for_scope(scope):
             if scope not in services:
-                memory, _ = scoped_services(state, scope, allow_public=True, allow_core=True)
+                # The query already restricted rows to this request's scopes.
+                memory = copy(state.memory)
+                memory.settings = settings.model_copy(update={"group_id": scope})
                 services[scope] = memory, MemoryConsolidation(memory)
             return services[scope]
 

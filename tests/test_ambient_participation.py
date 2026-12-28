@@ -229,6 +229,8 @@ async def test_new_chat_after_first_batch_replans_remainder_without_resending_pr
             return Completion('',engine.settings.primary_model,{'messages':[],'text':None})
         models.call=call
         await engine.process(engine.queue.get(jid))
+        assert engine.queue.get(jid)['state']=='pending' and chat_calls==0
+        await engine.process(engine.queue.claim(engine.queue.get(jid)['next_attempt'], kinds=['reply']))
         assert qq.sent==[first] and chat_calls==1
         assert engine.queue.get(jid)['state']=='succeeded'
         assert len(store.rows("SELECT job_id FROM outgoing WHERE status='sent'"))==1

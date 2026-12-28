@@ -41,7 +41,6 @@ from .coordinator import (
     MAX_JOB_RETRIES,
     Coordinator,
     WorkPaused,
-    delivery_terminal,
     failure_detail,
     job_failures,
     record_failure,
@@ -1957,9 +1956,9 @@ class BotEngine:
         if payload.get('tool_ack') and not payload.get('tool_ack_done'):
             await self._tool_acknowledgement(job)
             return
-        if (payload.get('tool_ack_done') and not payload.get('response_batches')
-                and self._detach_consumed_ack(payload)):
-            payload.pop('response_batches', None)
+        if payload.get('tool_ack_done') and self._detach_consumed_ack(payload):
+            if not payload.get('response_batches'):
+                payload.pop('response_batches', None)
             self.queue.payload(job['id'], payload)
         if 'response_batches' in payload:
             await self.coordinator.continue_response(job['id'], now=self.clock().timestamp())
@@ -2131,7 +2130,12 @@ class BotEngine:
         if not (cid := payload.get('delivery_job_id')):
             return False
         child = self.queue.get(cid)
-        if not child or not delivery_terminal(child['state']):
+        if not child or child['state'] not in {'skipped_uncertain', 'succeeded'}:
+            return False
+        # A result child may itself have finished just before a crash. Its
+        # receipt belongs to the current batch and must be consumed normally.
+        batches = payload.get('response_batches')
+        if batches and child['payload'].get('segments') == batches[0]:
             return False
         payload.pop('delivery_job_id')
         payload['delivery_serial'] = payload.get('delivery_serial', 0) + 1
@@ -2173,16 +2177,8 @@ class BotEngine:
                            persona_hash=stamp)
             payload.setdefault('delivery_parent',job['id'])
             self.queue.payload(job['id'],payload)
-        handled = await self.coordinator.continue_response(job['id'],now=self.clock().timestamp(),
-                                                          finish_root=False)
-        current = self.queue.get(job['id'])
-        if handled and current['state'] == 'pending' and not current['payload'].get('response_batches'):
-            payload = current['payload']
-            payload['tool_ack_done'] = True
-            payload['tool_ack_unconfirmed'] = bool(payload.get('response_unconfirmed'))
-            payload.pop('response_batches',None)
-            payload.pop('segments',None)
-            self.queue.payload(job['id'],payload)
+        await self.coordinator.continue_response(job['id'], now=self.clock().timestamp(),
+                                                 finish_root=False)
 
     @staticmethod
     def _tool_source_context(sources):
