@@ -76,6 +76,7 @@ from .store import Conflict
 CONSOLIDATION_CHECK_SECONDS = 15 * 60
 CHAT_BATCH_SIZE = 100
 MAX_MEMORY_CONTENT_CORRECTIONS = 3
+MAX_TOOL_PENDING_RETRIES = 5
 HELP_PRIORITY, DIRECT_CHAT_PRIORITY, CHAT_PRIORITY, BACKGROUND_PRIORITY = range(4)
 HELP_CUE = re.compile(
     r'帮我(?:看|查|找|分析|解释|解决|修|确认|判断|推荐|做|写|翻译|一下)|'
@@ -127,7 +128,7 @@ VISION_PROBE_IMAGE = (
 )
 
 TOOL_STEP_FIELDS = ('tool_name','tool_args','tool_result','tool_evidence','operation_id',
-                    'next_tool_args','tool_sequence','sequence_stamp','sequence_notes',
+                    'tool_pending_retries','next_tool_args','tool_sequence','sequence_stamp','sequence_notes',
                     'sequence_sources','sequence_seen','sequence_step_noted')
 
 
@@ -342,6 +343,7 @@ class BotEngine:
             await self.models.close()
         settings, revision = self.store.settings()
         reuse_qq = self._can_reuse_qq(settings)
+        previous_groups = set(self.settings.enabled_groups)
         self._configured_self_id = settings.self_id
         cancelled = [task for task, key in self._direct_command_tasks.items()
                      if not reuse_qq or not settings.allows_conversation(key)]
@@ -398,6 +400,10 @@ class BotEngine:
             self.configuration_changed.clear()
             self._configuration_applied.set()
             self._configuration_applied.clear()
+            if reuse_qq and self._qq_verified_adapter is self.qq:
+                for group in settings.enabled_groups:
+                    if group not in previous_groups and self.qq_allowed():
+                        await self._sync_group_members(group)
         with self.store.transaction() as db:
             db.execute("UPDATE jobs SET state='skipped_expired',updated_at=? WHERE kind='greeting' "
                        "AND state IN ('pending','running','retry_wait','needs_attention')",
@@ -1015,21 +1021,22 @@ class BotEngine:
                     anchors[group] = cursor
         return anchors
 
+    async def _sync_group_members(self, group):
+        try:
+            members = await self.qq.members(group)
+            if self.settings.allows_conversation(group):
+                self.memory.archive.sync_members(members, self.settings.scoped(group),
+                                                 observed_at=self.clock().timestamp())
+        except ChannelError:
+            self.store.event("qq", "群成员列表暂不可用，仍可从收到的消息更新昵称")
+
     async def _sync_history(self, anchors):
         for group in self.settings.enabled_groups:
             await self._wait_for_configuration()
             if not self.qq_allowed():
                 return
-            if not self.settings.allows_conversation(group):
-                continue
-            try:
-                members = await self.qq.members(group)
-                if not self.settings.allows_conversation(group):
-                    continue
-                self.memory.archive.sync_members(members, self.settings.scoped(group),
-                                                  observed_at=self.clock().timestamp())
-            except ChannelError:
-                self.store.event("qq", "群成员列表暂不可用，仍可从收到的消息更新昵称")
+            if self.settings.allows_conversation(group):
+                await self._sync_group_members(group)
         heads = {}
         await self._backfill(heads, anchors)
         await self._wait_for_configuration()
@@ -2068,7 +2075,7 @@ class BotEngine:
         if sequence:
             stamp = self.draft_fingerprint(self.settings)
             if payload.get('sequence_stamp') != stamp:
-                for field in ('tool_result','tool_evidence','operation_id','next_tool_args',
+                for field in ('tool_result','tool_evidence','operation_id','tool_pending_retries','next_tool_args',
                               'sequence_step_noted','segments','persona_hash'):
                     payload.pop(field, None)
                 payload.update(tool_sequence=True, sequence_stamp=stamp, sequence_notes='',
@@ -2092,15 +2099,22 @@ class BotEngine:
                 pausable=self.tools.is_interruptible(payload["tool_name"]),
             )
             if result["state"] == "unavailable":
+                if payload.pop("tool_pending_retries", None) is not None:
+                    self.queue.payload(job["id"], payload)
                 self.queue.defer(job["id"], "工具处理器未加载，请检查配置", now=self.clock().timestamp(),
                                  needs_attention=True)
                 return
             if result["state"] == "pending":
                 payload["operation_id"] = result["operation_id"]
-                self.queue.payload(job["id"], payload)
-                # Pending is resumable work, not a failed attempt.
-                self.queue.finish(job["id"], "pending", ready_at=self.clock().timestamp() + 30)
-                return
+                payload["tool_pending_retries"] = payload.get("tool_pending_retries", 0) + 1
+                if payload["tool_pending_retries"] < MAX_TOOL_PENDING_RETRIES:
+                    self.queue.payload(job["id"], payload)
+                    self.queue.finish(job["id"], "pending", ready_at=self.clock().timestamp() + 30)
+                    return
+                result.update(state="failed",
+                              message=f"工具连续 {MAX_TOOL_PENDING_RETRIES} 次仍未返回结果，已停止等待。")
+            else:
+                payload.pop("tool_pending_retries", None)
             payload["tool_result"] = result
             if result["state"] == "failed":
                 record_failure(payload, 'tool', str(result.get('message') or '工具返回失败'),
@@ -2452,6 +2466,7 @@ class BotEngine:
             else:
                 payload["proposals"] = [p.model_dump() for p in candidates]
                 payload["member_names"] = member_names
+                payload.pop("approved_member_names", None)
                 payload["applied"] = []
                 payload.pop('content_rounds', None)
                 payload.pop('content_skipped', None)
@@ -2541,27 +2556,36 @@ class BotEngine:
                     or str(i) in payload.get('content_rounds', {})):
                 to_review.append((i, proposal))
 
+        # Name indices follow the entire proposal list, including skipped or applied facts.
+        name_candidates = []
+        if "approved_member_names" not in payload:
+            name_candidates = [(i, uid, name) for i, (uid, name) in enumerate(
+                payload.get("member_names", {}).items(), start=len(payload["proposals"]))]
         decisions = {}
-        if to_review:
+        if to_review or name_candidates:
             validation = payload.get('review_validation_feedback') or {}
             options = {'validation_feedback': validation['reason']} if validation.get('reason') else {}
             try:
-                if len(to_review) == 1:
+                if len(to_review) == 1 and not name_candidates:
                     index, candidate = to_review[0]
                     decisions[index] = await memory.review(candidate, payload["messages"], **options)
                 else:
-                    decisions = await memory.review_batch(to_review, payload["messages"], **options)
+                    decisions = await memory.review_batch(to_review, payload["messages"],
+                                                          member_names=name_candidates, **options)
             except ValueError as exc:
                 payload['review_validation_feedback'] = {'reason': validation_detail(exc)}
                 self.queue.payload(job['id'], payload)
                 raise
             payload.pop('review_validation_feedback', None)
+            if name_candidates:
+                payload["approved_member_names"] = {
+                    uid: name for i, uid, name in name_candidates if decisions[i][0]}
+                self.queue.payload(job["id"], payload)
 
         rejected = []
         for i, proposal, existing in eligible:
             if i in decisions and not decisions[i][0]:
                 rejected.append((i, proposal, existing, decisions[i][1]))
-                payload.get('member_names', {}).pop(proposal.subject_id, None)
                 continue
             reviewed = i in decisions
             committed = await self.coordinator.commit(lambda p=proposal, r=reviewed:
@@ -2591,22 +2615,19 @@ class BotEngine:
                     mutation_since=self.store.get_state('memory_consolidation_mutation_since',0)),background=True)
             except ValueError:
                 self.store.event('memory','教导材料暂不符合整理范围，原近期记忆保留',{'job_id':job['id']})
-        state = "skipped_ineligible" if ineligible and not payload["applied"] else "succeeded"
-        names = payload.get('member_names')
+        names = payload.get("approved_member_names")
         if not names:
+            skipped = not payload["applied"] and (ineligible or payload.get("member_names"))
+            state = "skipped_ineligible" if skipped else "succeeded"
             self.queue.finish(job['id'], state)
             return
 
         def finish_with_names():
-            # A dropped candidate cannot vouch for a name. Name-only batches have no exclusions.
-            excluded = {raw.get('subject_id') for i, raw in enumerate(payload['proposals'])
-                        if i not in payload['applied']}
             with self.store.transaction():
                 if not memory.has_recalled_source([message.id for message in sources]):
                     for uid, name in names.items():
-                        if uid not in excluded:
-                            memory.archive.set_preferred_name(memory.settings.group_id, uid, name)
-                self.queue.finish(job['id'], state)
+                        memory.archive.set_preferred_name(memory.settings.group_id, uid, name)
+                self.queue.finish(job['id'], "succeeded")
 
         await self.coordinator.commit(finish_with_names, background=True)
 
@@ -2624,7 +2645,6 @@ class BotEngine:
 
     def _return_memory_candidate(self, job, memory, index, proposal, existing, stage, reason):
         payload = job['payload']
-        payload.get('member_names', {}).pop(proposal.subject_id, None)
         now = self.clock().timestamp()
         detail = record_failure(payload, stage, reason, now)
         rounds = payload.setdefault('content_rounds', {})

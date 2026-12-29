@@ -142,7 +142,7 @@ async def test_vision_failure_does_not_fall_back_to_text_only_reviewer():
     assert seen and set(seen) == {cfg.auxiliary_model}
 
 
-@pytest.mark.parametrize("role", ["chat", "vision"])
+@pytest.mark.parametrize("role", ["chat", "vision", "review", "auxiliary"])
 @pytest.mark.parametrize("multimodal", [False, True])
 async def test_structured_task_reaches_gateway_with_data_and_without_exposing_reasoning(role, multimodal):
     import copy
@@ -156,10 +156,13 @@ async def test_structured_task_reaches_gateway_with_data_and_without_exposing_re
         body = json.loads(request.content)
         content = body["messages"][-1]["content"]
         assert payload[0]["content"] in body["messages"][0]["content"]
-        assert '"terms"' not in "".join(block.get("text", "") for block in content)
+        reminder = content[-1]["text"]
+        assert (payload[0]["content"] in reminder) == (role != "chat")
         assert body["response_format"] == {"type":"json_object"}
         assert content[:-1] == (data if multimodal else [{"type":"text", "text":data}])
-        assert "JSON" in content[-1]["text"] and len(content[-1]["text"]) < 100
+        assert "JSON" in reminder and len(reminder) < 100
+        if role == "chat":
+            assert "\n" not in reminder
         assert ("AI助手" in body["messages"][0]["content"]) == (role == "chat")
         return httpx.Response(200,json={"choices":[{"message":{"content":'{"terms":[]}',
             "reasoning_content":"private-reasoning-fixture"},"finish_reason":"stop"}]})

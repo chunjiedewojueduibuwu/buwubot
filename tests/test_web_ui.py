@@ -210,6 +210,18 @@ let fetch = async url => response(url === "/api/config" ?
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(saves, [["/api/members/11?conversation_id=all", "PATCH"]]);
   assert.deepEqual(editors.map(form => form.children[0].value), ["Alice", "Alice", "draft"]);
+  fetch = () => new Promise(resolve => { release = resolve; });
+  for (const edited of [0, 1]) {
+    editors[0].children[0].value = " Bob ";
+    editors[0].submit({preventDefault(){}});
+    await new Promise(resolve => setImmediate(resolve));
+    editors[edited].children[0].value = "new draft";
+    release(response({updated:2, preferred_name:"Bob"}));
+    await new Promise(resolve => setImmediate(resolve));
+    const expected = ["Bob", "Bob", "draft"];
+    expected[edited] = "new draft";
+    assert.deepEqual(editors.map(form => form.children[0].value), expected);
+  }
   clearTimeout(toastTimer);
   page = "records";
   offset = 0;
@@ -269,8 +281,9 @@ let fetch = async url => response(url === "/api/config" ?
                    encoding="utf-8", check=True, timeout=15)
 
 
-def test_mobile_job_summary_stays_in_flow():
+def test_tablet_and_mobile_job_summary_stays_in_flow():
     css = (Path(__file__).parents[1] / "src/buwubot/web/app.css").read_text(encoding="utf-8")
-    mobile = css.split("@media (max-width: 760px) {", 1)[1].split("@media", 1)[0]
-    panel = mobile.split(".popover-panel {", 1)[1].split("}", 1)[0]
+    narrow = css.split("@media (max-width: 1024px) {", 1)[1].split("@media", 1)[0]
+    assert ".popover-details[open]" in narrow
+    panel = narrow.split(".popover-panel {", 1)[1].split("}", 1)[0]
     assert "position: static" in panel and "min-width: 0" in panel and "max-width: 100%" in panel

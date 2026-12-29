@@ -1155,9 +1155,12 @@ function memberNameEditor(item, allScopes, seq, nameInputs) {
     run(async () => {
       const body = {preferred_name:input.value.trim()};
       if (!allScopes) body.group_id = item.group_id;
+      const submitted = matching.map(field => [field, field.value]);
       const result = await api("members/" + encodeURIComponent(item.user_id), "PATCH", body);
       if (seq !== navSeq) return;
-      for (const field of matching) field.value = result.preferred_name;
+      for (const [field, value] of submitted) {
+        if (field.value === value) field.value = result.preferred_name;
+      }
       notify(result.preferred_name ? "已保存常用称呼" : "已清除常用称呼");
     }, save);
   }}, input, save);

@@ -1020,7 +1020,12 @@ def register_admin(app: FastAPI):
         if state_filter and resource == "jobs":
             if state_filter == "stopped":
                 where.append(
-                    "state IN ('needs_attention','failed_review','skipped_uncertain','skipped_ineligible','skipped_expired')"
+                    "state IN ('needs_attention','failed_review','skipped_uncertain','abandoned')"
+                )
+            elif state_filter == "succeeded":
+                where.append(
+                    "state IN ('succeeded','skipped_ineligible','skipped_expired','skipped_silent',"
+                    "'skipped_merged','skipped_recalled')"
                 )
             else:
                 where.append("state=?")

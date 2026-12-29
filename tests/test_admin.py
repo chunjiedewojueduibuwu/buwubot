@@ -170,19 +170,20 @@ def test_retry_all_only_requeues_retryable_jobs(tmp_path):
 def test_jobs_stopped_filter_and_summary_merge_attention(tmp_path):
     with TestClient(create_app(tmp_path, run_bot=False), base_url="http://127.0.0.1:8765") as client:
         queue = client.app.state.coordinator.queue
-        states = ("needs_attention", "failed_review", "skipped_uncertain", "skipped_ineligible",
-                  "skipped_expired", "retry_wait", "succeeded", "pending")
+        stopped_states = ("needs_attention", "failed_review", "skipped_uncertain", "abandoned")
+        completed_states = ("succeeded", "skipped_ineligible", "skipped_expired", "skipped_silent",
+                            "skipped_merged", "skipped_recalled")
+        states = (*stopped_states, *completed_states, "retry_wait", "pending")
         for state in states:
             jid = queue.enqueue("memory", {}, dedupe_key=f"stop-{state}", priority=2, source_time=1)
             queue.finish(jid, state)
             if state in {"needs_attention", "failed_review", "retry_wait"}:
                 with client.app.state.store.transaction() as db:
                     db.execute("UPDATE jobs SET last_error=? WHERE id=?", ("上游繁忙", jid))
-        stopped = client.get("/api/jobs?state=stopped").json()
-        assert {item["state"] for item in stopped["items"]} == {
-            "needs_attention", "failed_review", "skipped_uncertain", "skipped_ineligible", "skipped_expired"
-        }
-        assert stopped["total"] == 5
+        for group, expected in (("stopped", stopped_states), ("succeeded", completed_states)):
+            page = client.get(f"/api/jobs?state={group}").json()
+            assert {item["state"] for item in page["items"]} == set(expected)
+            assert page["total"] == len(expected)
         summary = client.get("/api/jobs/summary").json()["items"]
         assert summary == [{"category": "上游繁忙", "retrying": 1, "stopped": 2}]
 

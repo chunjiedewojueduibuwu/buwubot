@@ -1564,21 +1564,32 @@ class MemoryService:
         return self._review_decision(result)
 
     async def review_batch(self, proposals: list[tuple[int, MemoryProposal]], sources: list[dict], *,
+                           member_names: list[tuple[int, str, str]] | None = None,
                            validation_feedback: str | None = None) -> dict[int, tuple[bool, str]]:
-        if not proposals:
+        member_names = member_names or []
+        if not proposals and not member_names:
             return {}
         expected = {index for index, _ in proposals}
+        expected.update(index for index, _, _ in member_names)
         origins = {proposal.origin_model for _, proposal in proposals}
-        if len(expected) != len(proposals) or len(origins) != 1:
+        if not proposals:
+            origins.add(self.settings.primary_model)
+        if len(expected) != len(proposals) + len(member_names) or len(origins) != 1:
             raise ValueError("批量审核要求候选编号唯一且来自同一模型")
         data = self._review_context(sources, validation_feedback)
         data['candidates'] = [dict(index=index, **self._review_candidate(proposal))
                               for index, proposal in proposals]
+        instruction = '逐条独立审核candidates。'
+        if member_names:
+            data['member_names'] = [{'index': index, 'user_id': uid, 'preferred_name': name}
+                                    for index, uid, name in member_names]
+            instruction += ('另逐条独立审核member_names，按用户ID核对原文，只批准有明确依据的常用称呼，'
+                            '拒绝玩笑或杜撰的称呼。同一人的事实与称呼互不影响，结果放在同一reviews数组。')
         result = await self._request_review(data,
-            '逐条独立审核candidates，照抄每个index且只返回一次。只返回JSON：'
+            instruction + '照抄每个index且只返回一次。只返回JSON：'
             '{"reviews":[{"index":0,"approved":true,"reason":"简短依据"}]}。', origins.pop())
         reviews = result.get('reviews') if isinstance(result, dict) else None
-        if not isinstance(reviews, list) or len(reviews) != len(proposals):
+        if not isinstance(reviews, list) or len(reviews) != len(expected):
             raise ValueError("审核结果必须包含与候选数量一致的 reviews 数组")
         decisions = {}
         for review in reviews:

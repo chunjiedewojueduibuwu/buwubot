@@ -219,20 +219,24 @@ class ModelClient:
         lane = model_lane(role)
         self.prioritize(role)
         payload = [dict(message) for message in payload]
+        contract = ""
         if payload and payload[0].get('role') == 'system' and isinstance(payload[0].get('content'), str):
-            payload[0]['content'] = INPUT_POLICY + '\n\n' + payload[0]['content']
+            contract = payload[0]['content']
+            payload[0]['content'] = INPUT_POLICY + '\n\n' + contract
         else:
             payload.insert(0, {'role': 'system', 'content': INPUT_POLICY})
         if json_mode:
-            # JSON mode is advisory. Keep the task in system and end the input with a reminder.
+            # Auxiliary models can lose the schema after images or long inputs.
             target = next((m for m in reversed(payload) if m.get("role") == "user"), None)
             if target is None:
                 target = {"role":"user", "content":""}
                 payload.append(target)
             content = target["content"]
             blocks = [{"type":"text", "text":content}] if isinstance(content, str) else list(content)
-            target["content"] = [*blocks, {"type": "text", "text":
-                "请严格按 system 约定只输出要求的 JSON 对象或数组，不要普通聊天文字、代码围栏或内部推理。"}]
+            reminder = "请严格按 system 约定只输出要求的 JSON 对象或数组，不要普通聊天文字、代码围栏或内部推理。"
+            if lane != "primary" and contract:
+                reminder = contract + "\n" + reminder
+            target["content"] = [*blocks, {"type": "text", "text": reminder}]
         if lane == "primary":
             core = json.dumps(self.core_memory(), ensure_ascii=False)
             prefix = (f"你是{self.settings.persona_name}。当前角色标识：{self.settings.persona_id}。\n"

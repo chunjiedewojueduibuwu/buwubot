@@ -255,6 +255,49 @@ def build(tmp_path, clock):
     return store, engine, qq, models
 
 
+async def test_reconfigure_syncs_only_new_groups_on_live_qq(tmp_path):
+    now = datetime(2026, 10, 21, 10, tzinfo=ZoneInfo("Asia/Shanghai"))
+    store, engine, qq, _ = build(tmp_path, lambda: now)
+    engine._reader = asyncio.create_task(asyncio.Event().wait())
+    engine._qq_verified_adapter = qq
+    qq.members = AsyncMock(return_value=[{"user_id": 33, "nickname": "安静"}])
+    cfg, revision = store.settings()
+    cfg.group_ids = ["456", "789"]
+    store.save_settings(cfg, revision)
+    try:
+        await engine._configure()
+        assert engine.qq is qq and not engine._reader.done()
+        assert [call.args[0] for call in qq.members.await_args_list] == ["456", "789"]
+        for group in cfg.group_ids:
+            assert engine.memory.archive.members(group)[0]["user_id"] == "33"
+    finally:
+        await engine.close()
+        store.close()
+
+
+async def test_tool_stops_after_five_consecutive_pending_results(tmp_path):
+    now = datetime(2026, 10, 21, 10, tzinfo=ZoneInfo("Asia/Shanghai"))
+    store, engine, qq, _ = build(tmp_path, lambda: now)
+    pending = AsyncMock(return_value={"state": "pending", "operation_id": "remote-1"})
+    engine.tools.handlers["image_generate"] = pending
+    jid = engine.queue.enqueue("tool", {"group_id":"123", "messages":[], "reply_id":"100",
+        "persona_id":"assistant", "tool_name":"image_generate", "tool_args":{"prompt":"猫"}},
+        dedupe_key="always-pending", priority=1, source_time=1)
+    try:
+        for count in range(1, 6):
+            await engine.process(engine.queue.get(jid))
+            job = engine.queue.get(jid)
+            assert job["payload"]["tool_pending_retries"] == count
+            if count < 5:
+                assert job["state"] == "pending" and not qq.sent
+        assert job["payload"]["tool_result"]["state"] == "failed"
+        assert "停止等待" in job["payload"]["tool_result"]["message"]
+        assert job["state"] == "succeeded" and len(qq.sent) == 1
+        assert pending.await_count == 5
+    finally:
+        store.close()
+
+
 @pytest.fixture
 def command_engine(tmp_path):
     now = datetime(2026, 10, 21, 10, tzinfo=ZoneInfo("Asia/Shanghai"))
@@ -528,6 +571,7 @@ async def test_pending_tool_reopens_and_sends_once_through_coordinator(tmp_path)
     await engine.process(engine.queue.get(jid))
     await engine.process(engine.queue.get(jid))
     assert calls[-1]["operation_id"] == "remote-1"
+    assert "tool_pending_retries" not in engine.queue.get(jid)["payload"]
     assert calls[-1]["request_id"] == calls[0]["request_id"] == jid
     assert len(qq.sent) == 1
     assert qq.sent[0][2] == "100"
@@ -2514,8 +2558,10 @@ async def test_memory_worker_reviews_multiple_candidates_once(tmp_path, reject_s
         assert not engine.memory.archive.preferred_names('123', {'22'})
         assert role == 'review' and kwargs['exclude_model'] == engine.settings.primary_model
         assert [entry['index'] for entry in data['candidates']] == [0, 1]
+        assert data['member_names'] == [{'index': 2, 'user_id': '22', 'preferred_name': '阿茶'}]
         assert len(data['sources']) == 1
         return Completion('', 'reviewer', {'reviews': [
+            {'index': 2, 'approved': False, 'reason': '喜欢茶不能证明称呼是阿茶'},
             {'index': 1, 'approved': not reject_second, 'reason': '核对否定'},
             {'index': 0, 'approved': True, 'reason': '原文支持'}]})
 
@@ -2528,8 +2574,7 @@ async def test_memory_worker_reviews_multiple_candidates_once(tmp_path, reject_s
         job = engine.queue.get(jid)
         assert job['payload']['applied'] == ([0] if reject_second else [0, 1])
         assert job['state'] == ('pending' if reject_second else 'succeeded')
-        assert engine.memory.archive.preferred_names('123', {'22'}) == (
-            {} if reject_second else {'22': '阿茶'})
+        assert not engine.memory.archive.preferred_names('123', {'22'})
         if reject_second:
             assert job['payload']['content_feedback']['index'] == 1
     finally:
@@ -2542,14 +2587,16 @@ async def test_rejected_first_candidate_does_not_delay_or_repeat_approved_memory
     source = engine.ingest(command_message(engine, text='叫我阿茶，我喜欢茶'))
     names = [{'user_id': '22', 'preferred_name': '阿茶'}]
     batch = [{'subject_id': '22', 'tier': 'important', 'content': text,
-              'source_message_ids': ['M1']} for text in ('叫错名字', '喜欢茶')]
+              'source_message_ids': ['M1']} for text in ('喜欢咖啡', '喜欢茶')]
     models.call = AsyncMock(side_effect=[
         Completion('', engine.settings.primary_model, {'memories': batch, 'member_names': names}),
         Completion('', 'reviewer', {'reviews': [
-            {'index': 0, 'approved': False, 'reason': '称呼不对'},
+            {'index': 0, 'approved': False, 'reason': '没有提到咖啡'},
+            {'index': 2, 'approved': True, 'reason': '明确自称'},
             {'index': 1, 'approved': True, 'reason': '原文支持'}]}),
         Completion('', engine.settings.primary_model, {'memories': [], 'member_names': names}),
         Completion('', engine.settings.primary_model, {'memories': [], 'member_names': names}),
+        Completion('', 'reviewer', {'reviews': [{'index': 0, 'approved': True}]}),
     ])
     try:
         for key in ('mixed', 'name-only'):
@@ -2561,9 +2608,11 @@ async def test_rejected_first_candidate_does_not_delay_or_repeat_approved_memory
                 assert pending['payload']['applied'] == [1]
                 assert pending['payload']['content_feedback']['index'] == 0
                 await engine.process(pending)
-                assert not engine.memory.archive.preferred_names('123', {'22'})
-        assert engine.memory.archive.preferred_names('123', {'22'}) == {'22': '阿茶'}
+            assert engine.memory.archive.preferred_names('123', {'22'}) == {'22': '阿茶'}
+            if key == 'mixed':
+                engine.memory.archive.set_preferred_name('123', '22', '')
         assert [row[0] for row in store.rows('SELECT content FROM memories')] == ['喜欢茶']
-        assert [call.args[0] for call in models.call.await_args_list] == ['memory', 'review', 'memory', 'memory']
+        assert [call.args[0] for call in models.call.await_args_list] == [
+            'memory', 'review', 'memory', 'memory', 'review']
     finally:
         store.close()

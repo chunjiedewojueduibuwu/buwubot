@@ -745,6 +745,10 @@ dialog[open], #toast:not(:empty) { animation: enter var(--motion); }
   .overview-grid { grid-template-columns: 1fr; }
   .status-strip { grid-template-columns: 1fr; }
 }
+@media (max-width: 1024px) {
+  .popover-details[open] { flex: 1 1 100%; min-width: 0; }
+  .popover-panel { position: static; min-width: 0; max-width: 100%; margin-top: 8px; }
+}
 @media (max-width: 760px) {
   .sidebar { position: static; width: auto; padding: 16px 14px 10px; overflow: visible; border-right: 0; border-bottom: 1px solid var(--border); }
   .brand { font-size: 22px; padding: 0; }
@@ -767,8 +771,6 @@ dialog[open], #toast:not(:empty) { animation: enter var(--motion); }
   .filter-bar .field, .filter-bar select { min-width: 0; max-width: none; width: 100%; }
   .panel-heading, .header-actions { flex-wrap: wrap; min-width: 0; }
   .scope-inline, .scope-inline select { max-width: 100%; }
-  .popover-details[open] { flex: 1 1 100%; min-width: 0; }
-  .popover-panel { position: static; min-width: 0; max-width: 100%; margin-top: 8px; }
   body :is(button, .record-tabs button, .sidebar nav a, .scope-inline select, input:not([type=checkbox]), select, summary, .check-field, .switch) { min-height: 44px; }
   .memory-toolbar > form > button { grid-column: 1 / -1; }
   .sticker-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }

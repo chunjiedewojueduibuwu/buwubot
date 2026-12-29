@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .conversations import direct_message_text, message_context
 from .coordinator import require_coordinator
 from .memory_graph import EntityEdge, EntityMention, MemoryGraph
+from .memory_recall import terms as clue_terms
 from .schedule import SHANGHAI
 from .store import Conflict
 
@@ -135,6 +136,7 @@ class MemoryConsolidation:
         # ponytail: bounded batches and existing lexical/person candidates; no new graph database.
         for item in focus:
             query = ' '.join(item['tags']) + ' ' + item['content'][:120]
+            query += ' ' + ' '.join(sorted(clue_terms(query, cfg.aliases)))
             for candidate in self.memory.search_text(query, group_id=cfg.group_id,
                     subjects=[item['subject_id']], limit=12):
                 record = self._record(candidate['id'])
