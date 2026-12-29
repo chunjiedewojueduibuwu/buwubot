@@ -3059,6 +3059,7 @@ class BotEngine:
                                  count_failure=not external and not needs_attention,
                                  shared_wait=external, record_detail=external and not exc.circuit_open,
                                  correction=not external and not needs_attention and job['kind'] != 'image',
+                                 short_backoff=not external and not needs_attention,
                                  gateway_wait_lane=recovery_lane,
                                  stage=exc.step or latest_payload.get('stage') or exc.role)
                 if recovery_lane and not self.models.states[recovery_lane]['recovery_pending']:
@@ -3069,7 +3070,7 @@ class BotEngine:
                 self.queue.defer(job["id"], str(exc), now=self.clock().timestamp(), needs_attention=True)
             except (ValueError, KeyError, TypeError) as exc:
                 self.queue.defer(job["id"], f"结果或输入格式需检查 ({type(exc).__name__})：{validation_detail(exc)}",
-                                 now=self.clock().timestamp())
+                                 now=self.clock().timestamp(), short_backoff=True)
             except ImageDownloadDeferred as exc:
                 with self.store.transaction():
                     if exc.route:

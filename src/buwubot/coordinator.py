@@ -251,7 +251,7 @@ class JobQueue:
     def defer(self, jid: str, reason: str, *, now: float, retry_after: float = 0,
               needs_attention: bool = False, review_only: bool = False, count_failure: bool = True,
               stage: str | None = None, shared_wait: bool = False, record_detail: bool = False,
-              gateway_wait_lane: str | None = None, correction: bool = False):
+              gateway_wait_lane: str | None = None, correction: bool = False, short_backoff: bool = False):
         with self.store.transaction() as db:
             job = self.get(jid)
             if not job or delivery_terminal(job['state']):
@@ -270,8 +270,9 @@ class JobQueue:
             payload.pop('gateway_wait_lane', None)
             if gateway_wait_lane and state == 'retry_wait':
                 payload['gateway_wait_lane'] = gateway_wait_lane
+            schedule = [5, 15, 30, 60] if short_backoff else [30, 120, 300, 900]
             delay = (retry_after if shared_wait else
-                     max(retry_after, [30, 120, 300, 900][min(max(job["attempts"] - 1, 0), 3)]))
+                     max(retry_after, schedule[min(max(job["attempts"] - 1, 0), 3)]))
             if not retry_after:
                 delay += random.uniform(0, 3)
             if state == 'pending':
