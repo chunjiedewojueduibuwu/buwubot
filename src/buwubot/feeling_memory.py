@@ -87,7 +87,11 @@ class FeelingMemory:
                 emotion=proposal.feeling_strength if proposal.feeling_strength is not None else .5,
                 valence=proposal.feeling_valence if proposal.feeling_valence is not None else 0,
                 since=min(now,proposal.event_time) if proposal.event_time is not None else now)
-        profile=AffectProfile(emotions=profile.emotions if proposal.feeling_emotions is None else proposal.feeling_emotions,
+        emotions = profile.emotions if proposal.feeling_emotions is None else proposal.feeling_emotions
+        peak = max(emotions.values(), default=0)
+        if peak > anchor.emotion:
+            anchor = MemoryAnchor(**(asdict(anchor) | {'emotion': peak, 'initial_emotion': max(anchor.initial_emotion, peak)}))
+        profile=AffectProfile(emotions=emotions,
             arousal=proposal.feeling_arousal if 'feeling_arousal' in proposal.model_fields_set else profile.arousal).within(anchor.emotion)
         self.save(after,anchor,policy,profile)
 

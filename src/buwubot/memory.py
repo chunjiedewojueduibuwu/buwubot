@@ -111,6 +111,8 @@ class MemoryProposal(BaseModel):
         if missing:
             raise InvalidMemoryOutput('缺少 V2 字段 ' + ', '.join(missing) +
                                       '。按原文填写，significance 与 confidence 含义独立。')
+        if self.tier == 'feeling' and self.feeling_emotions and self.feeling_strength is not None:
+            self.feeling_strength = max(self.feeling_strength, max(self.feeling_emotions.values(), default=0))
 
 
 def _local_excerpt(item, budget):
