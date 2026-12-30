@@ -1,0 +1,12 @@
+{
+  "format_version": 1,
+  "kind": "capability",
+  "id": "vision",
+  "name": "视觉理解",
+  "version": "1.0.0",
+  "description": "理解来图、转发图片和视频画面，为其他已启用的插件提供识图能力。",
+  "provides": [{"name": "vision.understand", "version": 1}],
+  "settings": [
+    {"name": "vision_model", "label": "专用视觉模型（留空使用辅助模型，未配置时使用主模型）", "type": "string", "default": ""}
+  ]
+}

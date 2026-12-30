@@ -1,4 +1,5 @@
 from fastapi.testclient import TestClient
+from media_plugins import enable_media
 
 from buwubot.app import create_app
 
@@ -120,6 +121,7 @@ def test_learning_management_is_persistent_paused_and_never_starts_network_in_se
         assert client.get("/api/learning").json()["items"][0]["state"]=="queued"
         assert client.post("/api/learning",json={"url":"http://127.0.0.1/private"}).status_code==422
         assert client.get("/api/memories?conversation_id=knowledge:public").status_code==200
+        enable_media(client, "stickers")
         assert client.get("/api/stickers?conversation_id=knowledge:public").status_code==422
         assert client.get("/api/status").json()["mode"]=="setup"
     with TestClient(create_app(tmp_path),base_url="http://127.0.0.1:8765") as client:
@@ -236,6 +238,7 @@ def test_capacity_confirmation_tracks_global_eviction_set_and_rolls_back_on_fail
 
     from buwubot.stickers import StickerCandidate
     with TestClient(create_app(tmp_path,run_bot=False),base_url="http://127.0.0.1:8765") as client:
+        enable_media(client, "stickers")
         state=client.app.state
         def collect(color,when):
             buffer=BytesIO();Image.new("RGB",(16,16),color).save(buffer,format="PNG")
@@ -352,6 +355,7 @@ def test_sticker_import_checks_account_before_media_and_again_at_commit(tmp_path
 
     with TestClient(create_app(tmp_path, run_bot=False), base_url="http://127.0.0.1:8765") as client:
         state = client.app.state
+        enable_media(client, "stickers", "vision")
         cfg = Settings(qq_enabled=True)
         state.store.save_settings(cfg, state.store.settings()[1])
         monkeypatch.setattr(state.activity_plugins, "is_enabled", lambda name: name == "qq")
@@ -388,9 +392,11 @@ def test_core_pages_and_local_member_memory_without_plugins(tmp_path):
 
     with TestClient(create_app(tmp_path, run_bot=False), base_url="http://127.0.0.1") as client:
         for endpoint in ("status", "config", "personas", "chat/messages", "memories?conversation_id=all",
-                         "stickers", "sticker-categories", "events", "jobs", "jobs/summary", "members",
+                         "events", "jobs", "jobs/summary", "members",
                          "messages", "plugins", "skill-plugins", "activity-plugins"):
             assert client.get("/api/" + endpoint).status_code == 200, endpoint
+        for endpoint in ("stickers", "sticker-categories"):
+            assert client.get("/api/" + endpoint).status_code == 404, endpoint
         cfg = client.get("/api/config").json()
         saved = client.patch("/api/config", json={"revision": cfg["revision"],
                              "changes": {"mood_half_life_minutes": 120, "sticker_total": 42}})

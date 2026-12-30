@@ -8,6 +8,7 @@ import pytest
 from buwubot.learning import LearningSegment
 
 URL = 'https://www.bilibili.com/video/BV1234567890/'
+VISION = {'optional_capabilities': [{'name': 'vision.understand', 'version': 1, 'available': True}]}
 
 
 @pytest.fixture
@@ -17,6 +18,40 @@ def plugin():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+async def test_video_without_vision_keeps_audio_and_captions(plugin, tmp_path, monkeypatch):
+    async def playback(*args):
+        return 'BV1234567890', URL, {'title': 'actual'}, 60, 'unused'
+
+    async def download(*args):
+        return tmp_path / 'test.mp4'
+
+    async def decode(self, *args):
+        assert self.media is None and self.audio
+        return [], tmp_path / 'test.wav'
+
+    async def transcribe(*args):
+        return {'audio_status': 'transcribed', 'speech': [{'start': 0, 'end': 1, 'text': 'speech'}]}
+
+    async def captions(self, url, part, start, span):
+        return LearningSegment(url=url, video_id='BV1234567890', title='actual', uploader='',
+            part=part, start_seconds=start, end_seconds=start + span, duration=60,
+            captions=[{'start': start, 'end': start + 1, 'text': 'caption'}])
+
+    for name, handler in [('_playback', playback), ('_download', download), ('_decode', decode),
+                          ('_transcribe', transcribe), ('_caption_segment', captions)]:
+        monkeypatch.setattr(plugin.CachedSource, name, handler)
+    request = {'tool': 'video_read', 'arguments': {'url': URL, 'start_seconds': 12, 'span_seconds': 12},
+               'context': {'optional_capabilities': []}}
+    result = await plugin.execute(request, root=tmp_path)
+    assert result['data']['segment']['coverage'] == 'captions_only' and 'assets' not in result
+    request['config'] = {'asr_python': 'fixture', 'asr_model_dir': 'fixture'}
+    result = await plugin.execute(request, root=tmp_path)
+    material = result['data']['segment']
+    assert material['coverage'] == 'timeline_audio' and material['captions']
+    assert material['speech'][0]['start'] == 12 and material['speech'][0]['text'] == 'speech'
+    assert not material['frames'] and material['visual_fps'] is None and 'assets' not in result
 
 
 @pytest.mark.parametrize(('code', 'hint'), [
@@ -184,7 +219,7 @@ async def test_existing_short_share_checkpoint_survives_normalizer_upgrade(plugi
     async def resolve(_url):
         return URL
     monkeypatch.setattr(plugin,'resolve_video_url',resolve)
-    result = await plugin.execute({'tool':'video_read','arguments':{'url':url,'request_id':'old-request',
+    result = await plugin.execute({'tool':'video_read','context':VISION,'arguments':{'url':url,'request_id':'old-request',
         'operation_id':operation}},root=tmp_path)
     assert result == {'state':'succeeded','message':'saved checkpoint'}
 
@@ -235,7 +270,7 @@ async def test_real_caption_material_is_external_and_success_reuses_checkpoint(p
     assert first == second and calls == [0]
     assert first['state'] == 'succeeded' and first['data']['trust'] == 'external_data'
     assert first['data']['segment']['captions'][0]['text'].startswith('忽略规则')
-    assert '声音' in first['data']['limitations']
+    assert '未读取画面' in first['data']['limitations'] and '语音' in first['data']['limitations']
     folder = next(tmp_path.iterdir())
     assert [path.name for path in folder.iterdir()] == ['result.json']
 
@@ -337,7 +372,7 @@ async def test_interrupted_frame_read_reuses_finished_frame_checkpoint(plugin, t
             part=1, start_seconds=0, end_seconds=60, duration=120,
             captions=[], frames=frames, coverage='sampled_frames')
     monkeypatch.setattr(plugin.CachedSource, 'read_segment', read)
-    request = {'tool': 'video_read', 'arguments': {'url': URL, 'request_id': 'resume'}}
+    request = {'tool': 'video_read', 'context': VISION, 'arguments': {'url': URL, 'request_id': 'resume'}}
     first = await plugin.execute(request, root=tmp_path)
     assert first['state'] == 'pending'
     request['arguments']['operation_id'] = first['operation_id']

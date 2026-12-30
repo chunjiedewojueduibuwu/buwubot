@@ -249,7 +249,7 @@ class TimelineSource(LearningSource):
         stamp = hashlib.sha256(f'{start}:{end}'.encode()).hexdigest()[:16]
         prefix = self.folder / stamp
         manifest, audio = self.folder/(stamp+'.decoded'), self.folder/(stamp+'.wav')
-        count = math.ceil(end-start-1e-8)
+        count = math.ceil(end-start-1e-8) if self.media is not None else 0
         frames = [self.folder/(stamp+f'-{i:03d}.jpg') for i in range(1,count+1)]
         if manifest.is_file():
             try:
@@ -262,14 +262,16 @@ class TimelineSource(LearningSource):
             '-show_entries','stream=codec_type','-of','json',path))
         has_audio = any(stream.get('codec_type') == 'audio' for stream in info['streams'])
         args = [ffmpeg,'-y','-hide_banner','-loglevel','error','-nostdin','-threads','1',
-                '-filter_threads','1','-protocol_whitelist','file','-ss',f'{start:.6f}','-i',path,
-                '-map','0:v:0','-t',f'{end-start:.6f}','-vf',
-                'fps=1:start_time=0:round=up,scale=384:216:force_original_aspect_ratio=decrease',
-                '-frames:v',str(count),'-an','-q:v','3',str(prefix)+'-%03d.jpg']
+                '-filter_threads','1','-protocol_whitelist','file','-ss',f'{start:.6f}','-i',path]
+        if frames:
+            args += ['-map','0:v:0','-t',f'{end-start:.6f}','-vf',
+                     'fps=1:start_time=0:round=up,scale=384:216:force_original_aspect_ratio=decrease',
+                     '-frames:v',str(count),'-an','-q:v','3',str(prefix)+'-%03d.jpg']
         if has_audio and self.audio:
             args += ['-map','0:a:0','-t',f'{end-start:.6f}','-vn','-ac','1','-ar','16000',
                      '-c:a','pcm_s16le',audio]
-        await run_media(*args)
+        if frames or (has_audio and self.audio):
+            await run_media(*args)
         if not all(p.is_file() and p.stat().st_size > 0 for p in frames):
             raise OSError('解码未覆盖完整片段，保留进度等待恢复')
         manifest.write_text(json.dumps({'has_audio':has_audio and self.audio}))
@@ -331,8 +333,8 @@ class TimelineSource(LearningSource):
         if (type(span_seconds) not in (int,float) or not math.isfinite(span_seconds)
                 or not 0 < span_seconds <= 300):
             raise SourceUnavailable('片段时间无效')
-        if self.media is None:
-            raise SourceUnavailable('连续视频读取需要启用画面读取')
+        if self.media is None and not (self.audio and self.asr_python and self.asr_model_dir):
+            return await self._caption_segment(url, part, start_seconds, span_seconds)
         video_id,canonical,video,duration,stream = await self._playback(url,part,start_seconds)
         end = min(start_seconds+span_seconds,start_seconds+INTERVAL_SECONDS,duration)
         path = await self._download(stream,canonical,part)
@@ -355,10 +357,11 @@ class TimelineSource(LearningSource):
                 captions = (await self._caption_segment(url,part,start_seconds,end-start_seconds)).captions
         except (SourceUnavailable,OSError,httpx.HTTPError,TimeoutError):
             pass  # Optional public captions supplement actual decoded sound/pictures.
+        visual = self.media is not None
         return LearningSegment(url=canonical+(f'?p={part}' if part>1 else ''),video_id=video_id,
             title=str(video['title'])[:300],uploader=str(video.get('owner',{}).get('name',''))[:100],
             part=part,start_seconds=start_seconds,end_seconds=end,duration=duration,
-            captions=captions,frames=await asyncio.to_thread(self._sheets, paths, start_seconds),
-            coverage='timeline_frames',
-            visual_fps=1,audio_status=sound['audio_status'],speech=speech,
+            captions=captions,frames=await asyncio.to_thread(self._sheets, paths, start_seconds) if visual else [],
+            coverage='timeline_frames' if visual else 'timeline_audio',
+            visual_fps=1 if visual else None,audio_status=sound['audio_status'],speech=speech,
             audio_language=sound.get('language'),audio_language_probability=sound.get('language_probability'))

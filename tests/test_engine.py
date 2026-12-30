@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 import pytest
+from media_plugins import bind_media
 
 from buwubot.channels import ChannelError, SendUncertain
 from buwubot.config import WEB_CHAT, Settings
@@ -240,7 +241,7 @@ async def test_backfill_uses_plugin_history_cursor_instead_of_assuming_sequence(
         store.close()
 
 
-def build(tmp_path, clock):
+def build(tmp_path, clock, *, capabilities=('vision', 'stickers')):
     store = Store(tmp_path / "bot.db")
     cfg = Settings(runtime_enabled=True, qq_enabled=True, group_id="123", self_id="11", persona="友善群友", workbuddy_key="fixture")
     _, revision = store.settings()
@@ -251,7 +252,10 @@ def build(tmp_path, clock):
     media = MediaStore(store, tmp_path / "media")
     stickers = StickerService(store, cfg, media)
     models = ModelsFixture()
-    engine = BotEngine(store, coordinator, memory, media, stickers, ToolRegistry(), tmp_path,
+    tools = ToolRegistry()
+    if capabilities:
+        bind_media(tools.capabilities, *capabilities)
+    engine = BotEngine(store, coordinator, memory, media, stickers, tools, tmp_path,
                        clock=clock, boot_time=datetime(2026, 10, 21, 6, tzinfo=ZoneInfo("Asia/Shanghai")))
     engine.qq, engine.models = qq, models
     memory.models = models
@@ -304,7 +308,7 @@ async def test_offline_uncertain_send_does_not_block_idle_work_after_restart(tmp
         await engine.close()
         store.close()
 
-    store, engine, qq, _ = build(tmp_path, lambda: now)
+    store, engine, qq, _ = build(tmp_path, lambda: now, capabilities=())
     try:
         qq.connected = disabled
         engine.settings.qq_enabled = not disabled
@@ -921,7 +925,7 @@ async def test_learning_yields_to_owner_call_and_resumes_only_when_idle(tmp_path
     from buwubot.learning import LearningService
 
     now=datetime(2026,10,21,9,tzinfo=ZoneInfo("Asia/Shanghai"))
-    store,engine,_qq,_models=build(tmp_path,lambda:now)
+    store,engine,_qq,_models=build(tmp_path,lambda:now, capabilities=())
     cfg,revision=store.settings()
     cfg=cfg.model_copy(update={"learning_enabled":True,"owner_id":"10001","owner_private_enabled":True})
     store.save_settings(cfg,revision);engine.settings=cfg
@@ -1193,7 +1197,7 @@ async def test_reconfigure_stops_old_workers_before_closing_clients_and_resizes_
     store.save_settings(cfg, revision)
     engine.channels = runtime.ChannelRegistry()
     engine.channels.register("qq", lambda settings: QQFixture())
-    monkeypatch.setattr(runtime, "ModelClient", lambda settings, allowed, core_memory, before_primary: ModelsFixture())
+    monkeypatch.setattr(runtime, "ModelClient", lambda settings, **kwargs: ModelsFixture())
     engine.configuration_changed.set()
     await engine._configure()
     assert worker.cancelled()
@@ -1532,7 +1536,7 @@ async def test_image_reply_uses_auxiliary_description_then_primary_text_decision
     from PIL import Image
 
     now=datetime(2026,10,21,9,tzinfo=ZoneInfo("Asia/Shanghai"))
-    store,engine,qq,_models=build(tmp_path,lambda:now)
+    store,engine,qq,_models=build(tmp_path,lambda:now, capabilities=('vision',))
     buffer=BytesIO();Image.new("RGB",(16,16),"red").save(buffer,format="PNG")
     asset=engine.media.save(buffer.getvalue())
     async def acquire(*args):return asset
@@ -2271,7 +2275,7 @@ async def test_memory_lane_runs_while_images_block_and_old_context_jobs_close(tm
     store, engine, _, _ = build(tmp_path, lambda: now)
     engine.channels = runtime.ChannelRegistry()
     engine.channels.register('qq', lambda settings: QQFixture())
-    monkeypatch.setattr(runtime, 'ModelClient', lambda settings, allowed, core_memory, before_primary: ModelsFixture())
+    monkeypatch.setattr(runtime, 'ModelClient', lambda settings, **kwargs: ModelsFixture())
     image_started, memory_done = asyncio.Event(), asyncio.Event()
     release_image = asyncio.Event()
     async def process(job):

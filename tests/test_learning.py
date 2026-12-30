@@ -3,7 +3,9 @@ import json
 
 import httpx
 import pytest
+from media_plugins import bind_media
 
+from buwubot.capabilities import CapabilityRegistry
 from buwubot.config import Settings
 from buwubot.coordinator import Coordinator, WorkPaused
 from buwubot.learning import LearningSegment, LearningService, LearningSource, SourceUnavailable
@@ -122,6 +124,8 @@ async def test_frame_descriptions_checkpoint_before_primary_and_survive_preempti
             return Completion("", "cn:deepseek-v4.1-flash", {"summary":"抽样画面出现红色方块，未分析声音",
                 "facts":[{"content":"抽样画面出现红色方块","confidence":.9}]})
     service.source, service.models = source, Models()
+    service.capabilities = CapabilityRegistry()
+    bind_media(service.capabilities, 'vision')
     item = service.enqueue(URL)
     task = asyncio.create_task(service.step(item))
     await asyncio.wait_for(started.wait(), 1)
@@ -488,6 +492,44 @@ class SourceFixture:
             part=part,start_seconds=start,end_seconds=min(start+span,120),duration=120,
             captions=[{"start":start,"end":start+5,"text":"an actual source claim"}])
     async def close(self):pass
+
+
+@pytest.mark.parametrize('shared_primary', [False, True])
+async def test_video_notes_without_an_independent_vision_model(tmp_path, shared_primary):
+    class OldReader(SourceFixture):
+        async def read_segment(self, *args):
+            material = await super().read_segment(*args)
+            return LearningSegment.model_validate(material.model_dump() | {
+                'coverage': 'sampled_frames', 'frames': [{'timestamp': 1, 'asset_hash': 'a' * 64}]})
+
+    class TextModels:
+        vision_model = 'cn:deepseek-v4.1-flash'
+
+        async def call(self, role, payload, **kwargs):
+            assert role == 'learning'
+            material = json.loads(payload[-1]['content'])
+            assert material['captions'] and bool(material['frames']) == shared_primary
+            assert material['coverage'] == ('sampled_frames' if shared_primary else 'captions_only')
+            return Completion('', self.vision_model, {'summary': 'actual captions',
+                'facts': [{'content': 'unreviewed visual claim'}] if shared_primary else []})
+
+    store, service = setup(tmp_path, OldReader(), TextModels())
+    if shared_primary:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        service.capabilities = CapabilityRegistry()
+        bind_media(service.capabilities, 'vision')
+        service.source.media = SimpleNamespace(analyze=AsyncMock(return_value={
+            'description': 'sample', 'visible_text': '', 'confidence': 1}))
+    try:
+        item = service.enqueue(URL)
+        await service.step(item)
+        assert service.listing()['notes'][0]['coverage'] == ('sampled_frames' if shared_primary else 'captions_only')
+        assert not store.rows("SELECT * FROM memories")
+    finally:
+        await service.close()
+        store.close()
 
 
 class ModelsFixture:

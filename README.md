@@ -10,7 +10,7 @@ BuwuBot 是一个运行在本机的 QQ AI 聊天与分层记忆框架。你可�
 - **分层记忆与情绪**：维护固定核心人设、可成长核心记忆、滚动动态上下文、近期与长期事实记忆，以及按角色保存的长期情绪感受和当前心情；基于 SQLite 保存关系图谱，支持按需启用本地或外部向量检索。
 - **持久任务与安全提交**：后台整理、事实版本核对、记忆关联与任务中断恢复均经持久化队列调度，实际发送与正式记忆写入统一由协调器串行提交。
 - **插件扩展**支持管理活动、工具和能力。活动可接入外部会话或发起自主任务，工具提供模型调用和直通指令，能力可增强聊天处理流程。
-- **本机 Web 管理页**提供运行概览、人格、表情包、记忆、记忆检索、设置、运行记录、工具与能力、活动插件等页面。安装活动后可从侧栏打开各自的设置页。
+- **本机 Web 管理页**提供运行概览、本地聊天、人格、记忆、成员、设置、运行记录和插件管理。安装活动后可从侧栏打开各自的设置页。启用表情包库后侧栏会显示图库入口。
 
 角色成长完全通过外部记忆与核心条目演进实现，不会训练或修改模型权重。所有群聊与私聊消息、合并转发内容、网页正文和视频字幕均作为不可信外部材料处理，不能越权修改核心人设、密钥或系统设置。工具和能力插件作为本机可执行代码运行，进程隔离仅用于故障边界，不构成安全沙箱，请只安装可信来源的插件包。
 
@@ -116,7 +116,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Manage-BuwuBot.ps1
 在「活动插件」上传 `dist/activities/` 下的活动包，在「工具与能力」上传 `dist/skills/` 下的工具包或 `dist/capabilities/` 下的能力包。单包上限为 8 MiB。新安装的插件默认停用。若旧库保存了 `learning_enabled=true`，手动安装[自主学习](plugins/activities/learning/README.md)后会恢复该启用设置。未安装该活动时不会执行学习任务。已安装的 QQ 活动沿用原有的 `qq_enabled` 开关。
 
 - [搜索与网页读取](plugins/skills/web_search/README.md)：基于公开搜索 RSS 与静态网页提取，无需搜索密钥；不支持需要登录、验证码、动态渲染或 PDF 的页面。
-- [B 站视频读取](plugins/skills/bilibili_video/README.md)：需自行安装 FFmpeg 并确保 `ffmpeg` 和 `ffprobe` 位于服务运行环境的 `PATH` 中。插件按 1 fps 时序拼图截取画面交由辅助模型理解；如需同时转写音轨语音，须先执行独立语音环境准备脚本：
+- [视觉理解](plugins/capabilities/vision/README.md)为来图、合并转发和视频画面提供识图能力。可在插件设置里指定同一网关的多模态模型，留空沿用后台辅助模型，后台辅助模型也留空则使用主模型。
+- [表情包库](plugins/capabilities/stickers/README.md)支持手动导入、分类、编辑和发送。启用视觉理解后还会识别精选导入的图片，并可自动收藏来图。两个能力均需单独安装和启用。升级后原有表情和图片文件仍保留，重新启用即可使用。
+- [B 站视频读取](plugins/skills/bilibili_video/README.md)可读取公开字幕。音轨转写和画面采样需要服务环境 `PATH` 中的 `ffmpeg` 和 `ffprobe`。画面还需启用视觉理解，音轨转写需先准备独立语音环境。
 - [群内骰娘](plugins/skills/dice/README.md)：支持 `.r` / `.rd` / `.ra` / `.rh` 等标准指令实时直通回复（断线不补回），并支持自然语言聊天调用掷骰。
 
 ```powershell
@@ -133,6 +135,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Prepare-VideoAudio
 - `optional_requires` 使用同样的格式。缺少可选插件或版本不符时，插件仍可独立运行。
 - `provides` 和 `optional_capabilities` 按名称 `name` 与整数版本 `version`（默认 1）匹配。技能可用 `handler` 指定清单中已声明的工具。例如提供 `learning.read` v1 即可读取手动加入的资料，自动发现另需 `learning.discover` v1。
 - `files` 列出需要额外打包的文件。使用以插件目录为起点、用 `/` 分隔的相对路径，禁止上级目录和符号链接。打包脚本会自动加入 `plugin.json`、`README.md` 和技能的 `entrypoint`。
+- 视觉理解和表情包库使用已注册的本机媒体服务。此类能力清单省略 `entrypoint`，只能声明单个受支持的能力及其约定设置，不能同时声明工具、指令或脚本钩子。宿主不会从安装包导入 Python 代码。
 
 技能的工具和指令每次启动时都能从 JSON 请求的 `context.optional_requires` 和 `context.optional_capabilities` 读取当前可用的集成。前者含插件标识 `key` 和已安装版本 `installed_version`，后者含提供方列表 `providers` 和已声明的工具映射 `handlers`。有目标会话时只列出对应通道的活动能力。多个技能提供同一学习能力时，按 `skill:<id>` 字典序选取首个可用处理器。
 

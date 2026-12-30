@@ -63,6 +63,7 @@ def create_app(data_dir: Path | None = None, *, run_bot: bool = True, port: int 
             catalog.refresh()
             app.state.stickers = StickerService(
                 store, settings, app.state.media,
+                capabilities=catalog.capabilities,
                 qq_plugin_enabled=app.state.activity_plugins.is_enabled("qq"))
             try:
                 if run_bot:

@@ -172,10 +172,18 @@ async def execute(request, *, root=Path('.')):
         audio = config.get('allow_audio',True)
         if type(frames) is not bool or type(audio) is not bool:
             raise ValueError('invalid frame setting')
+        integrations = request.get('context', {}).get('optional_capabilities', [])
+        frames = frames and any(cap.get('name') == 'vision.understand' and cap.get('version') == 1
+                                and cap.get('available') for cap in integrations)
         for setting in ('asr_python','asr_model_dir'):
             if not isinstance(config.get(setting,''),str):
                 raise TypeError('invalid audio setting')
-        cache_config = [2,frames,audio,config.get('asr_python',''),config.get('asr_model_dir','')]
+        def checkpoint(params, visual):
+            cache_config = [2, visual, audio, config.get('asr_python', ''), config.get('asr_model_dir', '')]
+            identity = json.dumps([tool, params, request_id, cache_config], sort_keys=True, allow_nan=False)
+            return hashlib.sha256(identity.encode()).hexdigest()
+
+        original = None
         if tool in {'video_read', 'video_summarize'}:
             if set(arguments) - {'url', 'part', 'start_seconds', 'span_seconds'}:
                 raise ValueError('unknown video argument')
@@ -190,10 +198,9 @@ async def execute(request, *, root=Path('.')):
                 raise ValueError('invalid video range')
             if urlsplit(url).hostname == 'b23.tv':
                 # Preserve the request identity even if short-link resolution times out.
-                identity = json.dumps([tool, {'url':arguments['url'], 'part':arguments.get('part'),
-                    'start_seconds':start, 'span_seconds':span}, request_id, cache_config],
-                    sort_keys=True, allow_nan=False)
-                operation = hashlib.sha256(identity.encode()).hexdigest()
+                original = {'url': arguments['url'], 'part': arguments.get('part'),
+                            'start_seconds': start, 'span_seconds': span}
+                operation = checkpoint(original, frames)
             resolved = await resolve_video_url(url)
             video = LearningSource.identity(resolved)
             if 'part' not in arguments:
@@ -206,9 +213,9 @@ async def execute(request, *, root=Path('.')):
             raise ValueError('unsupported video tool')
         elif 'batch' in arguments and (type(arguments['batch']) is not int or arguments['batch'] < 0):
             raise ValueError('invalid discovery batch')
-        identity = json.dumps([tool, arguments, request_id, cache_config], sort_keys=True, allow_nan=False)
-        operation = operation or hashlib.sha256(identity.encode()).hexdigest()
-        if previous and previous != operation:
+        operation = operation or checkpoint(arguments, frames)
+        # Resume the same interval in a separate cache if vision changed while it was pending.
+        if previous and previous != operation and previous != checkpoint(original or arguments, not frames):
             raise ValueError('operation does not match request')
         folder = Path(root) / operation
         folder.mkdir(parents=True, exist_ok=True)
@@ -223,12 +230,12 @@ async def execute(request, *, root=Path('.')):
             if tool == 'video_discover':
                 data = {'candidates': await source.discover(), 'coverage': 'metadata_only'}
             else:
-                segment = await (source.read_segment(arguments['url'], part, start, span) if frames
-                    else LearningSource.read_segment(source,arguments['url'],part,start,span))
+                segment = await source.read_segment(arguments['url'], part, start, span)
                 data = {'segment': segment.model_dump(),
-                    'limitations': '画面按visual_fps的时间分辨率顺序读取，非每个原始帧都送入模型；'
-                    '语音转写可能出错，不代表理解全部音乐音效；未检出语音不等于静音。'
-                    '字幕模式或关闭声音时未分析声音，不能推断未覆盖片段。'}
+                    'limitations': ('画面按visual_fps的时间分辨率顺序读取，非每个原始帧都送入模型。'
+                                    if segment.frames else '未读取画面。') +
+                    '语音转写可能出错，不代表理解全部音乐音效。未检出语音不等于静音。'
+                    '以 audio_status 为准，不能推断未覆盖片段。'}
                 data['source'] = {key: getattr(segment, key) for key in ('url','title','uploader','part',
                     'start_seconds','end_seconds','duration','coverage')}
                 data['source']['audio_analyzed'] = segment.audio_status in ('transcribed','no_speech_detected')

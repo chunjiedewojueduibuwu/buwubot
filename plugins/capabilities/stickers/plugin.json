@@ -1,0 +1,10 @@
+{
+  "format_version": 1,
+  "kind": "capability",
+  "id": "stickers",
+  "name": "表情包库",
+  "version": "1.0.0",
+  "description": "管理精选和自动收藏的表情包，按聊天语境推荐发送。启用视觉理解后可自动识别和收藏。",
+  "provides": [{"name": "reply.stickers", "version": 1}],
+  "optional_capabilities": [{"name": "vision.understand", "version": 1}]
+}

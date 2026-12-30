@@ -874,7 +874,8 @@ class MemoryService:
             "source_url":row["url"],"source_message_ids":[row["segment_id"]],"coverage":row["coverage"],
             "event_time":row["created_at"],"content":f"{self.settings.persona_name}的学习记录：《{row['title']}》"
             f"P{row['part']} {row['start_seconds']}–{row['end_seconds']}秒（"
-            + ({"sampled_frames":"抽样画面，未分析声音", "timeline_frames":"分段时序画面，音轨范围见笔记"}
+            + ({"sampled_frames":"抽样画面，未分析声音", "timeline_frames":"分段时序画面，音轨范围见笔记",
+                "timeline_audio":"分段音轨和可用字幕，未读取画面"}
                .get(row["coverage"],"仅字幕"))
             + "）：" + row["summary"]} for row in ranked]
         select_choices = ("SELECT c.*,i.url,i.title,i.part FROM learning_choices c "

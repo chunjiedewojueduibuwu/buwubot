@@ -22,6 +22,7 @@ from .config import WEB_CHAT, Settings
 from .consolidation import MemoryConsolidation
 from .conversations import ConversationRef
 from .coordinator import WorkPaused
+from .media_capabilities import stickers_available, vision_available
 from .memory import KNOWLEDGE_SCOPE, MemoryProposal, core_scope
 from .memory_dynamics import DynamicsPolicy
 from .memory_maintenance import MaintenancePlan, MemoryMaintenance
@@ -487,8 +488,9 @@ def register_admin(app: FastAPI):
         def save():
             selected = copy(state.stickers)
             configure_stickers(state, selected, updated, changing_qq="qq_enabled" in body.changes)
+            manage_library = stickers_available(state.tools.capabilities)
             with state.store.transaction() as db:
-                evictions = selected.eviction_ids()
+                evictions = selected.eviction_ids() if manage_library else []
                 preview = hashlib.sha256(json.dumps([selected.account_id, sorted(evictions)]).encode()).hexdigest()
                 if evictions and (not body.confirm_evictions or body.eviction_preview != preview):
                     raise HTTPException(409, detail={"eviction_count": len(evictions),
@@ -500,7 +502,8 @@ def register_admin(app: FastAPI):
                     state.memory.feelings.reconfigure(updated.memory_policies.feeling,now=time.time())
                 if current.mood_half_life_minutes!=updated.mood_half_life_minutes:
                     state.memory.mood.reconfigure(updated.mood_half_life_minutes,now=time.time())
-                selected.enforce_limits()
+                if manage_library:
+                    selected.enforce_limits()
                 model_fields={'workbuddy_url','workbuddy_key','primary_model','auxiliary_model','reviewer_model'}
                 if any(getattr(current,key)!=getattr(updated,key) for key in set(body.changes) & model_fields):
                     db.execute("UPDATE jobs SET state='pending',next_attempt=0 WHERE state='needs_attention' "
@@ -901,12 +904,17 @@ def register_admin(app: FastAPI):
         await state.coordinator.commit(lambda: memory.delete(mid, expected_revision=revision))
         return {"deleted": True}
 
+    def sticker_library(state, conversation_id):
+        if not stickers_available(state.tools.capabilities):
+            raise HTTPException(404, "表情包库未启用")
+        return scoped_services(state, conversation_id)[1]
+
     @app.get("/api/stickers")
     def stickers(request: Request, category: str | None = None,
                  collection: Literal["auto", "curated"] | None = None,
                  offset: int = Query(0, ge=0),
                  limit: int = Query(50, ge=1, le=200), conversation_id: str | None = None):
-        _, selected = scoped_services(request.app.state, conversation_id)
+        selected = sticker_library(request.app.state, conversation_id)
         total = selected.count(category=category, collection=collection)
         items = selected.list(category=category, collection=collection,
                               limit=limit, offset=min(offset, total))
@@ -917,7 +925,7 @@ def register_admin(app: FastAPI):
     @app.get("/api/sticker-categories")
     def categories(request: Request, collection: Literal["auto", "curated"] | None = None,
                    conversation_id: str | None = None):
-        _, selected = scoped_services(request.app.state, conversation_id)
+        selected = sticker_library(request.app.state, conversation_id)
         values = selected.category_counts(collection=collection)
         return {"items": [{"name": name, "count": count} for name, count in sorted(values.items())]}
 
@@ -926,7 +934,7 @@ def register_admin(app: FastAPI):
                              conversation_id: str | None = None):
         state = request.app.state
         cfg, _ = state.store.settings()
-        _, selected = scoped_services(state, conversation_id)
+        selected = sticker_library(state, conversation_id)
         account = selected.account_id
         if not account:
             raise HTTPException(409, STICKER_ACCOUNT_REQUIRED)
@@ -944,34 +952,37 @@ def register_admin(app: FastAPI):
         # A fresh local installation can curate manually before configuring a model.
         category, tags = "精选", []
         meaning = Path(body.filename).stem.strip()[:40] or "手动精选表情包"
-        if account != LOCAL_STICKER_ACCOUNT or cfg.workbuddy_key.get_secret_value():
+        assessment = None
+        if (vision_available(state.tools.capabilities)
+                and (account != LOCAL_STICKER_ACCOUNT or cfg.workbuddy_key.get_secret_value())):
             models = getattr(state.bot, "models", None)
-            owned_client = ModelClient(cfg) if models is None else None
+            owned_client = ModelClient(cfg, capabilities=state.tools.capabilities) if models is None else None
             try:
                 assessment = await classify(
                     asset["hash"], state.media, models or owned_client,
                     context="用户手动精选导入的表情包，请直接识别它适合表达的情绪或回应类别、适用含义与标签，不要输出“不收藏”。",
                     categories=selected.categories(),
                 )
-            except ModelUnavailable as exc:
-                raise HTTPException(503, f"识图模型暂不可用：{exc}") from None
-            except Exception as exc:  # noqa: BLE001 -- return readable vision failure to UI
-                raise HTTPException(502, f"识图识别失败：{exc}") from None
+            except Exception as exc:  # noqa: BLE001 -- disabling vision restores manual import
+                if vision_available(state.tools.capabilities):
+                    if isinstance(exc, (ModelUnavailable, WorkPaused)):
+                        raise HTTPException(503, f"识图模型暂不可用：{exc}") from None
+                    raise HTTPException(502, f"识图识别失败：{exc}") from None
             finally:
                 if owned_client is not None:
                     await owned_client.close()
-            suggested = assessment.category.strip()
-            if suggested and suggested != "不收藏":
-                category = suggested
-            meaning = assessment.meaning.strip() or meaning
-            tags = assessment.tags
 
         def save():
-            _, current = scoped_services(state, selected.settings.group_id)
+            current = sticker_library(state, selected.settings.group_id)
             if not current.account_id:
                 raise HTTPException(409, STICKER_ACCOUNT_REQUIRED)
             if account != current.account_id:
                 raise HTTPException(409, "表情包库已变化，请刷新后重试")
+            if assessment is not None and vision_available(state.tools.capabilities):
+                suggested = assessment.category.strip()
+                return current.import_curated(asset["hash"],
+                    category=suggested if suggested and suggested != "不收藏" else category,
+                    meaning=assessment.meaning.strip() or meaning, tags=assessment.tags)
             return current.import_curated(
                 asset["hash"], category=category, meaning=meaning, tags=tags)
 
@@ -982,10 +993,10 @@ def register_admin(app: FastAPI):
     async def move_sticker_collection(digest: str, request: Request, body: StickerCollectionPatch,
                                       conversation_id: str | None = None):
         state = request.app.state
-        _, selected = scoped_services(state, conversation_id)
         try:
             updated = await state.coordinator.commit(
-                lambda: selected.set_collection(digest, body.collection, body.revision))
+                lambda: sticker_library(state, conversation_id).set_collection(
+                    digest, body.collection, body.revision))
         except Conflict:
             raise HTTPException(409, "表情包已变化，请刷新后重试") from None
         return {"updated": True, "item": updated}
@@ -994,8 +1005,7 @@ def register_admin(app: FastAPI):
     async def edit_sticker(digest: str, request: Request, body: StickerPatch,
                            conversation_id: str | None = None):
         state = request.app.state
-        _, selected = scoped_services(state, conversation_id)
-        await state.coordinator.commit(lambda: selected.edit(
+        await state.coordinator.commit(lambda: sticker_library(state, conversation_id).edit(
             digest, body.model_dump(exclude={"revision"}), body.revision))
         return {"updated": True}
 
@@ -1003,8 +1013,7 @@ def register_admin(app: FastAPI):
     async def delete_sticker(digest: str, request: Request, revision: int = Query(ge=1),
                              conversation_id: str | None = None):
         state = request.app.state
-        _, selected = scoped_services(state, conversation_id)
-        await state.coordinator.commit(lambda: selected.delete(digest, revision))
+        await state.coordinator.commit(lambda: sticker_library(state, conversation_id).delete(digest, revision))
         return {"deleted": True}
 
     @app.get("/api/media/{digest}")

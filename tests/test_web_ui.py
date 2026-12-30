@@ -92,6 +92,8 @@ let fetch = async url => response(url === "/api/config" ?
 (async () => {
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(page, "records");
+  assert.equal($("#capability-nav").children.length, 0);
+  assert.ok(!Object.hasOwn(pages, "stickers"));
   const initialFetch = fetch;
   const tick = () => new Promise(resolve => setImmediate(resolve));
   const nodesInView = () => [...$("#content").descendants()];
@@ -389,6 +391,12 @@ let fetch = async url => response(url === "/api/config" ?
   assert.equal(offset, 0);
   assert.equal($("#content").getAttribute("aria-busy"), "false");
 
+  const library = {kind:"capability", installed:true, active:true,
+    provides:[{name:"reply.stickers", version:1}]};
+  fetch = async () => response({items:[library]});
+  await loadActivityNavigation(true);
+  assert.equal($("#capability-nav").children[0].href, "#stickers");
+  assert.equal(pages.stickers, "表情包");
   page = "stickers";
   const importControl = () => control("导入");
   const uploaded = [];
@@ -441,6 +449,11 @@ let fetch = async url => response(url === "/api/config" ?
   assert.ok($("#content").querySelector(".sticker-grid"));
   assert.equal(importControl().disabled, false);
 
+  library.active = false;
+  fetch = async () => response({items:[library]});
+  await loadActivityNavigation(true);
+  assert.equal($("#capability-nav").children.length, 0);
+  assert.ok(!Object.hasOwn(pages, "stickers"));
   const patches = [];
   fetch = async (url, options) => {
     if (options?.method !== "PATCH") return initialFetch(url);
@@ -619,7 +632,7 @@ def test_static_navigation_only_exposes_core_pages():
     html = (web / "index.html").read_text(encoding="utf-8")
     script = (web / "app.js").read_text(encoding="utf-8")
     assert re.findall(r'data-page="([^"]+)"', html) == [
-        "overview", "chat", "memories", "stickers", "members", "records",
+        "overview", "chat", "memories", "members", "records",
         "plugins", "activities", "config", "memory-settings",
     ]
     for group in ("工作台", "核心", "扩展", "系统"):
@@ -627,6 +640,8 @@ def test_static_navigation_only_exposes_core_pages():
     assert 'href="#chat" data-page="chat"' in html
     assert not re.search(r'<(?:link|script|img) [^>]*(?:src|href)="(?:https?:)?//', html)
     assert '<div id="activity-nav"></div>' in html
+    assert '<div id="capability-nav"></div>' in html
+    assert '#stickers' not in html
     assert "#activity-qq" not in html + script
     assert "learningPanel" not in script
 

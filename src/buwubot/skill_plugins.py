@@ -28,6 +28,7 @@ from .capabilities import HookName, tool_destination
 from .channels import builtin_channels
 from .config import Settings
 from .coordinator import require_coordinator
+from .media_capabilities import HOST_CAPABILITIES
 from .plugin_catalog import PluginCatalog
 from .plugin_compat import legacy_capabilities
 from .process_tree import contain_process
@@ -231,14 +232,29 @@ class PluginManifest(BaseModel):
 
 class Manifest(PluginManifest):
     kind: Literal['skill', 'tool', 'capability'] = 'skill'
-    entrypoint: str = Field(pattern=r'^[a-zA-Z_][a-zA-Z0-9_]*\.py$')
+    entrypoint: str | None = Field(default=None, pattern=r'^[a-zA-Z_][a-zA-Z0-9_]*\.py$')
     tools: list[SkillTool] = Field(default_factory=list, max_length=16)
     hooks: dict[HookName, str] = Field(default_factory=dict)
     commands: list[SkillCommand] = Field(default_factory=list, max_length=8)
     settings: list[Setting] = Field(default_factory=list,max_length=32)
 
+    @property
+    def host_binding(self):
+        return self.entrypoint is None
+
     @model_validator(mode='after')
     def check_names(self):
+        if self.host_binding:
+            # Declarative packages select an existing driver. Never import code from a ZIP.
+            if (self.plugin_type != 'capability' or self.tools or self.commands or self.hooks
+                    or len(self.provides) != 1 or self.provides[0].handler):
+                raise ValueError('invalid host capability declaration')
+            cap = self.provides[0]
+            fields = HOST_CAPABILITIES.get((cap.name, cap.version))
+            if (fields is None or sorted(f.name for f in self.settings) != fields
+                    or any(f.type != 'string' or f.secret for f in self.settings)):
+                raise ValueError('unknown host capability or invalid settings')
+            return self
         if self.hooks and self.plugin_type != 'capability':
             raise ValueError('only capability plugins may subscribe to hooks')
         if any(not re.fullmatch(r'[a-z][a-z0-9_]{0,63}', name) for name in self.hooks.values()):
@@ -461,6 +477,9 @@ class SkillPlugins(InstalledPlugins):
             config = json.loads(row['config'])
             if not isinstance(config, dict):
                 raise TypeError('invalid plugin config')
+            if manifest.host_binding:
+                for field in manifest.settings:
+                    field.value(config.get(field.name, field.default))
             if isinstance(config.get('max_concurrency'), int) and type(config.get('max_concurrency')) is int:
                 limit = max(1, min(10, config['max_concurrency']))
                 self._semaphores[row['id']] = asyncio.Semaphore(limit)

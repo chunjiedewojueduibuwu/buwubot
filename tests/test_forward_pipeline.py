@@ -47,7 +47,7 @@ async def test_forward_reply_includes_all_images_in_node_order(tmp_path,quoted,c
 
     from buwubot.models import Completion
     now=datetime(2026,10,26,10,tzinfo=ZoneInfo('Asia/Shanghai'))
-    store,engine,qq,models=build(tmp_path,lambda:now)
+    store,engine,qq,models=build(tmp_path,lambda:now, capabilities=('vision',))
     async def forwarded(*_args):
         if count>100:
             return {'messages':[{'message':[{'type':'image','data':{'file':f'image-{i}'}} for i in range(count)]}]}

@@ -31,12 +31,18 @@ def test_bundled_skill_build_is_repeatable_and_excludes_local_files(tmp_path):
     assert expected_activity_ids
     skill_ids = []
     activity_ids = []
+    capability_ids = []
     before = {p: hashlib.sha256(p.read_bytes()).digest() for p in [*skills, *activities, *capabilities]}
     for package in capabilities:
         with ZipFile(package) as archive:
             manifest = Manifest.model_validate_json(archive.read('plugin.json'))
             assert manifest.plugin_type == 'capability'
+            capability_ids.append(manifest.id)
             assert set(archive.namelist()) == {*manifest.package_files, 'README.md'}
+    assert {'vision', 'stickers'} <= set(capability_ids)
+    assert sorted(capability_ids) == sorted(
+        Manifest.model_validate_json(path.read_bytes()).id
+        for path in (root / 'plugins/capabilities').glob('*/plugin.json'))
     for package in skills:
         with ZipFile(package) as archive:
             manifest = Manifest.model_validate_json(archive.read('plugin.json'))
@@ -45,6 +51,7 @@ def test_bundled_skill_build_is_repeatable_and_excludes_local_files(tmp_path):
             expected = {'plugin.json', manifest.entrypoint, 'README.md', *manifest.files}
             if manifest.id == 'bilibili_video':
                 assert 'asr_worker.py' in archive.namelist()
+                assert ('vision.understand', 1) in {(c.name, c.version) for c in manifest.optional_capabilities}
                 assert {c.name: c.handler for c in manifest.provides} == {
                     'learning.read': 'video_read', 'learning.discover': 'video_discover'}
             assert set(archive.namelist()) == expected

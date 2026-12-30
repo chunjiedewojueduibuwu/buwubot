@@ -6,6 +6,7 @@ from io import BytesIO
 
 import httpx
 import pytest
+from media_plugins import media_package
 from PIL import Image
 
 from buwubot.app import create_app
@@ -30,7 +31,9 @@ async def test_local_chat_without_installed_plugins(tmp_path, monkeypatch, saved
     started, release = asyncio.Event(), asyncio.Event()
 
     async def complete(self, role, payload, **kwargs):
+        assert role != "vision"
         if role == "chat":
+            assert ("sticker_id" in payload[0]["content"]) == bool(sticker_id)
             prompts.append(json.loads(payload[-1]["content"][0]["text"]))
             started.set()
             await release.wait()
@@ -51,11 +54,15 @@ async def test_local_chat_without_installed_plugins(tmp_path, monkeypatch, saved
         httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as client,
     ):
         bot = app.state.bot
+        assert not any(worker.get_name() == 'bot-stickers' for worker in bot._workers)
         assert bot.allowed() and not bot.qq_allowed() and bot.qq is None
         assert bot.channels.active_channels() == ("web",)
         assert (await client.get("/api/status")).json()["configured"]
         assert (await client.get(endpoint)).json() == {"can_send": True, "items": []}
         if saved_qq:
+            plugins = app.state.skill_plugins
+            await bot.coordinator.commit(lambda: plugins.install(media_package('stickers')))
+            await bot.coordinator.commit(lambda: plugins.set_enabled('stickers', True, expected_revision=1))
             blocked = bot.queue.enqueue("reply", {"group_id": "123", "messages": []},
                                         dedupe_key="old-qq", priority=0, source_time=1)
             # Stale QQ settings must not route local chat to the QQ library.
@@ -90,7 +97,10 @@ async def test_local_chat_without_installed_plugins(tmp_path, monkeypatch, saved
         assert (await client.get(endpoint, params={"limit": 201})).status_code == 422
         assert len(prompts) == 1 and prompts[0]["reply_destination"] == WEB_CHAT
         assert prompts[0]["tools"] == []
-        assert [s["id"] for s in prompts[0]["stickers"]] == ([sticker_id] if sticker_id else [])
+        if sticker_id:
+            assert [s["id"] for s in prompts[0]["stickers"]] == [sticker_id]
+        else:
+            assert "stickers" not in prompts[0] and "image_analyses" not in prompts[0]
         memory, _ = bot.services_for(WEB_CHAT)
         assert memory.settings.self_id == WEB_ASSISTANT
         assert memory.archive.context(memory.settings)[-1]["user_id"] == WEB_ASSISTANT

@@ -168,7 +168,10 @@ def test_graph_cache_is_scoped_to_one_traversal(services, monkeypatch):
 
 
 def test_sql_sticker_and_member_pages(tmp_path):
+    from media_plugins import enable_media
+
     with TestClient(create_app(tmp_path, run_bot=False), base_url="http://127.0.0.1:8765") as client:
+        enable_media(client, "stickers")
         state = client.app.state
         cfg, _ = state.store.settings()
         with state.store.transaction() as db:

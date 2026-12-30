@@ -1,5 +1,6 @@
 """Shared dependency graph for activities, tools and capability packages."""
 
+import json
 from dataclasses import dataclass, field
 from graphlib import CycleError, TopologicalSorter
 from typing import TYPE_CHECKING
@@ -120,7 +121,10 @@ class PluginCatalog:
         self.nodes = nodes
         self.activities = {n.manifest.channel_id: n for n in nodes.values()
                            if n.manifest.kind == 'activity'}
-        self.capabilities.replace({k: n.manifest for k, n in nodes.items() if n.active})
+        active = {k: n.manifest for k, n in nodes.items() if n.active}
+        self.capabilities.replace(active, configurations={
+            k: json.loads(rows[k]['config']) for k, manifest in active.items()
+            if getattr(manifest, 'host_binding', False)})
         if recovered:
             self.managers['skill'].resume_jobs(recovered)
         if self.on_activity_change and previous != self.active_channels:

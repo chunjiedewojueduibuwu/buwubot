@@ -9,6 +9,7 @@ from zipfile import ZipFile
 
 import pytest
 from fastapi.testclient import TestClient
+from media_plugins import enable_media
 from PIL import Image
 
 from buwubot.app import create_app
@@ -518,6 +519,7 @@ async def test_admin_curated_sticker_import_and_collection_endpoints(tmp_path):
         return None
 
     with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        enable_media(client, "stickers", "vision")
         enable_qq(client)
         for scope in ("all", "web:private:local"):
             unavailable = client.get("/api/stickers", params={"conversation_id": scope}).json()
@@ -563,6 +565,7 @@ def test_sticker_import_rechecks_account_at_commit(tmp_path, monkeypatch, initia
 
     monkeypatch.setattr("buwubot.admin.classify", classify)
     with TestClient(create_app(tmp_path, run_bot=False), base_url="http://127.0.0.1:8765") as client:
+        enable_media(client, "stickers", "vision")
         enable_qq(client)
         state = client.app.state
         state.bot = SimpleNamespace(settings=Settings(qq_enabled=True, self_id=initial),
@@ -599,6 +602,7 @@ def enable_qq(client):
 
 def test_local_sticker_library_without_plugins_or_models(tmp_path):
     with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
+        enable_media(client, "stickers")
         state = client.app.state
         assert client.get("/api/activity-plugins").json()["items"] == []
         for scope in ("all", "web:private:local"):
@@ -637,6 +641,7 @@ def test_qq_library_isolated_across_enable_disable_and_uninstall(tmp_path, monke
     monkeypatch.setattr("buwubot.admin.classify", classify)
     body = {"filename": "cat.png", "content_base64": base64.b64encode(image_bytes("red")).decode()}
     with TestClient(create_app(tmp_path, run_bot=False), base_url="http://127.0.0.1") as client:
+        enable_media(client, "stickers", "vision")
         cfg = client.get("/api/config").json()
         assert client.patch("/api/config", json={"revision": cfg["revision"],
                             "changes": {"self_id": "11", "qq_enabled": True}}).status_code == 200
@@ -662,6 +667,7 @@ def test_qq_library_isolated_across_enable_disable_and_uninstall(tmp_path, monke
 
 def test_disabling_qq_during_classification_does_not_write_to_local(tmp_path, monkeypatch):
     with TestClient(create_app(tmp_path, run_bot=False), base_url="http://127.0.0.1") as client:
+        enable_media(client, "stickers", "vision")
         state = client.app.state
         revision = enable_qq(client)
         cfg = client.get("/api/config").json()

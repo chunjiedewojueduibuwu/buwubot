@@ -23,7 +23,7 @@ async function loadSiteConfig() {
   } catch {}
 }
 const pages = {
-  overview: "总览", chat: "本地聊天", memories: "记忆", stickers: "表情包",
+  overview: "总览", chat: "本地聊天", memories: "记忆",
   members: "成员", records: "运行记录", plugins: "工具与能力", activities: "活动插件",
   config: "基础设置", persona: "基础设置", runtime: "基础设置",
   "memory-settings": "记忆设置", retrieval: "记忆设置",
@@ -546,6 +546,19 @@ async function loadActivityNavigation(force = false, seq = navSeq) {
   if (!force && activityNavLoaded) return;
   const data=await api("plugins");
   if (seq !== navSeq) return;
+  const hasLibrary = data.items.some(item => pluginType(item) === "capability" &&
+    item.active && !item.entrypoint && item.provides?.some(
+      cap => cap.name === "reply.stickers" && cap.version === 1));
+  const capabilityNav = $("#capability-nav");
+  capabilityNav.replaceChildren();
+  delete pages.stickers;
+  if (hasLibrary) {
+    pages.stickers = "表情包";
+    capabilityNav.append(h("a", {href:"#stickers", "data-page":"stickers",
+      title:pages.stickers, "aria-label":pages.stickers,
+      ...(page === "stickers" ? {"aria-current":"page"} : {})},
+      icon("image"), h("span", {}, pages.stickers)));
+  }
   const items=data.items.filter(item=>pluginType(item)==="activity" && item.installed);
   for (const key of Object.keys(activityPlugins)) delete pages[key];
   activityPlugins=Object.fromEntries(items.map(item=>["activity-"+item.page_id,item]));
@@ -1440,6 +1453,10 @@ async function refresh({force = true, viewOnly = false, nextOffset = offset} = {
       coreLoadedAt = Date.now();
     }
     if (seq !== navSeq) return;
+    if (page === "stickers" && !pages.stickers) {
+      history.replaceState(null, "", "#plugins");
+      return navigate();
+    }
     if (page.startsWith("activity-") && !activityPlugins[page]) {
       history.replaceState(null, "", "#activities");
       return navigate();
@@ -1560,7 +1577,7 @@ $("#collapse").addEventListener("click", () => {
   $("#collapse").setAttribute("aria-expanded", String(!compact));
   $("#collapse").setAttribute("aria-label", compact ? "展开侧栏" : "收起侧栏");
 });
-const navIcons = {overview:"home", chat:"chat", config:"settings", memories:"memory", stickers:"image",
+const navIcons = {overview:"home", chat:"chat", config:"settings", memories:"memory",
   members:"members", plugins:"cube", activities:"connect", "memory-settings":"layers", records:"file"};
 for (const link of document.querySelectorAll("#sidebar [data-page]")) {
   const title = link.textContent;

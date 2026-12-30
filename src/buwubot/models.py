@@ -16,6 +16,7 @@ import httpx
 
 from .config import Settings
 from .coordinator import WorkPaused
+from .media_capabilities import VISION
 from .schedule import SHANGHAI
 
 logger = logging.getLogger(__name__)
@@ -185,8 +186,9 @@ class _StreamState:
 
 class ModelClient:
     def __init__(self, settings: Settings, *, http: httpx.AsyncClient | None = None, allowed=None,
-                 core_memory=None, before_primary=None):
+                 core_memory=None, before_primary=None, capabilities=None):
         self.settings = settings
+        self.capabilities = capabilities
         self.core_memory = core_memory or (list)
         self.allowed = allowed or (lambda: True)
         self.before_primary = before_primary
@@ -199,6 +201,14 @@ class ModelClient:
         self._requests = set()
         self._chat_probe_at = {}
         self._nonstreaming_models = set()
+
+    @property
+    def vision_model(self):
+        config = self.capabilities.host_config(VISION) if self.capabilities is not None else {}
+        if config is None:
+            raise WorkPaused('视觉理解已停用')
+        return (config.get('vision_model', '').strip() or self.settings.auxiliary_model.strip()
+                or self.settings.primary_model)
 
     def prioritize(self, role):
         if model_lane(role) == 'primary' and role != 'primary' and self.before_primary:
@@ -344,7 +354,7 @@ class ModelClient:
             choices = [cfg.reviewer_model, cfg.auxiliary_model]
         elif role == 'vision':
             # A review-only model is not evidence of image-input support.
-            choices = [cfg.auxiliary_model]
+            choices = [self.vision_model]
         else:
             choices = [cfg.auxiliary_model, cfg.reviewer_model]
         choices = [model for model in dict.fromkeys(choices) if model != exclude_model]
@@ -384,6 +394,8 @@ class ModelClient:
             try:
                 async with asyncio.timeout(deadline):
                     while True:
+                        if role == 'vision' and model != self.vision_model:
+                            raise WorkPaused('视觉模型配置已更改')
                         async with self.http.stream(
                             "POST", url.rstrip("/") + "/chat/completions", json=body,
                             headers={"Authorization": "Bearer " + key.get_secret_value()},

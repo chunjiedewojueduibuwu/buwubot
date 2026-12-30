@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Literal, get_args
 
 from .conversations import ConversationRef
@@ -85,14 +86,39 @@ class CapabilityRegistry:
         self.tools = tools
         self.hooks = HookRegistry()
         self._bindings = None
+        self._host = {}
+        self._host_hooks = defaultdict(dict)
 
-    def replace(self, active):
+    def replace(self, active, *, configurations=None):
         bindings = defaultdict(list)
+        host = {}
         for key, manifest in sorted(active.items()):
             channel = getattr(manifest, 'channel_id', None)
             for cap in manifest.provides:
                 bindings[cap.name, cap.version].append(Binding(key, cap.handler, channel))
+                if getattr(manifest, 'host_binding', False):
+                    config = (configurations or {}).get(key, {})
+                    host.setdefault((cap.name, cap.version), MappingProxyType(dict(config)))
+        previous = self._host
+        for spec in host.keys() - previous.keys():
+            if activate := self._host_hooks['activate'].get(spec):
+                activate()
+        self._host = host
         self._bindings = dict(bindings)
+
+    def host_config(self, name, version=1):
+        """None means inactive. Host settings never enter a subprocess integration snapshot."""
+        return self._host.get((name, version))
+
+    def subscribe(self, event, name, handler, version=1):
+        """Trusted in-process hooks can use live services, unlike the JSON plugin hooks."""
+        self._host_hooks[event][name, version] = handler
+        if event == 'activate' and (name, version) in self._host:
+            handler()
+
+    def emit(self, event, **kwargs):
+        return [handler(**kwargs) for spec, handler in self._host_hooks[event].items()
+                if spec in self._host]
 
     def providers(self, name, version=1, *, destination=None):
         """Return an ordered snapshot, optionally restricted to a ConversationRef or storage key."""

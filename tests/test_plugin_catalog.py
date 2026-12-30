@@ -7,6 +7,7 @@ from zipfile import ZipFile
 
 import pytest
 from fastapi.testclient import TestClient
+from media_plugins import enable_media, media_package
 from test_skill_plugins import package, setup
 
 from buwubot.app import create_app
@@ -27,6 +28,38 @@ if 'command' in request:
 else:
     print(json.dumps({'state': 'succeeded', 'data': context}))
 """
+
+
+def test_optional_media_bindings_follow_catalog_and_restart(tmp_path):
+    with TestClient(create_app(tmp_path, run_bot=False), base_url=BASE) as client:
+        registry = client.app.state.tools.capabilities
+        assert not registry.providers('vision.understand') and not registry.providers('reply.stickers')
+        assert client.get('/api/stickers').status_code == 404
+        assert client.get('/api/sticker-categories').status_code == 404
+        assert 'vision_model' not in client.get('/api/config').json()['settings']
+        enable_media(client, 'stickers')
+        installed = install(client, media_package('vision')).json()
+        assert not installed['active'] and not registry.providers('vision.understand')
+        assert installed['config'] == {'vision_model': ''}
+        assert registry.providers('reply.stickers')[0].provider == 'skill:stickers'
+        assert toggle(client, 'vision').json()['active']
+        assert registry.providers('vision.understand')[0].provider == 'skill:vision'
+        assert not registry.providers('vision.understand', 2)
+        changed = client.patch('/api/skill-plugins/vision/settings', json={
+            'revision': 2, 'changes': {'vision_model': 'flash'}}).json()
+        assert changed['active'] and registry.host_config('vision.understand')['vision_model'] == 'flash'
+    with TestClient(create_app(tmp_path, run_bot=False), base_url=BASE) as client:
+        registry = client.app.state.tools.capabilities
+        assert registry.host_config('vision.understand')['vision_model'] == 'flash'
+        library = next(p for p in client.get('/api/skill-plugins').json()['items'] if p['id'] == 'stickers')
+        assert library['optional_capabilities'][0]['available']
+        assert not toggle(client, 'vision', 3, False).json()['active']
+        assert registry.host_config('vision.understand') is None
+        assert remove(client, 'vision', 4).status_code == 200
+        library, = client.get('/api/skill-plugins').json()['items']
+        assert library['active'] and not library['optional_capabilities'][0]['available']
+        assert remove(client, 'stickers', 2).status_code == 200
+        assert not registry.providers('reply.stickers') and client.get('/api/stickers').status_code == 404
 
 
 def skill(pid, **changes):

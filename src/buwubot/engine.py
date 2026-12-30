@@ -52,6 +52,13 @@ from .coordinator import (
 from .embedding import EmbeddingIndex, LocalEncoder
 from .forward_images import BATCH_SIZE, MAX_NOTE_CHARS, REQUEST_NOTE_CHARS, summarize_batch
 from .initiative import initiative_valid, owner_group_activity, owner_input, owner_target
+from .media_capabilities import (
+    bind_media_hooks,
+    job_enabled,
+    reply_instructions,
+    stickers_available,
+    vision_available,
+)
 from .memory import InvalidMemoryOutput, MemoryProposal, ModelCorrectionsExhausted, ReviewRequired
 from .models import (
     INPUT_POLICY_VERSION,
@@ -67,7 +74,6 @@ from .replies import reply_batches
 from .schedule import SHANGHAI, Schedule
 from .sticker_classification import ADOPTION_PROMPT, StickerAssessment, adoption_actions, classify
 from .sticker_classification import POLICY_VERSION as STICKER_POLICY_VERSION
-from .stickers import LOCAL_STICKER_ACCOUNT
 from .store import Conflict
 from .web_chat import LocalWebChannel
 
@@ -149,7 +155,9 @@ class BotEngine:
                  skill_plugins=None, activity_plugins=None):
         self.store, self.coordinator = store, coordinator
         self.memory, self.media, self.stickers, self.tools = memory, media, stickers, tools
-        self.hooks = self.tools.capabilities.hooks
+        self.capabilities = self.tools.capabilities
+        self.hooks = self.capabilities.hooks
+        bind_media_hooks(self.capabilities)
         self.skill_plugins = skill_plugins
         self.activity_plugins = activity_plugins
         self.coordinator.draft_fingerprint = self.draft_fingerprint
@@ -287,7 +295,8 @@ class BotEngine:
         return self.channels.resolve(ref) is not None
 
     def _job_allowed(self, job):
-        return job["kind"] not in CHANNEL_JOBS or self._send_allowed(job["payload"].get("group_id"))
+        return (job_enabled(self.capabilities, job["kind"]) and
+                (job["kind"] not in CHANNEL_JOBS or self._send_allowed(job["payload"].get("group_id"))))
 
     def _foreground_busy(self, now):
         # A parked reply must not keep idle work paused indefinitely.
@@ -299,8 +308,8 @@ class BotEngine:
             FROM jobs WHERE priority<3 AND
                 (state='running' OR (state IN ('pending','retry_wait') AND next_attempt<=?))
         """, (now,))
-        return any(row["running"] or row["kind"] not in CHANNEL_JOBS
-                   or self._send_allowed(row["target"]) for row in rows)
+        return any(row["running"] or row["kind"] not in CHANNEL_JOBS or self._send_allowed(row["target"])
+                   for row in rows if job_enabled(self.capabilities, row["kind"]))
 
     def status(self) -> dict:
         ready = self.settings.core_ready
@@ -374,6 +383,7 @@ class BotEngine:
         return hashlib.sha256(json.dumps([settings.persona_fingerprint, memory.core_model_context(), INPUT_POLICY_VERSION,
             'quoted-media-context-v2-forward-batches',
             [settings.chat_gateway_url, settings.chat_models],
+            vision_available(self.capabilities), stickers_available(self.capabilities),
             PLAN_PROMPT, REPLY_PROMPT, TOOL_REPLY_PROMPT,
             REPLY_STYLE_TASKS],
             ensure_ascii=False).encode()).hexdigest()
@@ -456,7 +466,7 @@ class BotEngine:
             self.qq.settings = self.settings
         self._image_download_lanes.clear()
         self._sync_channel_tools()
-        self.models = HealthModelClient(ModelClient(self.settings, allowed=self.allowed,
+        self.models = HealthModelClient(ModelClient(self.settings, allowed=self.allowed, capabilities=self.capabilities,
             core_memory=self.memory.core_model_context,before_primary=self.pause_sticker_adoption),
             on_recovered=self._resume_gateway_lane)
         self.coordinator.qq = self.qq
@@ -467,7 +477,9 @@ class BotEngine:
         self._update_queued_chat_priorities()
         self._restore_gateway_stopped_memories()
         self.queue.requeue_model_corrections(self.clock().timestamp())
-        await self.coordinator.commit(self.stickers.enforce_limits)
+        if stickers_available(self.capabilities):
+            await self.coordinator.commit(lambda: self.stickers.enforce_limits()
+                                          if stickers_available(self.capabilities) else None)
         self.index = EmbeddingIndex(self.store, self.settings, self.directory)
         self.memory.index = self.index
         for name, driver in self.channels.background.items():
@@ -510,12 +522,21 @@ class BotEngine:
                              for i in range(self.settings.background_concurrency))
         self._workers.append(asyncio.create_task(self._worker(['memory']), name='bot-memory'))
         self._workers.append(asyncio.create_task(self._worker(['forward','forward-images']), name='bot-qq-read'))
-        self._workers.append(asyncio.create_task(self._worker(['sticker']), name='bot-stickers'))
+        self._ensure_collection_worker()
         idle_jobs = [*self.background_activities, 'consolidate', 'initiative']
         self._workers.append(asyncio.create_task(self._worker(idle_jobs), name='bot-idle'))
 
+    def _ensure_collection_worker(self):
+        if not job_enabled(self.capabilities, 'sticker'):
+            return
+        if any(task.get_name() == 'bot-stickers' and not task.done() for task in self._workers):
+            return
+        task = asyncio.create_task(self._worker(['sticker']), name='bot-stickers')
+        self._workers.append(task)
+        task.add_done_callback(self._workers.remove)
+
     def enqueue_sticker_reviews(self):
-        if (not self.settings.ready or not self.settings.self_id
+        if (not job_enabled(self.capabilities, 'sticker') or not self.settings.ready or not self.settings.self_id
                 or self.stickers.account_id != self.settings.self_id):
             return
         for row in self.stickers.list(collection='auto'):
@@ -706,11 +727,8 @@ class BotEngine:
                 if self.activity_active(name):
                     service.recommend(message)
             self._enqueue_forward(message)
-            for position, part in enumerate(message.segments):
-                if part.get("type") == "image":
-                    self.queue.enqueue("image", {"group_id": message.group_id, "message": vars(message), "segment": part},
-                                       dedupe_key=f"image:{message.id}:{position}", priority=BACKGROUND_PRIORITY,
-                                       source_time=message.time)
+            self.capabilities.emit('inbound.images', queue=self.queue, message=message,
+                                   segments=enumerate(message.segments), priority=BACKGROUND_PRIORITY)
         return message
 
     def _sent_image_asset(self, source: Message, segment: dict) -> dict | None:
@@ -937,11 +955,9 @@ class BotEngine:
                         (json.dumps(vars(current),ensure_ascii=False),current.id))
             await self.coordinator.commit(save_material,background=True)
             message = memory.archive.get(message.id)
-        for position, part in image_segments(message):
-            if part.get('type') == 'image':
-                self.queue.enqueue('image', {'group_id':message.group_id,'message':vars(message),'segment':part,
-                    'replan_guard_epoch':payload['replan_guard_epoch']},
-                    dedupe_key=f'image:{message.id}:{position}',priority=BACKGROUND_PRIORITY,source_time=message.time)
+        self.capabilities.emit('inbound.images', queue=self.queue, message=message,
+                               segments=image_segments(message), priority=BACKGROUND_PRIORITY,
+                               replan_guard_epoch=payload['replan_guard_epoch'])
         self.queue.enqueue('memory', {'group_id':message.group_id,'messages':[vars(message)],
             'replan_guard_epoch':payload['replan_guard_epoch']}, dedupe_key='forward-memory:'+message.id,
             priority=BACKGROUND_PRIORITY,source_time=message.time)
@@ -973,6 +989,8 @@ class BotEngine:
             if isinstance(position,str)],ensure_ascii=False,sort_keys=True).encode()).hexdigest()
 
     def _forward_image_results(self, sources, request):
+        if not vision_available(self.capabilities):
+            return []
         notes=[]
         total=sum(len(node['images']) for message in sources for node in (message.forwarded or {}).get('nodes',[]))
         note_chars=min(MAX_NOTE_CHARS,max(1,REQUEST_NOTE_CHARS//max(1,total)))
@@ -1009,6 +1027,8 @@ class BotEngine:
         return notes
 
     async def _forward_images_job(self, job, memory):
+        if not vision_available(self.capabilities):
+            raise WorkPaused('视觉理解已停用')
         payload=job['payload']
         message=memory.archive.get(payload['source_id'])
         if (message is None or message.recalled or message.group_id != payload['group_id']
@@ -1036,6 +1056,8 @@ class BotEngine:
                 except (ValueError,FileNotFoundError):
                     return {'source_id':message.id,'position':position,'error':'此图文件无法读取或已失效'}
                 try:
+                    if not vision_available(self.capabilities):
+                        raise WorkPaused('视觉理解已停用')
                     analysis=saved.get('analysis') or await self.media.analyze(asset['hash'],
                         payload['query'],self.models,scope_key=message.group_id)
                 except ModelContentFiltered as exc:
@@ -1836,19 +1858,127 @@ class BotEngine:
             "persona_growth": memory.growth_context(now=now.timestamp(), include_core=False),
         }.items() if value}
         mood = memory.mood.view(now=now.timestamp()) if memory.schema_version() == 2 else None
-        sticker_query = " ".join(part for part in (
-            query, json.dumps(mood.get("emotions", {}), ensure_ascii=False) if isinstance(mood, dict) else "",
-        ) if part)
+        for contribution in self.capabilities.emit(
+                'reply.context', group_id=group_id, channels=self.channels,
+                library=stickers, query=query, mood=mood):
+            optional.update(contribution)
         return {
             "current_time": now.astimezone(SHANGHAI).isoformat(), "timezone": "Asia/Shanghai",
             "targets": targets, "recent_chat": recent, "quoted_messages": quotes, "memory": memories,
             "reply_destination": group_id, "current_mood": mood, **optional,
             "owner_group_activity": owner_group_activity(self.store, self.settings, now.timestamp())
                 if group_id == 'private:' + self.settings.owner_id else None,
-            "stickers": [] if group_id == WEB_CHAT and stickers.account_id != LOCAL_STICKER_ACCOUNT
-            else stickers.select_for_reply(
-                query_text=sticker_query, limit=40, curated_weight=0.6),
         }
+
+    async def _reply_images(self, job, memory, payload, messages, quoted):
+        if not vision_available(self.capabilities):
+            return {}, []
+        target_ids = {m.id for m in messages}
+        recent = memory.archive.recent(memory.settings.group_id, limit=8)
+        surrounding = "\n".join(m.text for m in recent)
+        latest_target = max((m.time for m in messages), default=0)
+        image_analyses=self._forward_image_results(list({m.id:m for m in [*messages,*quoted]}.values()),job)
+        if image_analyses is None:
+            return
+        batched_sources={item['source_id'] for item in image_analyses}
+        image_limit = len(image_analyses)+4
+        nearby = []
+        for source in quoted:
+            if not any(p.get('type') == 'image' for p in source.segments):
+                continue
+            # ponytail: four nearby image messages from a bounded local archive slice.
+            received = self.store.rows('SELECT received_order FROM messages WHERE id=?',
+                                       (source.id,))
+            if not received:
+                continue  # A quoted sent image has no inbound archive order.
+            received = received[0]['received_order']
+            rows = self.store.rows('SELECT id FROM messages WHERE group_id=? '
+                "AND (time,COALESCE(json_extract(payload,'$.source_order'),received_order),received_order)>=(?,?,?) "
+                "AND time<=? AND recalled=0 ORDER BY time,COALESCE(json_extract(payload,'$.source_order'),received_order),received_order LIMIT 32",
+                (source.group_id, source.time, source.source_order if source.source_order is not None else received,
+                 received, latest_target))
+            for row in rows:
+                item = memory.archive.get(row['id'])
+                if item and any(p.get('type') == 'image' for p in item.segments):
+                    nearby.append(item)
+                    if len(nearby) >= 4:
+                        break
+            if len(nearby) >= 4:
+                break
+        inspect_ids = target_ids | {m.id for m in [*quoted, *nearby]}
+        image_sources = {m.id:m for m in [*messages, *quoted, *nearby, *reversed(recent)]
+                         if not m.recalled and m.time <= latest_target}
+        for message in image_sources.values():
+            if len(image_analyses) >= image_limit:
+                break
+            for position, segment in image_segments(message):
+                if isinstance(position,str) and message.id in batched_sources:
+                    continue  # Forward images are handled by the resumable batch worker.
+                if segment.get("type") == "image":
+                    cached = self.store.rows("SELECT payload FROM jobs WHERE dedupe_key=?",
+                        (f"image:{message.id}:{position}",))
+                    saved = json.loads(cached[0]["payload"]) if cached else {}
+                    if message.id not in inspect_ids:
+                        if saved.get('analysis'):
+                            item = {"source_id":message.id,"position":position,"analysis":saved['analysis']}
+                            if asset := self.media.cached_asset(saved.get('asset_hash')):
+                                item['asset_hash'] = asset['hash']
+                            image_analyses.append(item)
+                        if len(image_analyses) >= image_limit:
+                            break
+                        continue
+
+                    # Request and quoted images use the foreground path even if background vision is backlogged.
+                    try:
+                        asset = self.media.cached_asset(saved.get('asset_hash'))
+                        image_assets = payload.setdefault('downloaded_assets', {})
+                        asset = asset or self.media.cached_asset(image_assets.get(f'{message.id}:{position}'))
+                        if not asset:
+                            asset = self._sent_image_asset(message, segment) or await self._acquire_image(
+                                segment, key=message.group_id, foreground=True)
+                            image_assets[f'{message.id}:{position}'] = asset['hash']
+                            self.queue.payload(job['id'], payload)
+                    except (ValueError, FileNotFoundError, ImageDownloadDeferred, httpx.HTTPStatusError) as exc:
+                        reason = ('此图下载暂不可用' if isinstance(exc, ImageDownloadDeferred)
+                                  else '此图片文件无效或无法读取')
+                        image_analyses.append({"source_id":message.id,"position":position,"error":reason})
+                    else:
+                        try:
+                            if not vision_available(self.capabilities):
+                                return {}, []
+                            analysis = saved.get('analysis') or await self.media.analyze(asset["hash"],
+                                surrounding, self.models, scope_key=message.group_id)
+                            image_analyses.append({"source_id":message.id,"position":position,
+                                                   "asset_hash":asset['hash'],"analysis":analysis})
+                        except ModelContentFiltered as exc:
+                            image_analyses.append({"source_id":message.id,"position":position,"error":str(exc)})
+                        except (ValueError, FileNotFoundError):
+                            image_analyses.append({"source_id":message.id,"position":position,
+                                                   "error":"此图片文件无效或无法读取"})
+                    if len(image_analyses) >= image_limit:
+                        break
+        image_coverage = []
+        for source in image_sources.values():
+            available = sum(part.get('type') == 'image' for _,part in image_segments(source))
+            if source.id in inspect_ids and available:
+                analyzed = sum(item['source_id'] == source.id and 'analysis' in item for item in image_analyses)
+                image_coverage.append({'source_id':source.id,'available_images':available,
+                    'analyzed_images':analyzed,'all_available_images_analyzed':analyzed == available,
+                    'forward_material_complete':(source.forwarded or {}).get('complete')})
+        image_cues = []
+        for item in image_analyses:
+            analysis = item.get("analysis")
+            if isinstance(analysis, str) and analysis.strip():
+                image_cues.append(analysis.strip()[:300])
+            elif isinstance(analysis, dict):
+                parts = [str(analysis.get(k, "")).strip() for k in ("summary", "text", "ocr", "scene", "description")
+                         if str(analysis.get(k, "")).strip()]
+                if parts:
+                    image_cues.append(" ".join(parts)[:300])
+        context = {}
+        if image_analyses or image_coverage:
+            context.update(image_analyses=image_analyses, image_coverage=image_coverage)
+        return context, image_cues
 
     async def _reply(self, job, memory=None, stickers=None):
         memory = memory or self.memory
@@ -1869,108 +1999,11 @@ class BotEngine:
             messages = self._forward_sources_ready([Message(**raw) for raw in payload["messages"]],
                                                    memory, job['priority'])
             payload['messages'] = [vars(message) for message in messages]
-            image_analyses = []
-            target_ids = {m.id for m in messages}
-            recent = memory.archive.recent(memory.settings.group_id, limit=8)
-            surrounding = "\n".join(m.text for m in recent)
-            latest_target = max((m.time for m in messages), default=0)
             quoted = memory.archive.quoted(messages, settings=memory.settings)
-            image_analyses=self._forward_image_results(list({m.id:m for m in [*messages,*quoted]}.values()),job)
-            if image_analyses is None:
+            images = await self._reply_images(job, memory, payload, messages, quoted)
+            if images is None:
                 return
-            batched_sources={item['source_id'] for item in image_analyses}
-            image_limit = len(image_analyses)+4
-            nearby = []
-            for source in quoted:
-                if not any(p.get('type') == 'image' for p in source.segments):
-                    continue
-                # ponytail: four nearby image messages from a bounded local archive slice.
-                received = self.store.rows('SELECT received_order FROM messages WHERE id=?',
-                                           (source.id,))
-                if not received:
-                    continue  # A quoted sent image has no inbound archive order.
-                received = received[0]['received_order']
-                rows = self.store.rows('SELECT id FROM messages WHERE group_id=? '
-                    "AND (time,COALESCE(json_extract(payload,'$.source_order'),received_order),received_order)>=(?,?,?) "
-                    "AND time<=? AND recalled=0 ORDER BY time,COALESCE(json_extract(payload,'$.source_order'),received_order),received_order LIMIT 32",
-                    (source.group_id, source.time, source.source_order if source.source_order is not None else received,
-                     received, latest_target))
-                for row in rows:
-                    item = memory.archive.get(row['id'])
-                    if item and any(p.get('type') == 'image' for p in item.segments):
-                        nearby.append(item)
-                        if len(nearby) >= 4:
-                            break
-                if len(nearby) >= 4:
-                    break
-            inspect_ids = target_ids | {m.id for m in [*quoted, *nearby]}
-            image_sources = {m.id:m for m in [*messages, *quoted, *nearby, *reversed(recent)]
-                             if not m.recalled and m.time <= latest_target}
-            for message in image_sources.values():
-                if len(image_analyses) >= image_limit:
-                    break
-                for position, segment in image_segments(message):
-                    if isinstance(position,str) and message.id in batched_sources:
-                        continue  # Forward images are handled by the resumable batch worker.
-                    if segment.get("type") == "image":
-                        cached = self.store.rows("SELECT payload FROM jobs WHERE dedupe_key=?",
-                            (f"image:{message.id}:{position}",))
-                        saved = json.loads(cached[0]["payload"]) if cached else {}
-                        if message.id not in inspect_ids:
-                            if saved.get('analysis'):
-                                item = {"source_id":message.id,"position":position,"analysis":saved['analysis']}
-                                if asset := self.media.cached_asset(saved.get('asset_hash')):
-                                    item['asset_hash'] = asset['hash']
-                                image_analyses.append(item)
-                            if len(image_analyses) >= image_limit:
-                                break
-                            continue
-
-                        # Request and quoted images use the foreground path even if background vision is backlogged.
-                        try:
-                            asset = self.media.cached_asset(saved.get('asset_hash'))
-                            image_assets = payload.setdefault('downloaded_assets', {})
-                            asset = asset or self.media.cached_asset(image_assets.get(f'{message.id}:{position}'))
-                            if not asset:
-                                asset = self._sent_image_asset(message, segment) or await self._acquire_image(
-                                    segment, key=message.group_id, foreground=True)
-                                image_assets[f'{message.id}:{position}'] = asset['hash']
-                                self.queue.payload(job['id'], payload)
-                        except (ValueError, FileNotFoundError, ImageDownloadDeferred, httpx.HTTPStatusError) as exc:
-                            reason = ('此图下载暂不可用' if isinstance(exc, ImageDownloadDeferred)
-                                      else '此图片文件无效或无法读取')
-                            image_analyses.append({"source_id":message.id,"position":position,"error":reason})
-                        else:
-                            try:
-                                analysis = saved.get('analysis') or await self.media.analyze(asset["hash"],
-                                    surrounding, self.models, scope_key=message.group_id)
-                                image_analyses.append({"source_id":message.id,"position":position,
-                                                       "asset_hash":asset['hash'],"analysis":analysis})
-                            except ModelContentFiltered as exc:
-                                image_analyses.append({"source_id":message.id,"position":position,"error":str(exc)})
-                            except (ValueError, FileNotFoundError):
-                                image_analyses.append({"source_id":message.id,"position":position,
-                                                       "error":"此图片文件无效或无法读取"})
-                        if len(image_analyses) >= image_limit:
-                            break
-            image_coverage = []
-            for source in image_sources.values():
-                available = sum(part.get('type') == 'image' for _,part in image_segments(source))
-                if source.id in inspect_ids and available:
-                    analyzed = sum(item['source_id'] == source.id and 'analysis' in item for item in image_analyses)
-                    image_coverage.append({'source_id':source.id,'available_images':available,
-                        'analyzed_images':analyzed,'all_available_images_analyzed':analyzed == available,
-                        'forward_material_complete':(source.forwarded or {}).get('complete')})
-            image_cues = []
-            for item in image_analyses:
-                analysis = item.get("analysis")
-                if isinstance(analysis, str) and analysis.strip():
-                    image_cues.append(analysis.strip()[:300])
-                elif isinstance(analysis, dict):
-                    parts = [str(analysis.get(k, "")).strip() for k in ("summary", "text", "ocr", "scene", "description")
-                             if str(analysis.get(k, "")).strip()]
-                    if parts:
-                        image_cues.append(" ".join(parts)[:300])
+            image_context, image_cues = images
             query_parts = [m.text for m in messages if m.text]
             if image_cues:
                 query_parts.extend(image_cues[:4])
@@ -1990,8 +2023,9 @@ class BotEngine:
                 payload['reply_validation_feedback'] = reason
                 self.queue.payload(job['id'], payload)
 
+            context.update(image_context)
             result = await self.models.call("chat", [
-                {"role": "system", "content": REPLY_PROMPT + REPLY_STYLE_TASKS[style] +
+                {"role": "system", "content": REPLY_PROMPT + reply_instructions(context) + REPLY_STYLE_TASKS[style] +
                  (MOOD_SIGNAL_PROMPT if memory.schema_version()==2 else '')},
                 {"role": "user", "content": [{"type": "text", "text": json.dumps({
                     **context, **feedback,
@@ -1999,7 +2033,6 @@ class BotEngine:
                     "ambient_participation":payload.get('ambient_participation',False),
                     "reply_style":style,
                     "already_sent_for_request":already_sent,
-                    "image_analyses":image_analyses,"image_coverage":image_coverage,
                     "tools": self._chat_tools(memory.settings.group_id)}, ensure_ascii=False)}]},
             ], json_mode=True, max_tokens=1500 if style=='casual' else 3000, reply_style=style)
             if not isinstance(result.data, dict):
@@ -2031,7 +2064,7 @@ class BotEngine:
                     request = {key:value for key,value in payload.items()
                                if key not in {"segments", "persona_hash", "tool_result", "operation_id",
                                               "response_batches", "delivery_job_id", "reply_validation_feedback"}}
-                    request.update(image_analyses=image_analyses, quoted_messages=[vars(m) for m in quoted])
+                    request.update(**image_context, quoted_messages=[vars(m) for m in quoted])
                     if already_sent:
                         request['delivery_parent'] = job['id']
                     acknowledgement = result.data.get('acknowledgement')
@@ -2053,7 +2086,7 @@ class BotEngine:
                 response_data = {"text": "该技能尚未启用或已移除"}
             try:
                 batches = _physical_batches(reply_batches(
-                    response_data, context["stickers"], self.media, allow_empty=bool(already_sent),
+                    response_data, context.get("stickers", ()), self.media, allow_empty=bool(already_sent),
                     local=memory.settings.group_id == WEB_CHAT))
             except (ValueError, TypeError) as exc:
                 remember_rejection(validation_detail(exc))
@@ -2256,8 +2289,10 @@ class BotEngine:
                 record_failure(payload, 'tool', str(result.get('message') or '工具返回失败'),
                                self.clock().timestamp())
             self.queue.payload(job["id"], payload)
-        evidence = payload.setdefault('tool_evidence', {})
+        evidence = payload.setdefault('tool_evidence', {}) if vision_available(self.capabilities) else {}
         for asset in payload['tool_result'].get('evidence_images', []):
+            if not vision_available(self.capabilities):
+                break
             if asset not in evidence:
                 evidence[asset] = await self._tool_phase(self.media.analyze(asset,
                     '工具取得的视频画面。若为带时间的拼图，按从左到右、从上到下顺序描述变化，'
@@ -2298,7 +2333,8 @@ class BotEngine:
             completion_messages = [
                 {"role":"system", "content":TOOL_REPLY_PROMPT + REPLY_STYLE_TASKS[style]},
                 {"role":"user", "content":json.dumps({
-                    **context, "image_analyses":payload.get('image_analyses', []),
+                    **context, **({"image_analyses":payload['image_analyses']}
+                                 if vision_available(self.capabilities) and payload.get('image_analyses') else {}),
                     "already_sent_for_request":sent, "context_memory":memory.context_memory(now=self.clock().timestamp()),
                     "tools":self._chat_tools(key),"reply_style":style,"reply_purpose":payload.get('reply_purpose',''),
                     "tool_history":history_context,
@@ -2872,6 +2908,8 @@ class BotEngine:
                 lane.probing = False
 
     async def _image_job(self, job, memory=None, stickers=None):
+        if not vision_available(self.capabilities):
+            raise WorkPaused('视觉理解已停用')
         memory = memory or self.memory
         stickers = stickers or self.stickers
         payload = job["payload"]
@@ -2889,16 +2927,16 @@ class BotEngine:
         self.queue.payload(job["id"],payload)
         surrounding = "\n".join(m.text for m in memory.archive.recent(message.group_id, limit=8))
         if "analysis" not in payload:
+            if not vision_available(self.capabilities):
+                raise WorkPaused('视觉理解已停用')
             payload["analysis"] = await self.media.analyze(asset["hash"], surrounding, self.models, scope_key=message.group_id)
             self.queue.payload(job["id"], payload)
         analysis = payload["analysis"]
-        if (bot_id := self.settings.self_id) and bot_id == stickers.account_id:
-            self.queue.enqueue('sticker',{'group_id':message.group_id,'bot_id':bot_id,
-                'asset_hash':asset['hash'],'mode':'collect','expected_revision':None,
-                'started_at':min(job['created_at'],message.time),'context':surrounding[:3000],
-                'analysis':analysis,'source_id':message.id},
-                dedupe_key=f'sticker:{bot_id}:{message.id}:{asset["hash"]}:{STICKER_POLICY_VERSION}',
-                priority=2,source_time=message.time)
+        if not vision_available(self.capabilities):
+            raise WorkPaused('视觉理解已停用')
+        self.capabilities.emit('image.analyzed', queue=self.queue, library=stickers, bot_id=self.settings.self_id,
+                               message=message, digest=asset['hash'], analysis=analysis,
+                               surrounding=surrounding, created_at=job['created_at'])
         self.store.event('image','已理解图片',{'source_message_id':message.id,
                          'asset_hash':asset['hash'],'reason':analysis['description'][:150]})
         message.text += "\n[图片理解]" + analysis["description"] + "\n[图中文字]" + analysis["visible_text"]
@@ -2910,6 +2948,8 @@ class BotEngine:
         self.queue.finish(job["id"])
 
     async def _sticker_job(self, job, stickers):
+        if not job_enabled(self.capabilities, 'sticker'):
+            raise WorkPaused('自动收藏已停用')
         payload=job['payload']
         if payload['bot_id'] != self.settings.self_id or payload['bot_id'] != stickers.account_id:
             raise WorkPaused('表情任务等待原机器人账号恢复')
@@ -2939,6 +2979,8 @@ class BotEngine:
                 analysis=payload.get('analysis')),payload['group_id'])
             payload['classification']=result.model_dump()
             self.queue.payload(job['id'],payload)
+        if not job_enabled(self.capabilities, 'sticker'):
+            raise WorkPaused('自动收藏已停用')
         candidate=StickerAssessment.model_validate(payload['classification'])
         if candidate.asset_hash != payload['asset_hash']:
             raise ValueError('sticker classification belongs to another image')
@@ -2965,6 +3007,8 @@ class BotEngine:
             payload['decision']=decision
             self.queue.payload(job['id'],payload)
         def apply():
+            if not job_enabled(self.capabilities, 'sticker'):
+                raise WorkPaused('自动收藏已停用')
             if (not self.channel_allowed(payload['group_id']) or not self.settings.allows_conversation(payload['group_id'])
                     or payload['bot_id'] != self.settings.self_id or payload['bot_id'] != stickers.account_id):
                 raise WorkPaused('表情任务等待原账号和会话恢复')
@@ -2984,6 +3028,7 @@ class BotEngine:
             try:
                 if self.configuration_changed.is_set():
                     await self._configure()
+                self._ensure_collection_worker()
                 for phase, key in tuple(self._tool_phases.items()):
                     if not self.channel_allowed(key):
                         phase.cancel()
@@ -3121,7 +3166,8 @@ class BotEngine:
                 self.models.states[lanes[role]]['recovery_pending'] = False
 
         while not self._stopping:
-            kinds = self.queue.parked_gateway_kinds() if self.allowed() else set()
+            kinds = ({kind for kind in self.queue.parked_gateway_kinds()
+                      if job_enabled(self.capabilities, kind)} if self.allowed() else set())
             if kinds:
                 roles = ['health', 'auxiliary']
                 if kinds & {'image', 'forward-images'}:
@@ -3144,7 +3190,7 @@ class BotEngine:
                 or self.configuration_changed.is_set()):
                 permitted=[]
             else:
-                permitted=list(kinds) if self.allowed() else []
+                permitted=[kind for kind in kinds if job_enabled(self.capabilities, kind)] if self.allowed() else []
                 permitted = [kind for kind in permitted if kind not in self.channels.background
                              or (kind in self.background_activities and self._activity_allowed(kind))]
                 if 'consolidate' in permitted and not self.consolidation_allowed():
@@ -3260,6 +3306,8 @@ class BotEngine:
                 if active_claim is not None:
                     self.queue.release_claim(active_claim[0], claim_token=active_claim[1])
                     active_claim = None
+                if kinds == ['sticker'] and not job_enabled(self.capabilities, 'sticker'):
+                    return
                 await iteration()
                 active_claim = None
             except asyncio.CancelledError:

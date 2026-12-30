@@ -19,7 +19,7 @@ def _sticker_id(part: dict) -> str | None:
 
 class LocalWebChannel:
     plugin_id = "web"
-    capabilities = frozenset({"private", "text"})
+    capabilities = frozenset({"private", "text", "stickers"})
     receipt_only = True
     connected = True
 

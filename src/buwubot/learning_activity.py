@@ -66,4 +66,5 @@ class LearningActivity:
     def create(engine, allowed):
         from .learning import LearningService, PluginLearningSource
         return LearningService(engine.store, engine.coordinator, engine.memory, engine.models,
-                               PluginLearningSource(engine.tools, media=engine.media), allowed=allowed)
+                               PluginLearningSource(engine.tools, media=engine.media), allowed=allowed,
+                               capabilities=engine.tools.capabilities)
