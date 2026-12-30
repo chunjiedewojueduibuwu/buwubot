@@ -22,7 +22,7 @@ from .config import WEB_CHAT, Settings
 from .consolidation import MemoryConsolidation
 from .conversations import ConversationRef
 from .coordinator import WorkPaused
-from .media_capabilities import stickers_available, vision_available
+from .media_capabilities import sticker_limits, stickers_available, vision_available
 from .memory import KNOWLEDGE_SCOPE, MemoryProposal, core_scope
 from .memory_dynamics import DynamicsPolicy
 from .memory_maintenance import MaintenancePlan, MemoryMaintenance
@@ -66,12 +66,6 @@ class CoreUnify(BaseModel):
     expected_core_versions: dict[str,int]
     persona: str = Field(min_length=1,max_length=6000)
     items: list[CoreEntry] = Field(min_length=1,max_length=100)
-
-
-class SkillSettings(BaseModel):
-    model_config = ConfigDict(extra='forbid')
-    revision: int = Field(ge=1)
-    changes: dict
 
 
 class SkillEnabled(BaseModel):
@@ -229,6 +223,16 @@ def scoped_services(state, conversation_id=None, *, allow_public=False, allow_co
     return memory, stickers
 
 
+def confirm_sticker_evictions(selected, body, **limits):
+    evictions = selected.eviction_ids(**limits)
+    if not evictions:
+        return
+    preview = hashlib.sha256(json.dumps([selected.account_id, sorted(evictions)]).encode()).hexdigest()
+    if not body.confirm_evictions or body.eviction_preview != preview:
+        raise HTTPException(409, detail={"eviction_count": len(evictions),
+            "eviction_preview": preview, "message": "收藏淘汰清单需确认；若已变化请重新保存确认"})
+
+
 def register_admin(app: FastAPI):
     async def skill_change(state,operation):
         try:
@@ -284,10 +288,20 @@ def register_admin(app: FastAPI):
         return await skill_change(state,lambda:state.skill_plugins.install(bytes(content)))
 
     @app.patch('/api/skill-plugins/{pid}/settings')
-    async def skill_settings(pid: str,body: SkillSettings,request: Request):
+    async def skill_settings(pid: str, body: ConfigPatch, request: Request):
         state = request.app.state
-        return await skill_change(state,lambda:state.skill_plugins.configure(pid,body.changes,
-                                  expected_revision=body.revision))
+
+        def apply_limits(config):
+            selected = copy(state.stickers)
+            cfg, _ = state.store.settings()
+            configure_stickers(state, selected, cfg)
+            limits = sticker_limits(cfg, config)
+            args = {"total": limits['sticker_total'], "per_category": limits['sticker_per_category']}
+            confirm_sticker_evictions(selected, body, **args)
+            selected.enforce_limits(**args)
+
+        return await skill_change(state, lambda: state.skill_plugins.configure(
+            pid, body.changes, expected_revision=body.revision, apply_sticker_limits=apply_limits))
 
     @app.patch('/api/skill-plugins/{pid}/enabled')
     async def skill_enabled(pid: str,body: SkillEnabled,request: Request):
@@ -490,11 +504,8 @@ def register_admin(app: FastAPI):
             configure_stickers(state, selected, updated, changing_qq="qq_enabled" in body.changes)
             manage_library = stickers_available(state.tools.capabilities)
             with state.store.transaction() as db:
-                evictions = selected.eviction_ids() if manage_library else []
-                preview = hashlib.sha256(json.dumps([selected.account_id, sorted(evictions)]).encode()).hexdigest()
-                if evictions and (not body.confirm_evictions or body.eviction_preview != preview):
-                    raise HTTPException(409, detail={"eviction_count": len(evictions),
-                        "eviction_preview": preview, "message": "收藏淘汰清单需确认；若已变化请重新保存确认"})
+                if manage_library:
+                    confirm_sticker_evictions(selected, body)
                 revision = state.store.save_settings(updated, body.revision)
                 state.plugin_catalog.apply_settings(db, updated, body.changes)
                 if current.memory_policies!=updated.memory_policies:

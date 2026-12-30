@@ -28,7 +28,7 @@ from .capabilities import HookName, tool_destination
 from .channels import builtin_channels
 from .config import Settings
 from .coordinator import require_coordinator
-from .media_capabilities import HOST_CAPABILITIES
+from .media_capabilities import HOST_CAPABILITIES, STICKERS, sticker_limits, validate_sticker_limits
 from .plugin_catalog import PluginCatalog
 from .plugin_compat import legacy_capabilities
 from .process_tree import contain_process
@@ -242,6 +242,10 @@ class Manifest(PluginManifest):
     def host_binding(self):
         return self.entrypoint is None
 
+    @property
+    def sticker_settings(self):
+        return self.host_binding and self.provides[0].name == STICKERS and bool(self.settings)
+
     @model_validator(mode='after')
     def check_names(self):
         if self.host_binding:
@@ -251,9 +255,14 @@ class Manifest(PluginManifest):
                 raise ValueError('invalid host capability declaration')
             cap = self.provides[0]
             fields = HOST_CAPABILITIES.get((cap.name, cap.version))
-            if (fields is None or sorted(f.name for f in self.settings) != fields
-                    or any(f.type != 'string' or f.secret for f in self.settings)):
+            if cap.name == STICKERS and not self.settings and fields is not None:
+                return self  # Installed v1 packages predating capacity settings.
+            if (fields is None or len(self.settings) != len(fields)
+                    or {f.name: f.type for f in self.settings} != fields
+                    or any(f.secret for f in self.settings)):
                 raise ValueError('unknown host capability or invalid settings')
+            if cap.name == STICKERS:
+                validate_sticker_limits({f.name: f.default for f in self.settings})
             return self
         if self.hooks and self.plugin_type != 'capability':
             raise ValueError('only capability plugins may subscribe to hooks')
@@ -449,6 +458,8 @@ class SkillPlugins(InstalledPlugins):
             config = {}
         if not isinstance(config, dict):
             config = {}
+        if isinstance(manifest, Manifest) and manifest.sticker_settings:
+            config = sticker_limits(self.store.settings()[0], config)
         secrets = {field.name for field in manifest.settings if field.secret}
         return manifest.model_dump() | self.catalog.describe(manifest.key) | {
             'installed':True, 'revision':row['revision'],
@@ -480,6 +491,8 @@ class SkillPlugins(InstalledPlugins):
             if manifest.host_binding:
                 for field in manifest.settings:
                     field.value(config.get(field.name, field.default))
+                if manifest.sticker_settings:
+                    validate_sticker_limits(config)
             if isinstance(config.get('max_concurrency'), int) and type(config.get('max_concurrency')) is int:
                 limit = max(1, min(10, config['max_concurrency']))
                 self._semaphores[row['id']] = asyncio.Semaphore(limit)
@@ -636,19 +649,25 @@ class SkillPlugins(InstalledPlugins):
                     existing.update(tool.name for tool in node.manifest.tools)
             if any(tool.name in existing for tool in manifest.tools):
                 raise ValueError('plugin tool name conflicts with an installed tool')
-            config = {field.name: field.default for field in manifest.settings}
+            # New sticker installations inherit legacy limits until explicitly configured.
+            config = {} if manifest.sticker_settings else {field.name: field.default for field in manifest.settings}
             db.execute('INSERT INTO skill_plugins(id,manifest,digest,config) VALUES(?,?,?,?)',
                        (manifest.id, manifest.model_dump_json(), digest, json.dumps(config, ensure_ascii=False)))
         return self._public(self._record(manifest.id))
 
-    def configure(self,pid,changes: dict,*,expected_revision: int):
+    def configure(self, pid, changes: dict, *, expected_revision: int, apply_sticker_limits=None):
         require_coordinator()
         row = self._record(pid,expected_revision)
-        fields = {field.name:field for field in Manifest.model_validate_json(row['manifest']).settings}
+        manifest = Manifest.model_validate_json(row['manifest'])
+        fields = {field.name: field for field in manifest.settings}
         if set(changes) - fields.keys():
             raise ValueError('unknown plugin setting')
         config = json.loads(row['config']) | {key:fields[key].value(value) for key,value in changes.items()}
+        if manifest.sticker_settings:
+            validate_sticker_limits(config)
         with self.store.transaction() as db:
+            if manifest.sticker_settings and apply_sticker_limits and self.catalog.nodes[manifest.key].active:
+                apply_sticker_limits(config)
             db.execute('UPDATE skill_plugins SET config=?,revision=revision+1 WHERE id=?',
                 (json.dumps(config,ensure_ascii=False),pid))
         self.catalog.refresh()

@@ -156,6 +156,8 @@ class BotEngine:
         self.store, self.coordinator = store, coordinator
         self.memory, self.media, self.stickers, self.tools = memory, media, stickers, tools
         self.capabilities = self.tools.capabilities
+        # Scoped copies share the live host registry across plugin settings changes.
+        self.stickers.capabilities = self.capabilities
         self.hooks = self.capabilities.hooks
         bind_media_hooks(self.capabilities)
         self.skill_plugins = skill_plugins

@@ -129,7 +129,7 @@ def test_async_views_and_conversation_isolation():
 (async () => {
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(page, "records");
-  assert.equal($("#capability-nav").children.length, 0);
+  assert.equal($("#feature-nav").children.length, 0);
   assert.ok(!Object.hasOwn(pages, "stickers"));
   const initialFetch = fetch;
   const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -149,9 +149,9 @@ def test_async_views_and_conversation_isolation():
   const activity = {id:"qq", page_id:"qq", name:"QQ 聊天", kind:"activity", installed:false};
   fetch = async url => response({items:["/api/plugins","/api/activity-plugins"].includes(url) ? [activity] : []});
   await loadActivityNavigation(true);
-  assert.equal($("#activity-nav").children.length, 0);
+  assert.equal($("#feature-nav").children.length, 0);
   assert.ok(!Object.hasOwn(pages, "activity-qq"));
-  assert.equal($("#activity-group").hidden, true);
+  assert.equal($("#feature-group").hidden, true);
   await loadOverview(navSeq);
   const overview = [...$("#content").descendants()];
   assert.ok(overview.some(node => node.href === "#chat"));
@@ -165,19 +165,19 @@ def test_async_views_and_conversation_isolation():
   assert.ok(control("开始聊天") && control("运行心跳") && control("记忆检索"));
   for (const [view, expected] of [["config", "模型连接"], ["persona", "当前人格"],
       ["runtime", "每日作息"], ["memory-settings", "关联检索与保留"], ["retrieval","语义检索"],
-      ["plugins", "暂无工具或能力插件，本地聊天可独立使用。"], ["activities", "暂无活动插件，安装后可在侧栏管理活动。"]]) {
+      ["tools","暂无工具插件"], ["capabilities","暂无能力插件"], ["activities","暂无活动插件"]]) {
     page = view;
     await refresh({viewOnly:true});
     assert.ok(visibleLabels().includes(expected), view);
     assert.ok(!visibleLabels().some(label => label.includes("QQ")));
-    assert.ok(!$("#content").elements.some(n => /^(qq_|owner_|group_|private_|snowluma_|learning_)/.test(n.name)));
-    if (!["plugins","activities"].includes(view)) {
+    assert.ok(!$("#content").elements.some(n => /^(qq_|owner_|group_|private_|snowluma_|learning_|sticker_)/.test(n.name)));
+    if (!["tools","capabilities","activities"].includes(view)) {
       assert.ok($("#header-extra").children.at(-1).children.includes("保存"));
     }
     if (view === "runtime") assert.equal($("#content").elements.bedtime.type, "time");
   }
   assert.ok($("#live-status").children.includes("运行中"));
-  for (const [view, resource] of [["activities","activity-plugins"],["plugins","skill-plugins"]]) {
+  for (const [view, resource] of [["activities","activity-plugins"],["tools","skill-plugins"],["capabilities","skill-plugins"]]) {
     page = view;
     const uploads = [];
     fetch = async (url, options) => {
@@ -209,7 +209,9 @@ def test_async_views_and_conversation_isolation():
   const controls = [...blocked.descendants()];
   const messages = controls.flatMap(n => n.children).filter(s => typeof s === "string").join(" ");
   assert.match(messages, /受阻/);
-  assert.equal(controls.filter(node => node.className === "dependency-pill").length, 0);
+  assert.doesNotMatch(messages, /skill:extra|audio.synthesize|example.reply/);
+  assert.match(messages, /skill:base/);
+  assert.ok(!blocked.querySelector(".dependency-pill"));
   assert.match(messages, /请先卸载 skill:client/);
   assert.ok(controls.some(n => n.href === "#activity-qq"));
   assert.ok(controls.some(n => n.disabled && n.title.includes("skill:base")));
@@ -233,11 +235,18 @@ def test_async_views_and_conversation_isolation():
   const capToggle = [...pluginCard(capability).descendants()].find(n => n.children.includes("启用"));
   await capToggle.click({currentTarget:capToggle});
   assert.equal(writes[1][0], "/api/skill-plugins/sense/enabled");
-  page = "plugins";
-  fetch = async () => response({items:[skill, capability]});
-  await refresh({viewOnly:true});
-  assert.ok(visibleLabels().includes("工具插件") && visibleLabels().includes("能力插件"));
-  assert.ok(!visibleLabels().includes("reply.context"));
+  location.hash = "#plugins";
+  await navigate();
+  assert.equal(location.hash, "#tools");
+  fetch = async () => response({items:[skill, capability, {...activity, installed:true}]});
+  for (const [view, type] of [["tools","tool"], ["capabilities","capability"], ["activities","activity"]]) {
+    page = view;
+    await refresh({viewOnly:true});
+    const badges = nodesInView().filter(n => n["data-plugin-type"]);
+    assert.deepEqual(badges.map(n => n["data-plugin-type"]), [type]);
+    assert.ok(!visibleLabels().some(label => /^(工具|能力|活动)插件$|reply.context/.test(label)));
+    assert.ok(!$("#content").querySelector(".plugin-group"));
+  }
   for (const [plugin_type, label] of [["tool","工具"], ["capability","能力"], ["activity","活动"]]) {
     const card = pluginCard({...skill, plugin_type, page_id:"demo", background:true, status_message:null});
     const badge = card.querySelector(".plugin-type");
@@ -338,7 +347,7 @@ def test_async_views_and_conversation_isolation():
   const activityForm = nodesInView().find(n => n.id === save.form);
   assert.ok(activityForm.elements.demo_enabled.disabled);
   assert.ok(visibleLabels().some(label => label.includes("skill:base")));
-  assert.equal($("#activity-nav").children.length, 1);
+  assert.equal($("#feature-nav").children.length, 1);
   activityForm.elements.demo_interval.value = "45";
   activityForm.input();
   activityForm.submit({preventDefault(){}, submitter:save});
@@ -357,9 +366,9 @@ def test_async_views_and_conversation_isolation():
   fetch = async url => url === "/api/plugins"
     ? response({items:[{...activity, installed:true}, learning, generic]}) : initialFetch(url);
   await loadActivityNavigation(true);
-  const group = $("#activity-group");
+  const group = $("#feature-group");
   assert.equal(group.hidden, false);
-  const links = $("#activity-nav").children;
+  const links = $("#feature-nav").children;
   assert.deepEqual(links.map(link => link.href), ["#activity-qq", "#activity-learning", "#activity-demo"]);
   const paths = links.map(link => link.children[0].children[0].d);
   assert.equal(new Set(paths).size, 3);
@@ -400,7 +409,7 @@ def test_async_views_and_conversation_isolation():
   await loadActivityNavigation(true);
   assert.ok(!Object.hasOwn(pages, "activity-demo"));
   assert.ok(!Object.hasOwn(pages, "activity-learning"));
-  assert.equal($("#activity-nav").children.length, 0);
+  assert.equal($("#feature-nav").children.length, 0);
   assert.ok(group.hidden);
 
   location.hash = "#members";
@@ -467,12 +476,17 @@ def test_async_views_and_conversation_isolation():
   assert.equal(offset, 0);
   assert.equal($("#content").getAttribute("aria-busy"), "false");
 
-  const library = {kind:"capability", installed:true, active:true,
+  const library = {kind:"capability", id:"stickers", name:"表情包库", installed:true, active:true,
+    revision:2, config:{sticker_total:75}, settings:[
+      {name:"sticker_total", label:"表情包总上限", type:"integer", default:200},
+      {name:"sticker_per_category", label:"单分类上限", type:"integer", default:20}],
     provides:[{name:"reply.stickers", version:1}]};
-  fetch = async () => response({items:[library]});
+  fetch = async () => response({items:[library, {...activity, installed:true}]});
   await loadActivityNavigation(true);
-  assert.equal($("#capability-nav").children[0].href, "#stickers");
+  assert.equal($("#feature-nav").children[0].href, "#stickers");
   assert.equal(pages.stickers, "表情包");
+  assert.equal($("#feature-nav").children[1].href, "#activity-qq");
+  assert.equal(group.hidden, false);
   page = "stickers";
   const importControl = () => control("导入");
   const uploaded = [];
@@ -528,7 +542,7 @@ def test_async_views_and_conversation_isolation():
   library.active = false;
   fetch = async () => response({items:[library]});
   await loadActivityNavigation(true);
-  assert.equal($("#capability-nav").children.length, 0);
+  assert.equal($("#feature-nav").children.length, 0);
   assert.ok(!Object.hasOwn(pages, "stickers"));
   const patches = [];
   fetch = async (url, options) => {
@@ -540,7 +554,15 @@ def test_async_views_and_conversation_isolation():
   };
   const editor = $("#editor"), form = $("#edit-form"), submitter = h("button", {type:"submit"});
   form.append(submitter);
-  showEditor("容量设置", [], () => saveConfig({sticker_total:1}));
+  skillSettingsEditor(library);
+  const capacities = $("#edit-fields").elements;
+  assert.equal(capacities.sticker_total.value, 75);
+  assert.equal(capacities.sticker_per_category.value, 20);
+  assert.equal(capacities.sticker_total.max, 10000);
+  assert.equal(capacities.sticker_per_category.max, 2000);
+  $("#editor").close();
+  showEditor("容量设置", [], () => patchSettings("skill-plugins/stickers/settings",
+    {revision:2, changes:{sticker_total:1}}));
   for (const confirm of [false, true]) {
     const saving = form.onsubmit({preventDefault(){}, currentTarget:form, submitter});
     await new Promise(resolve => setImmediate(resolve));
@@ -556,7 +578,7 @@ def test_async_views_and_conversation_isolation():
     assert.equal(submitter.disabled, false);
     assert.equal(document.body.children.length, 0);
   }
-  assert.deepEqual(patches.map(p => p.confirm_evictions), [false, false, true]);
+  assert.deepEqual(patches.map(p => !!p.confirm_evictions), [false, false, true]);
   assert.equal(patches.at(-1).eviction_preview, "preview");
 
   showMood = false;
@@ -708,17 +730,18 @@ def test_static_navigation_only_exposes_core_pages():
     script = (web / "app.js").read_text(encoding="utf-8")
     assert re.findall(r'data-page="([^"]+)"', html) == [
         "overview", "chat", "memories", "records",
-        "plugins", "activities", "config", "memory-settings",
+        "tools", "capabilities", "activities", "config", "memory-settings",
     ]
-    for group in ("工作台", "核心", "扩展", "系统"):
+    for group in ("工作台", "核心", "插件", "系统"):
         assert f"<h2>{group}</h2>" in html
     assert 'href="#chat" data-page="chat"' in html
     assert not re.search(r'<(?:link|script|img) [^>]*(?:src|href)="(?:https?:)?//', html)
     assert 'href="#members"' not in html
-    group = re.search(r'<details id="activity-group" open hidden>(.*?)</details>', html, re.DOTALL)
-    assert group and '<summary ' in group[1] and 'aria-controls="activity-nav"' in group[1]
-    assert '<div id="activity-nav"></div>' in group[1]
-    assert '<div id="capability-nav"></div>' in html
+    group = re.search(r'<details id="feature-group" open hidden>(.*?)</details>', html, re.DOTALL)
+    assert group and '<summary ' in group[1] and 'aria-controls="feature-nav"' in group[1]
+    assert '<div id="feature-nav"></div>' in group[1]
+    assert "capability-nav" not in html and "扩展功能" in group[1]
+    assert "config.settings.sticker_" not in script
     assert '#stickers' not in html
     assert "#activity-qq" not in html + script
     assert "learningPanel" not in script
@@ -728,6 +751,8 @@ def test_tablet_and_mobile_job_summary_stays_in_flow():
     css = (Path(__file__).parents[1] / "src/buwubot/web/app.css").read_text(encoding="utf-8")
     assert "--canvas: #050507" in css and "--surface-inset: #040406" in css
     assert "@import" not in css
+    assert "#feature-group summary:focus-visible" in css
+    assert ".pending-tasks .table-wrap" in css and "(min-height: 900px)" in css
     for transition in re.findall(r"transition:\s*([^;]+);", css):
         assert all(part.strip().split()[0] in {"transform", "opacity", "none"} for part in transition.split(","))
     assert "prefers-reduced-motion: reduce" in css and ":focus-visible" in css

@@ -5,6 +5,10 @@
   "name": "表情包库",
   "version": "1.0.0",
   "description": "管理精选和自动收藏的表情包，按聊天语境推荐发送。启用视觉理解后可自动识别和收藏。",
+  "settings": [
+    {"name": "sticker_total", "type": "integer", "default": 200, "label": "表情包总上限"},
+    {"name": "sticker_per_category", "type": "integer", "default": 20, "label": "单分类上限"}
+  ],
   "provides": [{"name": "reply.stickers", "version": 1}],
   "optional_capabilities": [{"name": "vision.understand", "version": 1}]
 }

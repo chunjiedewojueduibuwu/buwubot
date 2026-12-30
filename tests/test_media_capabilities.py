@@ -21,8 +21,53 @@ from buwubot.capabilities import CapabilityRegistry
 from buwubot.config import Settings
 from buwubot.coordinator import WorkPaused
 from buwubot.models import Completion, ModelClient
+from buwubot.stickers import StickerCandidate
 
 NOW = datetime(2026, 10, 21, 10, tzinfo=ZoneInfo('Asia/Shanghai'))
+
+
+def test_sticker_capacity_inherits_then_overrides_legacy_limits(tmp_path):
+    with TestClient(create_app(tmp_path, run_bot=False), base_url='http://127.0.0.1') as client:
+        state = client.app.state
+        cfg = client.get('/api/config').json()
+        assert client.patch('/api/config', json={'revision': cfg['revision'],
+            'changes': {'sticker_total': 4, 'sticker_per_category': 3}}).status_code == 200
+        enable_media(client, 'stickers')
+        endpoint = '/api/skill-plugins/stickers/settings'
+        plugin = client.get('/api/skill-plugins').json()['items'][0]
+        assert plugin['config'] == {'sticker_total': 4, 'sticker_per_category': 3}
+        for name, value in [('sticker_total', 0), ('sticker_per_category', 2001),
+                            ('sticker_total', True), ('sticker_total', 10001)]:
+            assert client.patch(endpoint, json={'revision': plugin['revision'],
+                'changes': {name: value}}).status_code == 422
+
+        def collect(color, category, when):
+            asset = state.media.save(image_bytes(color))
+            candidate = StickerCandidate(asset_hash=asset['hash'], category=category,
+                meaning=color, confidence=1, is_sticker=True)
+            client.portal.call(state.coordinator.commit, lambda: state.stickers.commit(candidate, now=when))
+
+        collect('red', 'warm', 1)
+        collect('orange', 'warm', 2)
+        body = {'revision': plugin['revision'], 'changes': {'sticker_per_category': 1, 'sticker_total': 2}}
+        preview = client.patch(endpoint, json=body)
+        assert preview.status_code == 409 and state.stickers.count() == 2
+        first = preview.json()['detail']['eviction_preview']
+        collect('yellow', 'warm', 3)
+        body.update(confirm_evictions=True, eviction_preview=first)
+        stale = client.patch(endpoint, json=body)
+        assert stale.status_code == 409 and state.stickers.count() == 3
+        body['eviction_preview'] = stale.json()['detail']['eviction_preview']
+        saved = client.patch(endpoint, json=body)
+        assert saved.status_code == 200 and saved.json()['config'] == body['changes']
+        assert [row['meaning'] for row in state.stickers.list()] == ['yellow']
+        collect('blue', 'cool', 4)
+        collect('green', 'cool', 5)
+        assert {row['meaning'] for row in state.stickers.list()} == {'yellow', 'green'}
+        collect('black', 'dark', 6)
+        assert {row['meaning'] for row in state.stickers.list()} == {'green', 'black'}
+        legacy, _ = state.store.settings()
+        assert (legacy.sticker_total, legacy.sticker_per_category) == (4, 3)
 
 
 def incoming(mid):

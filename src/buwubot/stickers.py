@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .config import Settings
 from .coordinator import require_coordinator
-from .media_capabilities import STICKERS
+from .media_capabilities import STICKERS, sticker_limits
 from .models import INPUT_POLICY_VERSION
 from .store import Conflict, Store
 
@@ -292,6 +292,7 @@ class StickerService:
     def __init__(self, store: Store, settings: Settings, media: MediaStore, *,
                  qq_plugin_enabled: bool = True, capabilities=None):
         self.store, self.media = store, media
+        self.capabilities = capabilities
         self.configure(settings, qq_plugin_enabled=qq_plugin_enabled)
         if capabilities is None:
             self._initialize()
@@ -542,8 +543,12 @@ class StickerService:
             return receipt
 
     def eviction_ids(self, *, per_category: int | None = None, total: int | None = None) -> list[str]:
-        per_category = per_category or self.settings.sticker_per_category
-        total = total or self.settings.sticker_total
+        config = self.capabilities.host_config(STICKERS) if self.capabilities is not None else None
+        limits = sticker_limits(self.settings, config)
+        if per_category is None:
+            per_category = limits['sticker_per_category']
+        if total is None:
+            total = limits['sticker_total']
         # Collection and FIFO limits apply only to auto-collected stickers; curated items are exempt.
         files = {}
         for row in self.store.rows(
@@ -637,13 +642,13 @@ class StickerService:
             for _, _, item in selected[:limit]
         ]
 
-    def enforce_limits(self):
+    def enforce_limits(self, **limits):
         require_coordinator()
         with self.store.transaction() as db:
-            return self._evict(db)
+            return self._evict(db, **limits)
 
-    def _evict(self,db):
-        remove = self.eviction_ids()
+    def _evict(self, db, **limits):
+        remove = self.eviction_ids(**limits)
         db.executemany("DELETE FROM stickers WHERE id=? AND bot_id=?",
                        [(mid, self.account_id) for mid in remove])
         return remove

@@ -7,7 +7,22 @@ from .conversations import ConversationRef
 
 VISION = 'vision.understand'
 STICKERS = 'reply.stickers'
-HOST_CAPABILITIES = {(VISION, 1): ['vision_model'], (STICKERS, 1): []}
+STICKER_LIMITS = {'sticker_total': 10000, 'sticker_per_category': 2000}
+HOST_CAPABILITIES = {
+    (VISION, 1): {'vision_model': 'string'},
+    (STICKERS, 1): dict.fromkeys(STICKER_LIMITS, 'integer'),
+}
+
+
+def validate_sticker_limits(overrides):
+    for name, value in overrides.items():
+        if name not in STICKER_LIMITS or type(value) is not int or not 1 <= value <= STICKER_LIMITS[name]:
+            raise ValueError('invalid sticker capacity')
+
+
+def sticker_limits(settings, overrides):
+    """An unset plugin value inherits the installation's existing capacity."""
+    return {name: (overrides or {}).get(name, getattr(settings, name)) for name in STICKER_LIMITS}
 
 
 def bind_media_hooks(registry):

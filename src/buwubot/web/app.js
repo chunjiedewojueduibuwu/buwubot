@@ -24,7 +24,7 @@ async function loadSiteConfig() {
 }
 const pages = {
   overview: "总览", chat: "本地聊天", memories: "记忆",
-  members: "记忆", records: "运行记录", plugins: "工具与能力", activities: "活动插件",
+  members: "记忆", records: "运行记录", tools: "工具", capabilities: "能力", activities: "活动",
   config: "基础设置", persona: "基础设置", runtime: "基础设置",
   "memory-settings": "记忆设置", retrieval: "记忆设置",
 };
@@ -128,7 +128,7 @@ function formatEventDetails(details) {
 let page = "overview", config = null, status = null, offset = 0, recordType = "events", qqTab = "sessions", dirty = false;
 const scopes = {memories:"all", stickers:"all", members:"all", records:"all"};
 const scopePages = {memories:"memories", stickers:"stickers", "sticker-categories":"stickers", members:"members", messages:"records"};
-let activityPlugins = {};
+let activityPlugins = {}, stickerPlugin = null;
 let activityNavLoaded = false, coreLoadedAt = 0, navSeq = 0;
 let memoryQuery = "", memoryTier = "", showMood = false, stickerCollection = "curated", stickerCategory = "", jobState = "";
 const textLabel = (value) => labels[value] || value || "—";
@@ -366,17 +366,21 @@ async function saveConfig(changes, revision = config.revision, confirmEvictions 
     const ids = changes.private_ids ?? config.settings.private_ids ?? [];
     if (ids.includes(owner)) changes = {...changes, private_ids:ids.filter(id => id !== owner)};
   }
-  try {
-    const saved = await api(path, "PATCH", {revision, changes, confirm_evictions:confirmEvictions, eviction_preview:evictionPreview});
-    if (seq !== navSeq) return;
-    config = saved;
-  }
-  catch (error) {
-    if (error.detail?.eviction_count && !confirmEvictions && await confirmDialog("确认淘汰旧表情包", `此修改将删除 ${error.detail.eviction_count} 张旧表情包，确定保存？`, "确认保存"))
-      return saveConfig(changes, revision, true, error.detail.eviction_preview, path);
-    throw error;
-  }
+  const saved = await patchSettings(path, {revision, changes, confirm_evictions:confirmEvictions, eviction_preview:evictionPreview});
+  if (seq !== navSeq) return;
+  config = saved;
   return config;
+}
+
+async function patchSettings(path, body) {
+  try {
+    return await api(path, "PATCH", body);
+  } catch (error) {
+    const detail = error.detail;
+    if (!detail?.eviction_count || body.confirm_evictions || !await confirmDialog("确认淘汰旧表情包",
+      `此修改将删除 ${detail.eviction_count} 张自动收集的表情包，确定保存？`, "确认保存")) throw error;
+    return api(path, "PATCH", {...body, confirm_evictions:true, eviction_preview:detail.eviction_preview});
+  }
 }
 
 function channelNotice(plugin) {
@@ -407,9 +411,10 @@ function pluginBadge(item) {
 }
 async function refreshPluginList() {
   // An installation may finish after the user has started editing another view.
-  if (["plugins", "activities"].includes(page)) await refresh();
+  if (Object.hasOwn(pluginPages, page)) await refresh();
   else await loadActivityNavigation(true);
 }
+const pluginPages = {tools:"tool", capabilities:"capability", activities:"activity"};
 const pluginTypes = {
   tool: {label:"工具", icon:"tool"},
   capability: {label:"能力", icon:"layers"},
@@ -418,19 +423,6 @@ const pluginTypes = {
 function pluginType(item) {
   const type = item.plugin_type || item.category || item.kind;
   return type === "skill" ? "tool" : type;
-}
-function dependencyLine(title, values, render = value => h("span", {class:"tag"}, value)) {
-  if (!values?.length) return null;
-  return h("div", {class:"dependency"}, h("dt", {}, title), h("dd", {}, values.map(render)));
-}
-function capabilityName(cap) {
-  return [cap.name, cap.version && "v" + cap.version].filter(Boolean).join(" ");
-}
-function dependencyPill(item, required = false) {
-  const name = item.key ? [item.key, item.version].filter(Boolean).join(" ") : capabilityName(item);
-  const tone = item.available ? "ok" : required ? "warn" : "";
-  return h("span", {class:"dependency-pill"}, statusDot(tone),
-    [name, item.available ? "可用" : "不可用", ...(item.providers || [])].filter(Boolean).join(" · "));
 }
 function pluginCard(item) {
   const type = pluginType(item);
@@ -463,17 +455,18 @@ function pluginCard(item) {
       h("span", {class:"badge plugin-type", "data-plugin-type":type}, icon(symbol), label),
       h("small", {}, [item.key, item.version && "v" + item.version, item.commands?.length ? "支持直通指令" : ""].filter(Boolean).join(" · "))),
     item.description && h("p", {}, item.description),
-    item.background && item.status_message && h("p", {class:"hint"}, item.status_message),
+    !guard.toggle && guard.blocked.length > 0 && h("p", {class:"warning"}, guard.blocked.join("，")),
     [item.error, guard.toggle, guard.remove].filter(Boolean).map(message => h("p", {class:"warning"}, message)),
     h("div", {class:"item-actions"}, toggle, settings, remove));
 }
 
 async function renderPlugins(seq) {
-  const activity = page === "activities";
+  const type = pluginPages[page];
+  const activity = type === "activity";
   const resource = activity ? "activity-plugins" : "skill-plugins";
   const data = await api(resource);
   if (seq !== navSeq) return;
-  const items = data.items.filter(item => item.installed);
+  const items = data.items.filter(item => item.installed && pluginType(item) === type);
   const filename = h("span", {class:"hint", role:"status"}, "ZIP · 最大 8 MiB");
   const file = h("input", {type:"file", name:"package", accept:".zip,application/zip", hidden:true,
     onChange:() => { filename.textContent = file.files[0]?.name || "ZIP · 最大 8 MiB"; }});
@@ -487,33 +480,32 @@ async function renderPlugins(seq) {
         headers:{"Content-Type":"application/zip"}, body:selected});
       const result = await response.json();
       if (!response.ok) throw new Error(typeof result.detail === "string" ? result.detail : result.detail?.message || "请检查插件包。");
-      await refreshPluginList();
+      const destination = Object.keys(pluginPages).find(key => pluginPages[key] === pluginType(result));
+      if (seq === navSeq && destination && destination !== page) {
+        await loadActivityNavigation(true, seq);
+        if (seq === navSeq) location.hash = "#" + destination;
+      } else await refreshPluginList();
       notify(result.enabled ? "插件已安装，已恢复原有启用设置。" : "插件已安装，可在设置后启用。");
     }, event.submitter);
   }}, file, h("div", {class:"package-info"}, h("h2", {}, "本地插件包"), filename),
     h("div", {class:"header-actions"},
       h("button", {type:"button", onClick:() => file.click()}, "选择文件"),
       h("button", {type:"submit", class:"primary"}, "安装")));
-  const groups = activity ? ["activity"] : ["tool", "capability"];
-  const sections = groups.flatMap(type => {
-    const group = items.filter(item => pluginType(item) === type);
-    return group.length ? h("section", {class:"plugin-group"},
-      h("h2", {}, pluginTypes[type].label + "插件", h("span", {class:"badge"}, group.length)),
-      h("div", {class:"plugin-list"}, group.map(pluginCard))) : [];
-  });
-  setContent(upload, ...sections);
-  if (!sections.length) $("#content").append(empty(activity ?
-    "暂无活动插件，安装后可在侧栏管理活动。" : "暂无工具或能力插件，本地聊天可独立使用。"));
+  setContent(upload, items.length ? h("div", {class:"plugin-list"}, items.map(pluginCard))
+    : empty("暂无" + pluginTypes[type].label + "插件"));
 }
 function skillSettingsEditor(item) {
   const configured=new Set(item.secret_fields_set);
+  const limits = isStickerProvider(item) ? {sticker_total:10000, sticker_per_category:2000} : null;
   const fields=item.settings.map(setting=>h("div",{class:"field"},h("label",{},setting.label,
     h("input",{name:setting.name,type:setting.secret?"password":setting.type==="boolean"?"checkbox":setting.type==="integer"?"number":"text",
+      ...(limits?.[setting.name] ? {min:1, max:limits[setting.name]} : {}),
       ...(setting.type==="boolean"?{checked:item.config[setting.name]??setting.default}:
         {value:setting.secret?"":item.config[setting.name]??setting.default}),
       ...(setting.type==="integer"?{step:1,required:true}:{}),autocomplete:setting.secret?"new-password":"off"})),
     setting.secret?h("span",{class:"hint"},configured.has(setting.name)?"已设置，留空保持现有值":"尚未设置"):null,
     setting.secret&&configured.has(setting.name)?h("label",{},h("input",{type:"checkbox",name:"__clear_"+setting.name}),"清除此凭证"):null));
+  if (limits) fields.push(h("small", {}, "仅限制自动收集，精选库不受影响。"));
   showEditor(item.name+"设置",fields,form=>{
     const changes={};
     for(const setting of item.settings) {
@@ -523,7 +515,7 @@ function skillSettingsEditor(item) {
         else if(value)changes[setting.name]=String(value);
       } else changes[setting.name]=setting.type==="boolean"?form.has(setting.name):setting.type==="integer"?Number(value):String(value??"");
     }
-    return api(`skill-plugins/${encodeURIComponent(item.id)}/settings`,"PATCH",{revision:item.revision,changes});
+    return patchSettings(`skill-plugins/${encodeURIComponent(item.id)}/settings`, {revision:item.revision, changes});
   });
 }
 function saveActivityConfig(plugin, changes, revision=config.revision) {
@@ -561,36 +553,29 @@ async function loadActivity() {
       h("a", {href:"#activities"}, "活动插件")),
     activitySettingsForm(plugin));
 }
+function isStickerProvider(item) {
+  return pluginType(item) === "capability" && !item.entrypoint &&
+    item.provides?.some(cap => cap.name === "reply.stickers" && cap.version === 1);
+}
 async function loadActivityNavigation(force = false, seq = navSeq) {
   if (!force && activityNavLoaded) return;
   const data=await api("plugins");
   if (seq !== navSeq) return;
-  const hasLibrary = data.items.some(item => pluginType(item) === "capability" &&
-    item.active && !item.entrypoint && item.provides?.some(
-      cap => cap.name === "reply.stickers" && cap.version === 1));
-  const capabilityNav = $("#capability-nav");
-  capabilityNav.replaceChildren();
-  delete pages.stickers;
-  if (hasLibrary) {
-    pages.stickers = "表情包";
-    capabilityNav.append(h("a", {href:"#stickers", "data-page":"stickers",
-      title:pages.stickers, "aria-label":pages.stickers,
-      ...(page === "stickers" ? {"aria-current":"page"} : {})},
-      icon("image"), h("span", {}, pages.stickers)));
-  }
-  const items=data.items.filter(item=>pluginType(item)==="activity" && item.installed);
-  for (const key of Object.keys(activityPlugins)) delete pages[key];
-  activityPlugins=Object.fromEntries(items.map(item=>["activity-"+item.page_id,item]));
-  activityNavLoaded = true;
-  $("#activity-group").hidden = !items.length;
-  const nav = $("#activity-nav");
-  nav.replaceChildren(...items.map(item => {
-    const key = "activity-" + item.page_id;
-    const name = item.name || item.page_id;
+  const link = (key, name, symbol) => {
     pages[key] = name;
     return h("a", {href:"#"+key, "data-page":key, title:name, "aria-label":name,
-      ...(page === key ? {"aria-current":"page"} : {})}, activityIcon(item), h("span", {}, name));
-  }));
+      ...(page === key ? {"aria-current":"page"} : {})}, symbol, h("span", {}, name));
+  };
+  delete pages.stickers;
+  for (const key of Object.keys(activityPlugins)) delete pages[key];
+  stickerPlugin = data.items.find(item => item.installed && item.active && isStickerProvider(item));
+  const items = data.items.filter(item => pluginType(item) === "activity" && item.installed);
+  activityPlugins = Object.fromEntries(items.map(item => ["activity-" + item.page_id, item]));
+  const links = items.map(item => link("activity-" + item.page_id, item.name || item.page_id, activityIcon(item)));
+  if (stickerPlugin) links.unshift(link("stickers", "表情包", icon("image")));
+  $("#feature-nav").replaceChildren(...links);
+  $("#feature-group").hidden = !links.length;
+  activityNavLoaded = true;
 }
 function activityIcon(item) {
   const id = item.channel_id || item.page_id || item.id;
@@ -712,7 +697,7 @@ async function loadOverview(seq) {
     ["索引状态", status.embedding?.error ? formatEmbeddingError(status.embedding.error) :
       cfg.embedding_provider === "none" ? "已关闭" : textLabel(status.embedding?.state)]]);
   const pending = jobs.items.filter(item=>["pending","running","retry_wait","needs_attention"].includes(item.state));
-  const tasks = panel(h("div", {class:"panel-heading"},
+  const tasks = h("section", {class:"panel pending-tasks"}, h("div", {class:"panel-heading"},
     h("h2", {}, icon("file"), "待处理任务", h("span", {class:"badge"}, status.pending_jobs ?? pending.length)),
     h("a", {href:"#records", onClick:() => { recordType = "jobs"; jobState = ""; }}, "查看全部", icon("arrow"))),
     pending.length ? table(["类型", "状态", "时间"], pending.map(job=>[textLabel(job.kind),textLabel(job.state),date(job.created_at)]))
@@ -1327,13 +1312,9 @@ async function renderStickers(seq, nextOffset) {
   importButton.disabled = result.can_import === false;
   const importReason = importButton.disabled && stickerCollection === "curated" && result.import_reason;
   importButton.title = importReason || "";
-  const limitsButton = button("设置容量", () => showEditor("自动收集容量设置", [
-    h("label", {class:"field"}, "每类表情包上限", h("input", {name:"sticker_per_category", type:"number", min:1, max:2000, required:true, value:config.settings.sticker_per_category})),
-    h("label", {class:"field"}, "表情包总量上限", h("input", {name:"sticker_total", type:"number", min:1, max:10000, required:true, value:config.settings.sticker_total})),
-  ], form => saveConfig({
-    sticker_per_category: Number(form.get("sticker_per_category")),
-    sticker_total: Number(form.get("sticker_total")),
-  })));
+  const limitsButton = stickerPlugin?.settings?.length
+    ? button("设置容量", () => skillSettingsEditor(stickerPlugin))
+    : h("a", {class:"action", href:"#capabilities"}, "管理能力");
   const items = result.items.map(item => {
     const isCurated = item.collection === "curated";
     const moveAction = isCurated
@@ -1493,7 +1474,7 @@ async function refresh({force = true, viewOnly = false, nextOffset = offset} = {
     }
     if (seq !== navSeq) return;
     if (page === "stickers" && !pages.stickers) {
-      history.replaceState(null, "", "#plugins");
+      history.replaceState(null, "", "#capabilities");
       return navigate();
     }
     if (page.startsWith("activity-") && !activityPlugins[page]) {
@@ -1512,7 +1493,7 @@ async function refresh({force = true, viewOnly = false, nextOffset = offset} = {
     else if (["config","persona","runtime","retrieval"].includes(page)) await loadConfig(page, seq);
     else if (["memories","memory-settings"].includes(page)) nextOffset = await renderMemories(seq, nextOffset);
     else if (page === "stickers") nextOffset = await renderStickers(seq, nextOffset);
-    else if (["plugins","activities"].includes(page)) await renderPlugins(seq);
+    else if (Object.hasOwn(pluginPages, page)) await renderPlugins(seq);
     else if (page.startsWith("activity-")) await loadActivity();
     else nextOffset = await renderRecords(seq, nextOffset);
     if (seq !== navSeq) return;
@@ -1543,6 +1524,7 @@ async function navigate() {
     catch (error) { if (seq === navSeq) throw error; }
     if (seq !== navSeq) return;
   }
+  if (location.hash === "#plugins") history.replaceState(null, "", "#tools");
   if (location.hash === "#channels") {
     const legacy = Object.keys(activityPlugins).find(key => activityPlugins[key].page_id === "qq");
     history.replaceState(null, "", legacy ? "#" + legacy : "#activities");
@@ -1557,7 +1539,7 @@ async function navigate() {
   notify("");
   dirty = false;
   page = next;
-  if (activityPlugins[page]) $("#activity-group").open = true;
+  if (page === "stickers" || activityPlugins[page]) $("#feature-group").open = true;
   offset = 0;
   $("#page-title").textContent = pages[page];
   $("#main").focus({preventScroll:true});
@@ -1619,7 +1601,7 @@ $("#collapse").addEventListener("click", () => {
   $("#collapse").setAttribute("aria-label", compact ? "展开侧栏" : "收起侧栏");
 });
 const navIcons = {overview:"home", chat:"chat", config:"settings", memories:"memory",
-  plugins:"cube", activities:"connect", "memory-settings":"layers", records:"file"};
+  tools:"tool", capabilities:"cube", activities:"connect", "memory-settings":"layers", records:"file"};
 for (const link of document.querySelectorAll("#sidebar [data-page]")) {
   const title = link.textContent;
   link.title = title;
