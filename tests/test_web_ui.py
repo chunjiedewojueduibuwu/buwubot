@@ -113,7 +113,7 @@ def test_stickers_omit_null_import_reason():
       for (const import_reason of [null, undefined, false]) {
         fetch = async () => response({items:[], total:0, can_import, import_reason});
         await renderStickers(navSeq, 0);
-        assert.match(text(content), /精选库自动收集/);
+        assert.match(text(content), /自动收集精选库设置/);
         assert.doesNotMatch(text(content), /null|undefined|false/);
         assert.ok(!content.querySelector(".warning"));
         if (collection === "curated") {
@@ -481,7 +481,7 @@ def test_async_views_and_conversation_isolation():
   assert.equal($("#content").getAttribute("aria-busy"), "false");
 
   const library = {kind:"capability", id:"stickers", name:"表情包库", installed:true, active:true,
-    revision:2, config:{sticker_total:75}, settings:[
+    revision:2, config:{sticker_total:75, sticker_per_category:20}, settings:[
       {name:"sticker_total", label:"表情包总上限", type:"integer", default:200},
       {name:"sticker_per_category", label:"单分类上限", type:"integer", default:20}],
     provides:[{name:"reply.stickers", version:1}]};
@@ -502,6 +502,17 @@ def test_async_views_and_conversation_isolation():
     return response({items:[], total:0, can_import:true, import_reason:""});
   };
   await refresh({viewOnly:true});
+  const stickerTabs = () => $("#content").querySelector(".record-tabs").children;
+  assert.deepEqual(stickerTabs().map(tab => tab.children[0]), ["自动收集", "精选库", "设置"]);
+  assert.equal(stickerTabs()[0]["aria-pressed"], "true");
+  assert.equal(stickerCollection, "auto");
+  assert.ok(!importControl());
+  const settingsTab = stickerTabs()[2];
+  await settingsTab.click({currentTarget:settingsTab});
+  assert.equal($("#content").elements.sticker_total.value, 75);
+  assert.ok(!$("#editor").open);
+  const curatedTab = stickerTabs()[1];
+  await curatedTab.click({currentTarget:curatedTab});
   assert.equal(importControl().disabled, false);
   assert.equal(importControl().title, "");
   const picker = [...$("#content").descendants()].find(n => n.type === "file");
@@ -543,53 +554,79 @@ def test_async_views_and_conversation_isolation():
   assert.ok($("#content").querySelector(".sticker-grid"));
   assert.equal(importControl().disabled, false);
 
-  library.active = false;
-  fetch = async () => response({items:[library]});
-  await loadActivityNavigation(true);
-  assert.equal($("#feature-nav").children.length, 0);
-  assert.ok(!Object.hasOwn(pages, "stickers"));
   const patches = [];
   fetch = async (url, options) => {
+    if (url === "/api/plugins") return response({items:[library]});
+    assert.ok(!url.startsWith("/api/stickers?") && !url.startsWith("/api/sticker-categories?"));
     if (options?.method !== "PATCH") return initialFetch(url);
+    assert.equal(url, "/api/skill-plugins/stickers/settings");
     const body = JSON.parse(options.body);
     patches.push(body);
-    return body.confirm_evictions ? response(config) : {ok:false, status:409, json:async () =>
+    if (!body.confirm_evictions) return {ok:false, status:409, json:async () =>
       ({detail:{eviction_count:1, eviction_preview:"preview"}})};
+    library.revision++;
+    Object.assign(library.config, body.changes);
+    return response(library);
   };
-  const editor = $("#editor"), form = $("#edit-form"), submitter = h("button", {type:"submit"});
-  form.append(submitter);
-  skillSettingsEditor(library);
-  const capacities = $("#edit-fields").elements;
-  assert.equal(capacities.sticker_total.autofocus, true);
-  assert.ok(!capacities.sticker_per_category.autofocus);
+  const cardSettings = item => [...pluginCard(item).descendants()].find(n => n.children.includes("设置"));
+  const stickerLink = cardSettings(library);
+  assert.equal(stickerLink.href, "#stickers");
+  page = "capabilities";
+  stickerLink.click({currentTarget:stickerLink});
+  location.hash = stickerLink.href;
+  await navigate();
+  assert.equal(page, "stickers");
+  assert.equal(stickerTabs()[2]["aria-pressed"], "true");
+  const editor = $("#editor"), submitter = $("#header-extra").children[0];
+  const form = nodesInView().find(node => node.id === submitter.form);
+  assert.ok(!editor.open && form);
+  const capacities = form.elements;
   assert.equal(capacities.sticker_total.value, 75);
   assert.equal(capacities.sticker_per_category.value, 20);
   assert.equal(capacities.sticker_total.max, 10000);
   assert.equal(capacities.sticker_per_category.max, 2000);
-  $("#editor").close();
-  const note = h("textarea", {name:"note"});
-  showEditor("编辑", [h("input", {type:"hidden"}), h("input", {disabled:true}), note], () => {});
-  assert.equal(note.autofocus, true);
-  editor.close();
-  showEditor("容量设置", [], () => patchSettings("skill-plugins/stickers/settings",
-    {revision:2, changes:{sticker_total:1}}));
+  capacities.sticker_total.value = "1";
+  form.input();
   for (const confirm of [false, true]) {
-    const saving = form.onsubmit({preventDefault(){}, currentTarget:form, submitter});
-    await new Promise(resolve => setImmediate(resolve));
+    const saving = form.submit({preventDefault(){}, currentTarget:form, submitter});
+    await tick();
     const dialog = document.body.children.at(-1);
-    assert.ok(editor.open && submitter.disabled && dialog.open);
+    assert.ok(!editor.open && submitter.disabled && dialog.open);
     const submit = dialog.querySelector('[type="submit"]');
     assert.equal(dialog.children[0].method, "dialog");
     assert.ok(!submit.disabled);
     if (confirm) dialog.children[0].submit({preventDefault(){}, submitter:submit});
     else submit.parent.children[0].click();
     await saving;
-    assert.equal(editor.open, !confirm);
+    assert.equal(dirty, !confirm);
     assert.equal(submitter.disabled, false);
     assert.equal(document.body.children.length, 0);
   }
   assert.deepEqual(patches.map(p => !!p.confirm_evictions), [false, false, true]);
+  assert.deepEqual(patches[0], {revision:2, changes:{sticker_total:1}});
   assert.equal(patches.at(-1).eviction_preview, "preview");
+  assert.equal($("#content").elements.sticker_total.value, 1);
+  library.active = false;
+  await refresh();
+  assert.equal($("#feature-nav").children.length, 0);
+  assert.ok($("#content").elements.sticker_total);
+  assert.ok(!$("#content").querySelector(".record-tabs"));
+  fetch = async () => response({items:[]});
+  await loadActivityNavigation(true);
+  assert.ok(!Object.hasOwn(pages, "stickers"));
+
+  $("#edit-form").append(h("button", {type:"submit"}));
+  const visionButton = cardSettings({kind:"capability", id:"vision", name:"视觉理解", config:{},
+    settings:[{name:"vision_model", type:"string"}, {name:"vision_base_url", type:"string"}]});
+  await visionButton.click({currentTarget:visionButton});
+  assert.ok(editor.open);
+  assert.equal($("#edit-fields").elements.vision_model.autofocus, true);
+  assert.ok(!$("#edit-fields").elements.vision_base_url.autofocus);
+  editor.close();
+  const note = h("textarea", {name:"note"});
+  showEditor("编辑", [h("input", {type:"hidden"}), h("input", {disabled:true}), note], () => {});
+  assert.equal(note.autofocus, true);
+  editor.close();
 
   showMood = false;
   scopes.memories = "all";
@@ -699,6 +736,12 @@ def test_async_views_and_conversation_isolation():
 
   page = "activity-qq";
   settings.private_ids = [];
+  qqTab = "sessions";
+  await loadChannels(activity);
+  const addSession = $("#content").querySelector(".channel-add");
+  const sessionTable = $("#content").querySelector(".table-wrap");
+  assert.ok(addSession && sessionTable && nodesInView().indexOf(addSession) < nodesInView().indexOf(sessionTable));
+  assert.ok(addSession.elements.kind && addSession.elements.target);
   qqTab = "settings";
   await loadChannels({settings_sections:[{title:"QQ",fields:[
     {key:"owner_initiative_interval_minutes", type:"number", label:"间隔"}
@@ -762,7 +805,9 @@ def test_tablet_and_mobile_job_summary_stays_in_flow():
     assert "--canvas: #050507" in css and "--surface-inset: #040406" in css
     assert "@import" not in css
     assert "#feature-group summary:focus-visible" in css
-    assert ".pending-tasks .table-wrap" in css and "(min-height: 900px)" in css
+    assert "@media (min-width: 960px) and (min-height: 700px)" in css
+    assert "height: calc(100dvh - var(--header-h))" in css
+    assert re.search(r"\.pending-tasks \.table-wrap\s*\{[^}]*overflow-y: auto", css)
     for transition in re.findall(r"transition:\s*([^;]+);", css):
         assert all(part.strip().split()[0] in {"transform", "opacity", "none"} for part in transition.split(","))
     assert "prefers-reduced-motion: reduce" in css and ":focus-visible" in css

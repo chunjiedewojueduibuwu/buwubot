@@ -23,6 +23,7 @@
   --radius-lg: 18px;
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --rail: 236px;
+  --header-h: 72px;
   --gutter: clamp(24px, 4vw, 68px);
   --pad: clamp(18px, 2vw, 26px);
   --gap: 18px;
@@ -173,7 +174,7 @@ button, .action {
 main { min-width: 0; margin-left: var(--rail); }
 main:focus { outline: 0; }
 .page-header {
-  min-height: 72px;
+  min-height: var(--header-h);
   position: sticky;
   top: 0;
   z-index: 3;
@@ -285,18 +286,35 @@ main:focus { outline: 0; }
 .readings dt { flex: none; color: var(--ink-3); font-size: 13px; }
 .readings dd { color: var(--ink-1); text-align: right; }
 
-@media (min-width: 801px) and (min-height: 900px) {
+@media (min-width: 960px) and (min-height: 700px) {
   body[data-page="overview"] .workspace {
-    --gap: 14px;
-    --pad: 18px;
-    padding-block: 20px;
+    --gap: clamp(10px, 1.6dvh, 18px);
+    --pad: clamp(12px, 2dvh, 22px);
+    height: calc(100dvh - var(--header-h));
+    padding-block: var(--gap);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
   }
-  .hero { min-height: 200px; padding: 20px 28px; }
-  .hero .item-actions { margin-top: 16px; }
-  .readings { margin-top: 6px; }
-  .readings div { padding-block: 5px; }
-  .pending-tasks .empty { min-height: 108px; }
-  .pending-tasks .table-wrap { margin-top: 8px; max-height: clamp(152px, 100dvh - 740px, 280px); }
+  body[data-page="overview"] #content, .pending-tasks {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .hero { flex: none; min-height: 0; padding: var(--pad) 26px; }
+  .hero h2 { margin-block: 3px 6px; font-size: clamp(26px, 4dvh, 38px); }
+  .hero .item-actions { margin-top: var(--gap); }
+  .hero .hint, .readings { margin-top: 5px; }
+  .readings div { padding-block: 4px; }
+  .pending-tasks .empty { flex: 1; min-height: 0; padding-block: 0; }
+  .panel.pending-tasks .table-wrap {
+    flex: 1;
+    min-height: 0;
+    margin-top: 8px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
   .pending-tasks :is(th, td) { padding-block: 8px; }
   .pending-tasks th { position: sticky; top: 0; background: var(--surface-2); }
 }
