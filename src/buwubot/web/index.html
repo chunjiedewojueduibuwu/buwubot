@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <meta name="theme-color" content="#111214">
+  <meta name="theme-color" content="#050507">
   <title>BuwuBot</title>
   <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/static/app.css">
@@ -35,7 +35,6 @@
       <section aria-label="核心">
         <h2>核心</h2>
         <a href="#memories" data-page="memories">记忆</a>
-        <a href="#members" data-page="members">成员</a>
         <a href="#records" data-page="records">记录</a>
       </section>
       <section aria-label="扩展">
@@ -43,7 +42,15 @@
         <a href="#plugins" data-page="plugins">工具与能力</a>
         <a href="#activities" data-page="activities">活动插件</a>
         <div id="capability-nav"></div>
-        <div id="activity-nav"></div>
+        <details id="activity-group" open hidden>
+          <summary title="已安装活动" aria-label="已安装活动" aria-controls="activity-nav">
+            <span>已安装活动</span>
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+              <path d="m7.5 5 5 5-5 5" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </summary>
+          <div id="activity-nav"></div>
+        </details>
       </section>
       <section aria-label="系统">
         <h2>系统</h2>

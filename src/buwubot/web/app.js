@@ -24,15 +24,15 @@ async function loadSiteConfig() {
 }
 const pages = {
   overview: "总览", chat: "本地聊天", memories: "记忆",
-  members: "成员", records: "运行记录", plugins: "工具与能力", activities: "活动插件",
+  members: "记忆", records: "运行记录", plugins: "工具与能力", activities: "活动插件",
   config: "基础设置", persona: "基础设置", runtime: "基础设置",
   "memory-settings": "记忆设置", retrieval: "记忆设置",
 };
-const parentPage = {persona:"config", runtime:"config", retrieval:"memory-settings"};
+const parentPage = {members:"memories", persona:"config", runtime:"config", retrieval:"memory-settings"};
 const generalTabs = [["config","模型连接"], ["persona","人格"], ["runtime","运行与作息"]];
 const memoryTabs = [["memory-settings","分层策略"], ["retrieval","语义检索"]];
-function settingsTabs(view) {
-  const tabs = memoryTabs.some(([id]) => id === view) ? memoryTabs : generalTabs;
+const memoryViews = [["memories","记忆条目"], ["members","成员称呼"]];
+function pageTabs(view, tabs) {
   return h("nav", {class:"record-tabs", "aria-label":pages[view]}, tabs.map(([id, title]) =>
     h("a", {href:"#"+id, ...(id === view ? {"aria-current":"page"} : {})}, title)));
 }
@@ -116,7 +116,7 @@ function formatEventDetails(details) {
     const label = detailFieldLabels[key] || (/[A-Za-z_]/.test(key) ? null : key);
     if (!label) return null;
     const text = Array.isArray(value)
-      ? value.map(item => (typeof item === "string" ? (detailFieldLabels[item] || textLabel(item)) : String(item))).join("、")
+      ? visibleChildren(value).map(item => (typeof item === "string" ? (detailFieldLabels[item] || textLabel(item)) : String(item))).join("、")
       : typeof value === "boolean" ? (value ? "是" : "否")
       : typeof value === "string" ? (labels[value] || (/^[a-z0-9_:-]{1,40}$/i.test(value) ? value : formatError(value)))
       : typeof value === "number" ? String(value) : "已记录";
@@ -185,7 +185,9 @@ function icon(name) {
     file:["M14 3H5v18h14V8Z","M14 3v5h5M8 12h8M8 16h6"],
     menu:["M3 6h18M3 12h18M3 18h18"], close:["m6 6 12 12M6 18 18 6"],
     sidebar:["M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2Z","M9 4v16"],
-    members:["M14 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0ZM3 21v-1a7 5 0 0 1 14 0v1M17 4a4 4 0 0 1 0 8M20 16q2 1 2 4"],
+    messages:["M16 12a3 3 0 0 1-3 3H8l-5 3V6a3 3 0 0 1 3-3h7a3 3 0 0 1 3 3Z","M20 9q1 1 1 3v9l-4-2h-6"],
+    book:["M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5Q16 3 12 6v14"],
+    globe:["M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM3 12h18M12 3q-8 9 0 18 8-9 0-18Z"],
     settings:["M3 7h4m6 0h8M3 17h9m6 0h3M13 7a3 3 0 1 1-6 0 3 3 0 0 1 6 0Zm5 10a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z"],
     layers:["m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"],
     arrow:["M4 12h16m-7-7 7 7-7 7"], send:["M12 20V4m-7 7 7-7 7 7"], down:["M12 4v16m-7-7 7 7 7-7"],
@@ -204,21 +206,30 @@ function icon(name) {
   return svg;
 }
 
+// Native append/replaceChildren stringify missing values, including optional hints.
+function visibleChildren(children) {
+  return children.flat(Infinity).filter(child => child != null && child !== false);
+}
+function setContent(...children) {
+  $("#content").replaceChildren(...visibleChildren(children));
+}
 function h(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
   for (const [key, value] of Object.entries(attrs)) {
+    if (value == null) continue;
     if (key.startsWith("on")) node.addEventListener(key.slice(2).toLowerCase(), value);
     else if (key === "class") node.className = value;
     else if (key in node && !key.startsWith("aria") && key !== "form") node[key] = value;
     else node.setAttribute(key, value);
   }
-  for (const child of children.flat(Infinity)) {
-    if (child !== null && child !== undefined && child !== false) node.append(child instanceof Node ? child : String(child));
+  for (const child of visibleChildren(children)) {
+    node.append(child instanceof Node ? child : String(child));
   }
   return node;
 }
 let toastTimer, toastExit;
 function notify(message, error = false) {
+  message = message || "";
   clearTimeout(toastTimer);
   clearTimeout(toastExit);
   $("#notice").hidden = !error;
@@ -286,10 +297,11 @@ function tagChips(tags) {
   if (!cleaned.length) return null;
   return h("div", {class:"tag-list"}, cleaned.map(tag => h("span", {class:"tag"}, tag)));
 }
-function table(headings, rows, emptyText = "暂无记录") {
-  return h("div", {class:"table-wrap"}, h("table", {},
+function table(headings, rows, emptyText = "暂无记录", stack = false) {
+  return h("div", {class:stack ? "table-wrap stackable" : "table-wrap"}, h("table", {},
     h("thead", {}, h("tr", {}, headings.map(title => h("th", {scope:"col"}, title)))),
-    h("tbody", {}, rows.length ? rows.map(cells => h("tr", {}, cells.map(cell => h("td", {}, cell)))) :
+    h("tbody", {}, rows.length ? rows.map(cells => h("tr", {}, cells.map((cell, index) =>
+      h("td", {}, stack && h("span", {class:"cell-label", "aria-hidden":"true"}, headings[index]), cell)))) :
       h("tr", {}, h("td", {colSpan:headings.length}, empty(emptyText))))));
 }
 const lastPageOffset = total => Math.max(0, Math.ceil(total / 50) - 1) * 50;
@@ -309,7 +321,7 @@ function pager(total, currentOffset) {
     if ($("#content").getAttribute("aria-busy") === "true") return;
     run(() => refresh({viewOnly:true, nextOffset:Math.max(0, currentOffset + delta)}));
   };
-  return h("div", {class:"pager"}, h("span", {}, `共 ${total} 条`),
+  return h("div", {class:"pager"}, h("span", {}, `共 ${total ?? 0} 条`),
     h("button", {type:"button", disabled:currentOffset === 0, onClick:()=>turn(-50)}, "上一页"),
     h("span", {}, `第 ${Math.floor(currentOffset / 50) + 1} 页`),
     h("button", {type:"button", disabled:currentOffset+50>=total, onClick:()=>turn(50)}, "下一页"));
@@ -317,7 +329,7 @@ function pager(total, currentOffset) {
 async function dismiss(dialog, value = "") {
   if (dialog.dataset.state === "closing") return;
   dialog.dataset.state = "closing";
-  await new Promise(resolve => setTimeout(resolve, 160));
+  if (!reducedMotion.matches) await new Promise(resolve => setTimeout(resolve, 160));
   dialog.close(value);
   delete dialog.dataset.state;
 }
@@ -379,7 +391,7 @@ function pluginStatus(item) {
 function pluginGuards(item) {
   const reasons = {missing:"未安装", incompatible:"版本不兼容", disabled:"已停用",
     broken:"载入异常", blocked:"依赖未就绪", cycle:"循环依赖"};
-  const blocked = (item.blocked_by || []).map(b => b.key + " · " + (reasons[b.reason] || b.reason));
+  const blocked = (item.blocked_by || []).map(b => [b.key, reasons[b.reason] || b.reason || "未就绪"].filter(Boolean).join(" · "));
   const dependents = item.enabled_dependents || [];
   const required = item.required_by || [];
   const toggle = item.enabled
@@ -398,12 +410,33 @@ async function refreshPluginList() {
   if (["plugins", "activities"].includes(page)) await refresh();
   else await loadActivityNavigation(true);
 }
+const pluginTypes = {
+  tool: {label:"工具", icon:"tool"},
+  capability: {label:"能力", icon:"layers"},
+  activity: {label:"活动", icon:"connect"},
+};
 function pluginType(item) {
   const type = item.plugin_type || item.category || item.kind;
   return type === "skill" ? "tool" : type;
 }
+function dependencyLine(title, values, render = value => h("span", {class:"tag"}, value)) {
+  if (!values?.length) return null;
+  return h("div", {class:"dependency"}, h("dt", {}, title), h("dd", {}, values.map(render)));
+}
+function capabilityName(cap) {
+  return [cap.name, cap.version && "v" + cap.version].filter(Boolean).join(" ");
+}
+function dependencyPill(item, required = false) {
+  const name = item.key ? [item.key, item.version].filter(Boolean).join(" ") : capabilityName(item);
+  const tone = item.available ? "ok" : required ? "warn" : "";
+  return h("span", {class:"dependency-pill"}, statusDot(tone),
+    [name, item.available ? "可用" : "不可用", ...(item.providers || [])].filter(Boolean).join(" · "));
+}
 function pluginCard(item) {
-  const activity = pluginType(item) === "activity";
+  const type = pluginType(item);
+  const {label, icon: symbol} = pluginTypes[type];
+  const activity = type === "activity";
+  const name = item.name || item.id;
   const path = (activity ? "activity" : "skill") + "-plugins/" + encodeURIComponent(item.id);
   const guard = pluginGuards(item);
   const toggle = button(item.enabled ? "停用" : "启用", async () => {
@@ -413,7 +446,7 @@ function pluginCard(item) {
   });
   const remove = button("卸载", async () => {
     const note = activity ? "活动将停止，历史记录和记忆会保留。" : "";
-    if (!await confirmDialog("卸载插件", "确定卸载「" + item.name + "」？" + note, "卸载")) return;
+    if (!await confirmDialog("卸载插件", "确定卸载「" + name + "」？" + note, "卸载")) return;
     await api(path + "?revision=" + item.revision, "DELETE", {});
     await refreshPluginList();
     notify("插件已卸载");
@@ -422,28 +455,15 @@ function pluginCard(item) {
     control.disabled = Boolean(reason);
     control.title = reason;
   }
-  const line = (title, values) => values?.length ? h("div", {class:"dependency"},
-    h("dt", {}, title), h("dd", {}, values.map(value => h("span", {class:"tag"}, value)))) : null;
-  const cap = c => c.name + " v" + c.version;
-  const ref = r => r.key + (r.version ? " " + r.version : "") + (r.available ? " · 可用" : " · 不可用");
-  const details = [
-    line("必需依赖", item.requires?.map(ref)),
-    line("提供能力", item.provides?.map(cap)),
-    line("生命周期钩子", Object.keys(item.hooks || {})),
-    line("可选插件", item.optional_requires?.map(ref)),
-    line("可选能力", item.optional_capabilities?.map(c =>
-      [cap(c), c.available ? "可用" : "不可用", ...(c.providers || [])].join(" · "))),
-    line("依赖方", item.required_by),
-    !guard.toggle && line("受阻原因", guard.blocked),
-  ].filter(Boolean);
   const settings = activity ? h("a", {class:"action", href:"#activity-" + item.page_id}, "设置")
     : item.settings?.length ? button("设置", () => skillSettingsEditor(item)) : null;
   return h("article", {class:"panel plugin"},
-    h("div", {class:"panel-heading"}, h("h2", {}, icon(activity ? "connect" : "cube"), item.name), pluginBadge(item)),
-    h("small", {}, [item.key, item.version && "v" + item.version, item.commands?.length ? "支持直通指令" : ""].filter(Boolean).join(" · ")),
+    h("div", {class:"panel-heading"}, h("h3", {}, name), pluginBadge(item)),
+    h("div", {class:"plugin-meta"},
+      h("span", {class:"badge plugin-type", "data-plugin-type":type}, icon(symbol), label),
+      h("small", {}, [item.key, item.version && "v" + item.version, item.commands?.length ? "支持直通指令" : ""].filter(Boolean).join(" · "))),
     item.description && h("p", {}, item.description),
-    item.background && h("p", {class:"hint"}, item.status_message),
-    details.length ? h("dl", {}, details) : null,
+    item.background && item.status_message && h("p", {class:"hint"}, item.status_message),
     [item.error, guard.toggle, guard.remove].filter(Boolean).map(message => h("p", {class:"warning"}, message)),
     h("div", {class:"item-actions"}, toggle, settings, remove));
 }
@@ -474,15 +494,14 @@ async function renderPlugins(seq) {
     h("div", {class:"header-actions"},
       h("button", {type:"button", onClick:() => file.click()}, "选择文件"),
       h("button", {type:"submit", class:"primary"}, "安装")));
-  const groups = activity ? [["activity","活动插件"]] : [["tool","工具插件"],["capability","能力插件"]];
-  const sections = groups.flatMap(([type, title]) => {
+  const groups = activity ? ["activity"] : ["tool", "capability"];
+  const sections = groups.flatMap(type => {
     const group = items.filter(item => pluginType(item) === type);
-    return group.length ? [
-      h("div", {class:"panel-heading"}, h("h2", {}, title, h("span", {class:"badge"}, group.length))),
-      h("div", {class:"plugin-list"}, group.map(pluginCard)),
-    ] : [];
+    return group.length ? h("section", {class:"plugin-group"},
+      h("h2", {}, pluginTypes[type].label + "插件", h("span", {class:"badge"}, group.length)),
+      h("div", {class:"plugin-list"}, group.map(pluginCard))) : [];
   });
-  $("#content").replaceChildren(upload, ...sections);
+  setContent(upload, ...sections);
   if (!sections.length) $("#content").append(empty(activity ?
     "暂无活动插件，安装后可在侧栏管理活动。" : "暂无工具或能力插件，本地聊天可独立使用。"));
 }
@@ -534,9 +553,9 @@ function activitySettingsForm(plugin) {
 }
 async function loadActivity() {
   const plugin=activityPlugins[page];
-  if(!plugin) {$("#content").replaceChildren(empty("此活动范围尚未安装或已移除。"));return;}
+  if(!plugin) {setContent(empty("此活动范围尚未安装或已移除。"));return;}
   if((plugin.channel_id || plugin.id)==="qq")return loadChannels(plugin);
-  $("#content").replaceChildren(
+  setContent(
     h("div", {class:"channel-summary"}, pluginBadge(plugin),
       h("span", {class:"hint"}, plugin.status_message || (plugin.connected ? "已连接" : "未连接")),
       h("a", {href:"#activities"}, "活动插件")),
@@ -563,13 +582,19 @@ async function loadActivityNavigation(force = false, seq = navSeq) {
   for (const key of Object.keys(activityPlugins)) delete pages[key];
   activityPlugins=Object.fromEntries(items.map(item=>["activity-"+item.page_id,item]));
   activityNavLoaded = true;
+  $("#activity-group").hidden = !items.length;
   const nav = $("#activity-nav");
   nav.replaceChildren(...items.map(item => {
     const key = "activity-" + item.page_id;
-    pages[key] = item.name;
-    return h("a", {href:"#"+key, "data-page":key, title:item.name, "aria-label":item.name,
-      ...(page === key ? {"aria-current":"page"} : {})}, icon("connect"), h("span", {}, item.name));
+    const name = item.name || item.page_id;
+    pages[key] = name;
+    return h("a", {href:"#"+key, "data-page":key, title:name, "aria-label":name,
+      ...(page === key ? {"aria-current":"page"} : {})}, activityIcon(item), h("span", {}, name));
   }));
+}
+function activityIcon(item) {
+  const id = item.channel_id || item.page_id || item.id;
+  return icon(id === "qq" ? "messages" : id === "learning" ? "book" : "globe");
 }
 async function loadChannels(plugin) {
   const cfg=config.settings;
@@ -619,7 +644,7 @@ async function loadChannels(plugin) {
       dirty = false; qqTab = key; await refresh({viewOnly:true});
     }, qqTab === key ? "active" : "", qqTab === key)));
   const summary = h("section", {class:"channel-summary"},
-    h("div", {class:"channel-identity"}, icon("connect"), h("strong", {}, "QQ 聊天"),
+    h("div", {class:"channel-identity"}, activityIcon(plugin), h("strong", {}, "QQ 聊天"),
       pluginBadge(plugin),
       h("span", {}, status.qq_mode === "night_pause" ? "夜间暂停" : status.qq_connected ? "已连接" : "未连接")),
     tabs);
@@ -630,7 +655,7 @@ async function loadChannels(plugin) {
         table(["类型","会话","状态","操作"], rows, "尚未授权任何会话"),
         add,
       ];
-  $("#content").replaceChildren(channelNotice(plugin), summary, ...body);
+  setContent(channelNotice(plugin), summary, ...body);
 }
 
 // Decorative contour lines, independent of runtime measurements.
@@ -692,7 +717,7 @@ async function loadOverview(seq) {
     h("a", {href:"#records", onClick:() => { recordType = "jobs"; jobState = ""; }}, "查看全部", icon("arrow"))),
     pending.length ? table(["类型", "状态", "时间"], pending.map(job=>[textLabel(job.kind),textLabel(job.state),date(job.created_at)]))
       : empty("暂无待处理任务"));
-  $("#content").replaceChildren(hero, h("div", {class:"overview-grid"}, heartbeat, retrieval), tasks);
+  setContent(hero, h("div", {class:"overview-grid"}, heartbeat, retrieval), tasks);
 }
 
 const integerBounds = {
@@ -752,7 +777,7 @@ function configForm(saver=saveConfig, overrides={}) {
 }
 async function loadConfig(mode, seq) {
   const form = configForm();
-  form.append(settingsTabs(mode));
+  form.append(pageTabs(mode, mode === "retrieval" ? memoryTabs : generalTabs));
   if (mode === "persona") {
     const profiles = await api("personas");
     if (seq !== navSeq) return;
@@ -777,7 +802,7 @@ async function loadConfig(mode, seq) {
     form.append(topBar, configSection("当前人格", "", [
       field("persona_name","角色名称"),field("aliases","机器人称呼","text"),
       field("persona","固定核心人设","textarea")]));
-    $("#content").replaceChildren(form);
+    setContent(form);
     return;
   }
   if (mode === "config") {
@@ -833,10 +858,11 @@ async function loadConfig(mode, seq) {
     provider.addEventListener("change", updateProvider);
     updateProvider();
   }
-  $("#content").replaceChildren(form);
+  setContent(form);
 }
 
 function mediaPreview(id, alt, className) {
+  alt = alt || "表情包";
   const src = "/api/media/" + encodeURIComponent(id);
   const image = h("img", {class:className, src, alt, loading:"lazy"});
   return h("button", {type:"button", class:"thumbnail", "aria-label":"预览" + alt, onClick:() => {
@@ -853,7 +879,7 @@ let chatDraft = "", chatTimer;
 async function loadChat(seq) {
   const persona = config.settings.persona_name || "本地助手";
   const log = h("div", {class:"chat-log", role:"log", "aria-label":"聊天记录", tabIndex:0});
-  const jump = button("最新消息", () => scrollToEnd(true), "jump");
+  const jump = button("回到底部", () => scrollToEnd(true), "jump");
   jump.hidden = true;
   log.addEventListener("scroll", () => {
     jump.hidden = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
@@ -965,7 +991,7 @@ async function loadChat(seq) {
       chatTimer = setTimeout(() => { if (seq === navSeq) run(update); }, waiting ? 1500 : 5000);
     }
   }
-  $("#content").replaceChildren(h("section", {class:"studio"},
+  setContent(h("section", {class:"studio"},
     h("div", {class:"studio-heading"}, h("h2", {}, icon("chat"), persona), h("small", {}, "最近 80 条消息")),
     h("div", {class:"stream"}, log, jump), note, form));
   await update();
@@ -974,7 +1000,7 @@ async function loadChat(seq) {
 function showEditor(title, fields, save, submitLabel="保存") {
   $("#edit-title").textContent = title; $("#edit-error").textContent = "";
   $("#edit-form").querySelector('[type="submit"]').textContent=submitLabel;
-  $("#edit-fields").replaceChildren(...fields);
+  $("#edit-fields").replaceChildren(...visibleChildren(fields));
   $("#edit-form").onsubmit = async(event)=>{
     event.preventDefault(); event.submitter.disabled = true;
     try {
@@ -983,7 +1009,7 @@ function showEditor(title, fields, save, submitLabel="保存") {
       await refresh();
       notify("修改已保存。");
     } catch (error) {
-      if ($("#editor").open) $("#edit-error").textContent = error.message;
+      if ($("#editor").open) $("#edit-error").textContent = error.message || "保存失败，请重试。";
       else notify(error.message, true);
     }
     finally { event.submitter.disabled=false; }
@@ -1067,7 +1093,7 @@ function renderMemorySettings(v2, factualLayers) {
       h("label",{class:"field"},"删除后正文保留天数",h("input",{name:"deleted_retention",type:"number",min:1,max:365,required:true,value:config.settings.memory_deleted_retention_days??7})),
     ]));
   setHeaderActions(saveButton());
-  $("#content").replaceChildren(settingsTabs("memory-settings"), policyForm);
+  setContent(pageTabs("memory-settings", memoryTabs), policyForm);
 }
 
 function moodPanel(mood, fractionField) {
@@ -1084,7 +1110,7 @@ function moodPanel(mood, fractionField) {
       h("div",{class:"panel-heading"},h("h2",{},"当前心情"),h("div",{class:"mood-summary-pills"},
         h("span",{class:"metric-pill"},"方向",h("strong",{},mood.valence.toFixed(2))),
         h("span",{class:"metric-pill"},"强度",h("strong",{},`${Math.round(mood.intensity*100)}%`)),
-        h("span",{class:"metric-pill"},"半衰期",h("strong",{},`${mood.half_life_minutes} 分钟`)))),
+        h("span",{class:"metric-pill"},"半衰期",h("strong",{},mood.half_life_minutes == null ? "—" : `${mood.half_life_minutes} 分钟`)))),
       h("div",{class:"metric-grid"},
         metricCard("正向情绪", mood.positive),
         metricCard("负向情绪", mood.negative, mood.negative > 0.4 ? "low" : "calm"),
@@ -1094,12 +1120,21 @@ function moodPanel(mood, fractionField) {
         h("span",{},`具体感受：${describeEmotions(mood.emotions)}`),
         h("span",{},`最近变化：${date(mood.updated_at)}`)),
       h("details",{class:"metrics-details",open:true},h("summary",{},"最近变化依据"),...(mood.changes?.length?mood.changes.map(change=>
-        h("div",{},h("p",{class:"item-text"},`${change.kind==="explicit_recall"?"主动回想：":change.kind==="chat"?"聊天互动：":""}${change.reason}`),
-          h("p",{class:"hint"},`${date(change.time)}${change.memory_id?` · 关联记忆 · 版本 ${change.memory_revision}`:""}`))):[h("p",{class:"hint"},"暂无近期变化依据")])),
+        h("div",{},h("p",{class:"item-text"},`${change.kind==="explicit_recall"?"主动回想：":change.kind==="chat"?"聊天互动：":""}${change.reason || "未记录原因"}`),
+          h("p",{class:"hint"},`${date(change.time)}${change.memory_id?` · 关联记忆 · 版本 ${change.memory_revision ?? "—"}`:""}`))):[h("p",{class:"hint"},"暂无近期变化依据")])),
       h("div",{class:"item-actions"},
         button("调整",()=>showEditor("调整当前心情",[fractionField("valence","方向（-1至1）",mood.valence,-1,1),fractionField("intensity","强度（0至1）",mood.intensity),...profileFields(mood.emotions,mood.arousal)],
           form=>api("mood","POST",{revision:config.revision,operation_id:crypto.randomUUID(),valence:Number(form.get("valence")),intensity:Number(form.get("intensity")),...readProfile(form)}))),
         button("恢复平静",async()=>{if(!await confirmDialog("恢复平静", "确定重置当前心情并恢复平静？", "确认重置"))return;await api("mood","POST",{revision:config.revision,operation_id:crypto.randomUUID(),reset:true});await loadMemories();})));
+}
+
+function memoryHeader() {
+  const members = page === "members";
+  return h("div", {class:"bar-split memory-header"},
+    pageTabs(page, memoryViews),
+    h("div", {class:"header-actions"},
+      members ? scopeSelect(false, loadRecords) : !showMood && scopeSelect(true, loadMemories),
+      h("a", {href:"#memory-settings"}, icon("settings"), "记忆设置")));
 }
 
 async function renderMemories(seq, requestedOffset) {
@@ -1129,15 +1164,14 @@ async function renderMemories(seq, requestedOffset) {
     h("select", {name:"tier", "aria-label":"记忆层级"}, [["","全部层级"],...layerOptions.map(value=>[value,textLabel(value)])]
       .map(([value,label])=>h("option",{value,selected:value===memoryTier},label))),
     h("button",{type:"submit"},"筛选"));
-  const toolbar = h("div", {class:"bar-split"},
-    h("div", {class:"record-tabs"},
+  const toolbar = h("div", {class:"bar-split memory-tools"},
+    h("div", {class:"memory-filters", role:"group", "aria-label":"记忆筛选"},
       button("全部记忆", () => { showMood=false; memoryTier=""; offset=0; return loadMemories(); }, "", !moodOnly && memoryTier!=="core"),
       button("核心记忆", () => { showMood=false; memoryTier="core"; offset=0; return loadMemories(); }, "", !moodOnly && memoryTier==="core"),
       v2 ? button("当前心情", () => { showMood=true; return loadMemories(); }, "", moodOnly) : null),
-    moodOnly ? null : scopeSelect(true, loadMemories),
-    h("a", {href:"#memory-settings"}, "记忆设置"));
+    moodOnly ? null : search);
   if (moodOnly) {
-    $("#content").replaceChildren(toolbar, moodPanel(data, fractionField));
+    setContent(memoryHeader(), toolbar, moodPanel(data, fractionField));
     return nextOffset;
   }
   const scopeBadge = item => scopes.memories === "all" && item.tier !== "core" && item.group_id
@@ -1149,7 +1183,7 @@ async function renderMemories(seq, requestedOffset) {
     item.tier==="recent_batches"?h("article",{class:"panel memory-item"},
     h("div",{class:"item-meta"},h("span",{class:"badge"},"最近批次"),scopeBadge(item),h("span",{},date(item.created_at)),h("span",{},textLabel(item.state))),
     h("h3",{},"本批消息"),item.messages.map(message=>h("p",{class:"item-text"},
-      `${message.display_name || message.nickname || message.user_id}：${message.recalled?"[已撤回]":message.text || "[图片或其他消息]"}`)),
+      `${message.display_name || message.nickname || message.user_id || "未知"}：${message.recalled?"[已撤回]":message.text || "[图片或其他消息]"}`)),
     item.reason?h("p",{class:"hint"},item.reason):null,
     h("h3",{},"回复情况"),item.replies.length?item.replies.map(reply=>h("div",{},
       h("p",{class:"hint"},reply.send_status==="sent"?"已发送":textLabel(reply.state)),
@@ -1160,7 +1194,7 @@ async function renderMemories(seq, requestedOffset) {
       h("span",{class:"badge"},textLabel(item.tier)),
       scopeBadge(item),
       h("span",{},item.tier==="core"?"角色共用":item.subject_id ? item.subject_id : "会话记忆"),
-      h("span",{},`版本 ${item.revision}`),
+      h("span",{},`版本 ${item.revision ?? "—"}`),
       h("span",{},date(item.updated_at))),
     h("p",{class:"item-text"},item.content), tagChips(item.tags),
     factualLayers.includes(item.tier)&&item.memory_remaining!=null ? metricSummary("记忆剩余", item.memory_remaining, [
@@ -1180,14 +1214,14 @@ async function renderMemories(seq, requestedOffset) {
         item.memory_retention_status ? h("span",{},`最近增强：${item.memory_last_reinforced_at==null?"暂无":date(item.memory_last_reinforced_at)}`) : null)) : null,
     ...[["distillation_sources","提炼来源"],["distillation_targets","已提炼的要点"]].map(([key,label])=>
       item[key]?.length?h("details",{},h("summary",{},`${label}（${item[key].length}）`),
-        ...item[key].map(link=>h("div",{},h("p",{class:"hint"},`原版本 ${link.revision} · ${date(link.created_at)} · ${link.current?"版本一致":"记录已变化，保留原提炼关系"}`),
+        ...item[key].map(link=>h("div",{},h("p",{class:"hint"},`原版本 ${link.revision ?? "—"} · ${date(link.created_at)} · ${link.current?"版本一致":"记录已变化，保留原提炼关系"}`),
           h("p",{class:"item-text"},link.content || "原版本内容不在此展示。")))):null),
     item.relations?.length?h("details",{},h("summary",{},`记忆关联（${item.relations.length}）`),
       ...item.relations.map(link=>h("div",{},
         h("p",{class:"hint"},({duplicate:"内容重复",correction:"前后纠正",related:"相关经历"})[link.kind] || "记忆关联"),
         h("p",{class:"item-text"},link.summary),
-        h("p",{class:"item-text"},`关联原文：${link.source_id===item.id?link.target_content:link.source_content}`),
-        h("p",{class:"hint"},`关联时版本：${link.source_revision} / ${link.target_revision}；原记忆修改后自动失效`)))):null,
+        h("p",{class:"item-text"},`关联原文：${(link.source_id===item.id?link.target_content:link.source_content) || "—"}`),
+        h("p",{class:"hint"},`关联时版本：${link.source_revision ?? "—"} / ${link.target_revision ?? "—"}；原记忆修改后自动失效`)))):null,
     h("div",{class:"item-actions"},button("编辑",()=>showEditor("编辑记忆",[
       editorField("content","记忆内容",item.content,"textarea"), editorField("tags","标签",item.tags.join("，")),
       ...(item.tier==="feeling"?[]:[h("label",{class:"field"},"层级",h("select",{name:"tier"},
@@ -1200,8 +1234,8 @@ async function renderMemories(seq, requestedOffset) {
         return api("memories/"+item.id,"PATCH",changes);
       })),
       button("删除",async()=>{if(await confirmDialog("删除记忆", "删除这条记忆？已删除内容不会被旧的后台结果恢复。", "确认删除")){await api(`memories/${item.id}?revision=${item.revision}`,"DELETE");await loadMemories();}},"danger"))));
-  $("#content").replaceChildren(
-    toolbar, search,
+  setContent(
+    memoryHeader(), toolbar,
       ...(memoryTier==="core"?[panel(h("div",{class:"panel-heading"},h("h2",{},"核心记忆"),
         button("新增",()=>showEditor("新增核心记忆",[editorField("content","记忆内容","","textarea")],
           form=>api("memories","POST",{config_revision:config.revision,content:form.get("content"),tier:"core"})))),
@@ -1265,7 +1299,7 @@ async function renderStickers(seq, nextOffset) {
     if (seq !== navSeq) return;
     if (missingCategory) stickerCategory = "";
   }
-  const counts = result.counts || {curated: 0, auto: 0};
+  const counts = result.counts || {};
   const tabs = h("div", {class:"record-tabs"}, [
     ["curated", "精选库"], ["auto", "自动收集"],
   ].map(([key, title]) => button(title, async () => {
@@ -1277,7 +1311,7 @@ async function renderStickers(seq, nextOffset) {
   }, stickerCollection === key ? "active" : "", stickerCollection === key)));
   const select = h("select", {"aria-label":"表情包类别", onChange:() => {stickerCategory = select.value; offset = 0; run(loadStickers);}},
     h("option", {value:""}, "全部类别"),
-    categories.items.map(item => h("option", {value:item.name, selected:item.name === stickerCategory}, `${item.name}（${item.count}）`)));
+    categories.items.map(item => h("option", {value:item.name, selected:item.name === stickerCategory}, `${item.name || "未分类"}（${item.count ?? 0}）`)));
   const fileInput = h("input", {
     type: "file",
     accept: "image/png,image/jpeg,image/webp,image/gif",
@@ -1291,8 +1325,9 @@ async function renderStickers(seq, nextOffset) {
   });
   const importButton = h("button", {type:"button", class:"primary", onClick:() => fileInput.click()}, "导入");
   importButton.disabled = result.can_import === false;
-  importButton.title = result.import_reason || "";
-  const limitsButton = button("容量设置", () => showEditor("自动收集容量设置", [
+  const importReason = importButton.disabled && stickerCollection === "curated" && result.import_reason;
+  importButton.title = importReason || "";
+  const limitsButton = button("设置容量", () => showEditor("自动收集容量设置", [
     h("label", {class:"field"}, "每类表情包上限", h("input", {name:"sticker_per_category", type:"number", min:1, max:2000, required:true, value:config.settings.sticker_per_category})),
     h("label", {class:"field"}, "表情包总量上限", h("input", {name:"sticker_total", type:"number", min:1, max:10000, required:true, value:config.settings.sticker_total})),
   ], form => saveConfig({
@@ -1337,13 +1372,13 @@ async function renderStickers(seq, nextOffset) {
           }
         }, "danger")));
   });
-  $("#content").replaceChildren(
+  setContent(
     fileInput,
     h("div", {class:"bar-split"}, tabs,
-      h("small", {}, `精选 ${counts.curated} · 自动 ${counts.auto}`),
+      h("small", {}, `精选 ${counts.curated ?? 0} · 自动 ${counts.auto ?? 0}`),
       h("div", {class:"filter-bar"}, scopeSelect(false, loadStickers), select,
         stickerCollection === "curated" ? importButton : limitsButton)),
-    stickerCollection === "curated" && importButton.disabled ? h("p", {class:"warning"}, importButton.title) : null,
+    importReason && h("p", {class:"warning"}, importReason),
     items.length ? h("div", {class:"sticker-grid"}, items) : empty(stickerCollection === "curated"
       ? (importButton.disabled ? "精选库为空" : "精选库为空，可导入本地图片。") : "自动收集库为空"),
     pager(result.total, nextOffset));
@@ -1379,9 +1414,6 @@ async function renderRecords(seq, requestedOffset) {
     fetchPage(resource, filters, requestedOffset, seq),
     resource==="jobs" ? api("jobs/summary") : null]);
   if (seq !== navSeq) return;
-  const tabs = resource === "members" ? h("small", {}, "留空保存可清除常用称呼。") :
-    h("div",{class:"record-tabs"},[["events","运行事件"],["jobs","后台任务"],["messages","聊天记录"]].map(([key,title])=>
-    button(title,async()=>{recordType=key;offset=0;await loadRecords();},resource===key?"active":"",resource===key)));
   let headings, rows;
   if (resource==="events") {
     headings=["时间","类型","简短说明","详情"];
@@ -1389,20 +1421,23 @@ async function renderRecords(seq, requestedOffset) {
       formatEventDetails(item.details) || "—"]);
   } else if(resource==="messages") {
     headings=["时间","发送者","内容"];
-    rows=result.items.map(item=>[date(item.time),`${item.message.display_name || item.user_id} · ${item.user_id}`,
+    rows=result.items.map(item=>[date(item.time),[item.message.display_name, item.user_id].filter(Boolean).join(" · ") || "—",
       h("div",{},h("p",{class:"item-text"},item.message.text || "[图片或其他消息]"), item.recalled ? h("span",{class:"badge"},"已撤回") : null)]);
   } else if(resource==="members") {
     const allScopes = scopes.members === "all";
     const nameInputs = new Map();
-    headings=["用户标识","当前昵称",allScopes ? "常用称呼（同一用户 全部会话）" : "常用称呼（本会话）","昵称历史"];
+    headings=["用户标识","当前昵称",allScopes ? "常用称呼（全部会话）" : "常用称呼（本会话）","昵称历史"];
     rows=result.items.map(item=>[
       h("div",{},item.user_id,allScopes ? h("span",{class:"row-note"},formatScope(item.group_id)) : null),
       item.display_name || item.nickname || "—", memberNameEditor(item, allScopes, seq, nameInputs),
       (item.aliases || []).join("、") || "—"]);
+    setContent(memoryHeader(), h("small", {}, "留空保存可清除常用称呼。"),
+      table(headings, rows, "暂无成员", true), pager(result.total ?? rows.length, nextOffset));
+    return nextOffset;
   } else {
     headings=["时间 / 类型","状态","最近情况","操作"];
     rows=result.items.map(item=>[h("div",{},textLabel(item.kind),h("p",{class:"hint"},date(item.created_at))),item.kind==="delivery"&&item.state==="held"?"等待发送":textLabel(item.state),
-      h("div",{},formatError(item.last_error),h("p",{class:"hint"},`已领取 ${item.attempts} 次 · 失败 ${item.failed_rounds} 轮`
+      h("div",{},formatError(item.last_error),h("p",{class:"hint"},`已领取 ${item.attempts ?? 0} 次 · 失败 ${item.failed_rounds ?? 0} 轮`
         + (item.content_corrections ? ` · 内容复核 ${item.content_corrections} 轮` : "")),
         item.failure_history?.length ? h("details",{},h("summary",{},"查看处理明细"),
           h("ul",{},item.failure_history.map(note=>h("li",{},`${date(note.time)} · ${textLabel(note.stage)} · ${formatError(note.reason)}`)))) : null),
@@ -1423,9 +1458,13 @@ async function renderRecords(seq, requestedOffset) {
     h("div",{class:"popover-panel"},table(["故障原因","等待重试","已停止"],
       summary.items.map(item=>[item.category,item.retrying,item.stopped])))) : null;
   const totalCount = result.total ?? result.items.length;
-  const recordScope = ["messages", "members"].includes(resource) ? h("div", {class:"scope-inline"}, scopeSelect(false, loadRecords)) : null;
-  const topBar = h("div", {class:"bar-split bar-center"}, tabs, h("div", {class:"header-actions"}, recordScope, counts, ...jobControls));
-  $("#content").replaceChildren(topBar, table(headings, rows), pager(totalCount, nextOffset));
+  const recordScope = resource === "messages" ? h("div", {class:"scope-inline"}, scopeSelect(false, loadRecords)) : null;
+  const tabs = h("div", {class:"record-tabs"}, [["events","运行事件"], ["jobs","后台任务"], ["messages","聊天记录"]]
+    .map(([key,title]) => button(title, async () => {
+      recordType = key; offset = 0; await loadRecords();
+    }, "", resource === key)));
+  const topBar = h("div", {class:"bar-split"}, tabs, h("div", {class:"header-actions"}, recordScope, counts, ...jobControls));
+  setContent(topBar, table(headings, rows), pager(totalCount, nextOffset));
   return nextOffset;
 }
 const instantPages = new Set(["config", "runtime", "retrieval", "memory-settings"]);
@@ -1518,6 +1557,7 @@ async function navigate() {
   notify("");
   dirty = false;
   page = next;
+  if (activityPlugins[page]) $("#activity-group").open = true;
   offset = 0;
   $("#page-title").textContent = pages[page];
   $("#main").focus({preventScroll:true});
@@ -1530,7 +1570,8 @@ async function navigate() {
   const canInstant = config && status && (instantPages.has(page) || page.startsWith("activity-"));
   if (!canInstant || Date.now() - coreLoadedAt >= 8000) {
     setHeaderActions();
-    $("#content").replaceChildren(h("p", {class:"hint"}, "正在加载…"));
+    setContent(memoryViews.some(([id]) => id === page) && pageTabs(page, memoryViews),
+      h("p", {class:"hint"}, "正在加载…"));
   }
   await refresh({force: false});
 }
@@ -1578,7 +1619,7 @@ $("#collapse").addEventListener("click", () => {
   $("#collapse").setAttribute("aria-label", compact ? "展开侧栏" : "收起侧栏");
 });
 const navIcons = {overview:"home", chat:"chat", config:"settings", memories:"memory",
-  members:"members", plugins:"cube", activities:"connect", "memory-settings":"layers", records:"file"};
+  plugins:"cube", activities:"connect", "memory-settings":"layers", records:"file"};
 for (const link of document.querySelectorAll("#sidebar [data-page]")) {
   const title = link.textContent;
   link.title = title;

@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 
-def test_async_views_and_conversation_isolation():
+def run_web_ui_checks(checks):
     node = shutil.which("node")
     if not node:
         pytest.skip("Node.js is required for the vanilla JS regression test")
@@ -25,7 +25,8 @@ class Node {
   requestSubmit() { this.submit({preventDefault(){}}); }
   append(...values) {
     for (const child of values) if (child instanceof Node) child.parent = this;
-    this.children.push(...values);
+    // Match the DOM's conversion of non-Node arguments, including null.
+    this.children.push(...values.map(child => child instanceof Node ? child : String(child)));
   }
   *descendants() {
     for (const child of this.children) if (child instanceof Node) {
@@ -67,13 +68,15 @@ class FormData {}
 class FileReader {
   readAsDataURL(file) { this.result = file.data; this.onload(); }
 }
+const memoryLink = new Node();
+memoryLink.dataset.page = "memories";
 const document = {
   body: new Node(),
   querySelector(key) {
     if (!nodes.has(key)) nodes.set(key, new Node());
     return nodes.get(key);
   },
-  querySelectorAll: () => [],
+  querySelectorAll: selector => selector === "#sidebar nav a" ? [memoryLink] : [],
   createElement: () => new Node(),
   createElementNS: () => new Node(),
   createDocumentFragment: () => new Node(),
@@ -88,6 +91,40 @@ const settings = {group_ids:[], aliases:[], persona_name:"助手", active_poll_s
 let fetch = async url => response(url === "/api/config" ?
   {settings, memory_schema_version:2, revision:1} : {items:[], total:0});
 """
+    subprocess.run([node, "-"], input=harness + script.read_text(encoding="utf-8") + checks,
+                   encoding="utf-8", check=True, timeout=15)
+
+
+def test_stickers_omit_null_import_reason():
+    run_web_ui_checks(r"""
+(async () => {
+  await new Promise(resolve => setImmediate(resolve));
+  page = "stickers";
+  const content = $("#content");
+  const text = node => node instanceof Node ? node.children.map(text).join("") : node;
+  assert.equal(text(h("div", {}, [false, null, [undefined, 0]])), "0");
+  for (const collection of ["curated", "auto"]) {
+    stickerCollection = collection;
+    for (const can_import of [true, false]) {
+      for (const import_reason of [null, undefined, false]) {
+        fetch = async () => response({items:[], total:0, can_import, import_reason});
+        await renderStickers(navSeq, 0);
+        assert.match(text(content), /精选库自动收集/);
+        assert.doesNotMatch(text(content), /null|undefined|false/);
+        assert.ok(!content.querySelector(".warning"));
+        if (collection === "curated") {
+          const button = [...content.descendants()].find(n => n.children.includes("导入"));
+          assert.equal(button.title, "");
+          assert.equal(button.disabled, !can_import);
+        }
+      }
+    }
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });
+""")
+
+
+def test_async_views_and_conversation_isolation():
     checks = r"""
 (async () => {
   await new Promise(resolve => setImmediate(resolve));
@@ -114,6 +151,7 @@ let fetch = async url => response(url === "/api/config" ?
   await loadActivityNavigation(true);
   assert.equal($("#activity-nav").children.length, 0);
   assert.ok(!Object.hasOwn(pages, "activity-qq"));
+  assert.equal($("#activity-group").hidden, true);
   await loadOverview(navSeq);
   const overview = [...$("#content").descendants()];
   assert.ok(overview.some(node => node.href === "#chat"));
@@ -170,11 +208,8 @@ let fetch = async url => response(url === "/api/config" ?
     required_by:["skill:client"], can_uninstall:false});
   const controls = [...blocked.descendants()];
   const messages = controls.flatMap(n => n.children).filter(s => typeof s === "string").join(" ");
-  assert.match(messages, /skill:base >=1 · 不可用/);
-  assert.match(messages, /skill:extra · 可用/);
-  assert.match(messages, /audio.synthesize v1 · 可用 · skill:voice/);
-  assert.match(messages, /example.reply v2/);
   assert.match(messages, /受阻/);
+  assert.equal(controls.filter(node => node.className === "dependency-pill").length, 0);
   assert.match(messages, /请先卸载 skill:client/);
   assert.ok(controls.some(n => n.href === "#activity-qq"));
   assert.ok(controls.some(n => n.disabled && n.title.includes("skill:base")));
@@ -202,7 +237,15 @@ let fetch = async url => response(url === "/api/config" ?
   fetch = async () => response({items:[skill, capability]});
   await refresh({viewOnly:true});
   assert.ok(visibleLabels().includes("工具插件") && visibleLabels().includes("能力插件"));
-  assert.ok(visibleLabels().includes("reply.context"));
+  assert.ok(!visibleLabels().includes("reply.context"));
+  for (const [plugin_type, label] of [["tool","工具"], ["capability","能力"], ["activity","活动"]]) {
+    const card = pluginCard({...skill, plugin_type, page_id:"demo", background:true, status_message:null});
+    const badge = card.querySelector(".plugin-type");
+    assert.equal(badge["data-plugin-type"], plugin_type);
+    assert.ok(badge.children.includes(label));
+    assert.ok(!card.querySelector(".hint"));
+  }
+  assert.equal(pluginCard(skill).querySelector(".plugin-type")["data-plugin-type"], "tool");
 
   page = "chat";
   const transcript = [];
@@ -311,6 +354,24 @@ let fetch = async url => response(url === "/api/config" ?
       {key:"learning_sources", type:"textarea", label:"资料地址"},
       {key:"learning_segment_seconds", type:"number", label:"每段时长", bounds:[10,300]}
     ]}]};
+  fetch = async url => url === "/api/plugins"
+    ? response({items:[{...activity, installed:true}, learning, generic]}) : initialFetch(url);
+  await loadActivityNavigation(true);
+  const group = $("#activity-group");
+  assert.equal(group.hidden, false);
+  const links = $("#activity-nav").children;
+  assert.deepEqual(links.map(link => link.href), ["#activity-qq", "#activity-learning", "#activity-demo"]);
+  const paths = links.map(link => link.children[0].children[0].d);
+  assert.equal(new Set(paths).size, 3);
+  assert.ok(!paths.includes(icon("connect").children[0].d));
+  group.open = false;
+  await loadActivityNavigation(true);
+  assert.equal(group.open, false);
+  location.hash = "#activity-demo";
+  await navigate();
+  assert.ok(group.open);
+  assert.equal($("#page-title").textContent, "Demo");
+
   Object.assign(config.settings, {learning_sources:[], learning_segment_seconds:60, learning_enabled:false});
   fetch = async (url, options) => {
     if (url === "/api/plugins") return response({items:[learning]});
@@ -340,6 +401,21 @@ let fetch = async url => response(url === "/api/config" ?
   assert.ok(!Object.hasOwn(pages, "activity-demo"));
   assert.ok(!Object.hasOwn(pages, "activity-learning"));
   assert.equal($("#activity-nav").children.length, 0);
+  assert.ok(group.hidden);
+
+  location.hash = "#members";
+  await navigate();
+  assert.equal($("#page-title").textContent, "记忆");
+  assert.equal(memoryLink["aria-current"], "page");
+  assert.equal(control("成员称呼")["aria-current"], "page");
+  assert.ok(control("用户标识"));
+  assert.equal(control("记忆条目").href, "#memories");
+  location.hash = control("记忆条目").href;
+  await navigate();
+  assert.equal(control("记忆条目")["aria-current"], "page");
+  assert.equal(control("成员称呼").href, "#members");
+  assert.ok(!control("成员称呼")["aria-current"]);
+  assert.ok(memoryLink["aria-current"] && control("筛选"));
   page = "records";
   const urls = [];
   fetch = async url => {
@@ -623,8 +699,7 @@ let fetch = async url => response(url === "/api/config" ?
   assert.ok(sync.disabled);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
-    subprocess.run([node, "-"], input=harness + script.read_text(encoding="utf-8") + checks,
-                   encoding="utf-8", check=True, timeout=15)
+    run_web_ui_checks(checks)
 
 
 def test_static_navigation_only_exposes_core_pages():
@@ -632,14 +707,17 @@ def test_static_navigation_only_exposes_core_pages():
     html = (web / "index.html").read_text(encoding="utf-8")
     script = (web / "app.js").read_text(encoding="utf-8")
     assert re.findall(r'data-page="([^"]+)"', html) == [
-        "overview", "chat", "memories", "members", "records",
+        "overview", "chat", "memories", "records",
         "plugins", "activities", "config", "memory-settings",
     ]
     for group in ("工作台", "核心", "扩展", "系统"):
         assert f"<h2>{group}</h2>" in html
     assert 'href="#chat" data-page="chat"' in html
     assert not re.search(r'<(?:link|script|img) [^>]*(?:src|href)="(?:https?:)?//', html)
-    assert '<div id="activity-nav"></div>' in html
+    assert 'href="#members"' not in html
+    group = re.search(r'<details id="activity-group" open hidden>(.*?)</details>', html, re.DOTALL)
+    assert group and '<summary ' in group[1] and 'aria-controls="activity-nav"' in group[1]
+    assert '<div id="activity-nav"></div>' in group[1]
     assert '<div id="capability-nav"></div>' in html
     assert '#stickers' not in html
     assert "#activity-qq" not in html + script
@@ -648,7 +726,10 @@ def test_static_navigation_only_exposes_core_pages():
 
 def test_tablet_and_mobile_job_summary_stays_in_flow():
     css = (Path(__file__).parents[1] / "src/buwubot/web/app.css").read_text(encoding="utf-8")
-    assert "transition: all" not in css and "@import" not in css
+    assert "--canvas: #050507" in css and "--surface-inset: #040406" in css
+    assert "@import" not in css
+    for transition in re.findall(r"transition:\s*([^;]+);", css):
+        assert all(part.strip().split()[0] in {"transform", "opacity", "none"} for part in transition.split(","))
     assert "prefers-reduced-motion: reduce" in css and ":focus-visible" in css
     assert "@media (hover: hover) and (pointer: fine)" in css
     assert "transform: scale(0.97)" in css
