@@ -10,7 +10,7 @@ import uuid
 from collections.abc import Callable
 from contextvars import ContextVar
 
-from .channels import ChannelError, SendUncertain
+from .channels import ChannelError, ChannelRegistry, SendUncertain, builtin_channels
 from .config import Settings
 from .conversations import ConversationRef, MessageArchive
 from .initiative import initiative_valid
@@ -92,9 +92,11 @@ class JobQueue:
 
     def get(self, jid: str) -> dict | None:
         rows = self.store.rows("SELECT * FROM jobs WHERE id=?", (jid,))
-        if not rows:
-            return None
-        job = dict(rows[0])
+        return self._decode(rows[0]) if rows else None
+
+    @staticmethod
+    def _decode(row):
+        job = dict(row)
         job["payload"] = json.loads(job["payload"])
         job["claim_token"] = job["payload"].pop("claim_token", None)
         return job
@@ -119,24 +121,31 @@ class JobQueue:
         # Re-select under the write lock. Another worker may have claimed or promoted a job.
         with self.store.transaction() as db:
             order = "priority,source_time,created_at"
-            columns = "id"
+            columns = "id" if accept is None else "*"
             if prefer_fresh:
                 columns += (", (state='retry_wait' OR json_extract(payload,'$.last_failure') IS NOT NULL "
                             "OR (kind IN ('scan','memory') AND attempts>0)) AS replay")
                 order = "priority," + ("replay DESC," if recovery_turn else "replay,") + "source_time,created_at"
-            row = db.execute(f"SELECT {columns} FROM jobs WHERE {condition} ORDER BY {order} LIMIT 1", args).fetchone()
-            if not row:
-                return None
-            if accept is not None and not accept(self.get(row[0])):
+            query = f"SELECT {columns} FROM jobs WHERE {condition} ORDER BY {order}"
+            if accept is None:
+                row = db.execute(query + " LIMIT 1", args).fetchone()
+            else:
+                # A paused destination must not hide runnable jobs behind it.
+                candidates = db.execute(query, args)
+                try:
+                    row = next((candidate for candidate in candidates if accept(self._decode(candidate))), None)
+                finally:
+                    candidates.close()
+            if row is None:
                 return None
             if kinds == ['memory']:
-                self._merge_memory_batches(db, row[0], now)
+                self._merge_memory_batches(db, row["id"], now)
             db.execute("UPDATE jobs SET state='running',attempts=attempts+1,updated_at=?,"
                        "payload=json_set(CASE WHEN state='retry_wait' "
                        "THEN json_remove(payload,'$.gateway_wait_lane') ELSE payload END, "
                        "'$.claim_token',?) WHERE id=?",
-                       (now, uuid.uuid4().hex, row[0]))
-            job = self.get(row[0])
+                       (now, uuid.uuid4().hex, row["id"]))
+            job = self.get(row["id"])
             if job is None:
                 raise RuntimeError("claimed job disappeared before commit")
             if prefer_fresh:
@@ -357,13 +366,16 @@ class JobQueue:
 
 class Coordinator:
     def __init__(self, store: Store, qq, settings: Settings,
-                 *, allowed: Callable[[], bool] | None = None):
-        self.store, self.qq, self.settings = store, qq, settings
+                 *, allowed: Callable[[], bool] | None = None, channels: ChannelRegistry | None = None):
+        self.store, self.settings = store, settings
+        self.channels = channels if channels is not None else builtin_channels()
+        if qq is not None:
+            self.qq = qq
         self.queue = JobQueue(store)
         self.archive = MessageArchive(store)
         self.lock = asyncio.Lock()
         self.allowed = allowed or (lambda: True)
-        self.send_allowed = lambda key: self.allowed()
+        self.send_allowed = self._channel_ready
         self.draft_fingerprint: Callable[[], str] | None = None
         store.connection.executescript("""
             CREATE TABLE IF NOT EXISTS outgoing(
@@ -375,6 +387,24 @@ class Coordinator:
                 WHERE status='sent';
             CREATE INDEX IF NOT EXISTS outgoing_status ON outgoing(status);
         """)
+
+    @property
+    def qq(self):
+        """Legacy adapter injection for existing embedders."""
+        return self.channels.instance("qq")
+
+    @qq.setter
+    def qq(self, value):
+        self.channels.bind("qq", value)
+
+    def _channel_ready(self, key):
+        key = key or self.settings.group_id
+        if not key or not self.allowed():
+            return False
+        ref = ConversationRef.from_key(key)
+        channel = self.channels.resolve(ref)
+        return (channel is not None and getattr(channel, "connected", True)
+                and (ref.channel_id != "qq" or self.settings.qq_enabled))
 
     async def commit(self, operation: Callable, *, background: bool = False):
         async with self.lock:
@@ -565,13 +595,15 @@ class Coordinator:
             if greeting or job["kind"] == "greeting":
                 self.queue.finish(jid, "skipped_expired")
                 return
-            if (not self.settings.runtime_enabled or not self.allowed()
-                    or not self.send_allowed(job["payload"].get("group_id", self.settings.group_id))):
+            if not self.settings.runtime_enabled or not self.allowed():
                 self.queue.finish(jid, "pending")
                 return
             target = job["payload"].get("group_id") or self.settings.group_id
-            if not self.settings.qq_enabled and (not target or ConversationRef.from_key(target).channel_id == "qq"):
-                self.queue.defer(jid, "QQ 聊天已停用，等待重新启用", now=now, retry_after=300)
+            if not self.settings.allows_conversation(target):
+                self.queue.defer(jid, "会话未启用，不能发送", now=now, needs_attention=True)
+                return
+            if not self.send_allowed(target):
+                self.queue.finish(jid, "pending")
                 return
             if existing and existing["status"] in {"inflight", "uncertain"}:
                 await self._reconcile(existing)
@@ -629,17 +661,19 @@ class Coordinator:
                     return
                 if row and is_anchor:
                     reply_id = row["message_id"]
-            group = payload.get("group_id") or self.settings.group_id
-            if not self.settings.allows_conversation(group):
-                self.queue.defer(jid, "会话未启用，不能发送", now=now, needs_attention=True)
-                return
+            group = target
             if (job["kind"] in {"reply", "tool", "initiative", "delivery"} and self.draft_fingerprint
                     and payload.get("persona_hash") != self.draft_fingerprint()):
                 self.queue.finish(jid, "pending")
                 self.store.event("draft", "核心设定已更新，待发内容重新生成", {"job_id":jid})
                 return
-            # QQ sends a standalone video without a quote, even for a targeted reply.
-            if len(segments) == 1 and segments[0].get("type") == "video":
+            ref = ConversationRef.from_key(group)
+            channel = self.channels.resolve(ref)
+            if channel is None:
+                self.queue.finish(jid, "pending")
+                return
+            if (self.channels.supports(ref, "standalone_video") and len(segments) == 1
+                    and segments[0].get("type") == "video"):
                 reply_id = None
             with self.store.transaction() as db:
                 updated = db.execute(
@@ -654,7 +688,7 @@ class Coordinator:
                            "reply_id=excluded.reply_id,started_at=excluded.started_at,status='inflight'",
                            (jid, group, reply_id, json.dumps(segments, ensure_ascii=False), now))
             try:
-                result = await self.qq.send(group, segments, reply_id)
+                result = await channel.send(group, segments, reply_id)
             except SendUncertain:
                 with self.store.transaction() as db:
                     db.execute("UPDATE outgoing SET status='uncertain' WHERE job_id=?", (jid,))
@@ -684,9 +718,10 @@ class Coordinator:
                                  for s in segments if s.get("type") == "text").strip()
                 if text:
                     sources = payload.get("messages", [])
+                    identity = self.settings.bot_identity(outgoing["group_id"])
                     own = {"id":"outgoing:" + jid, "message_id":message_id,
-                           "group_id":outgoing["group_id"], "user_id":self.settings.self_id,
-                           "self_id":self.settings.self_id, "time":outgoing["started_at"],
+                           "group_id":outgoing["group_id"], "user_id":identity,
+                           "self_id":identity, "time":outgoing["started_at"],
                            "display_name":self.settings.persona_name,
                            "nickname":self.settings.persona_name, "text":text, "segments":segments}
                     self.queue.enqueue("memory", {"group_id":outgoing["group_id"],
@@ -709,21 +744,29 @@ class Coordinator:
         job = self.queue.get(outgoing["job_id"])
         if not job or delivery_terminal(job["state"]):
             return
-        if not self.send_allowed(outgoing["group_id"]):
-            return
         if not self.settings.allows_conversation(outgoing["group_id"]):
             self.queue.defer(outgoing["job_id"], "会话未启用，发送核对等待人工确认",
                              now=time.time(), needs_attention=True)
             return
+        if not self.send_allowed(outgoing["group_id"]):
+            return
+        channel = self.channels.resolve(ConversationRef.from_key(outgoing["group_id"]))
+        if channel is None:
+            return
+        if getattr(channel, "receipt_only", False):
+            # Local delivery is visible only after the receipt transaction commits.
+            self._sent(outgoing["job_id"], uuid.uuid4().hex, now=outgoing["started_at"])
+            return
         try:
-            records = await self.qq.history(outgoing["group_id"])
+            records = await channel.history(outgoing["group_id"])
         except ChannelError:
             records = []
         expected = json.loads(outgoing["segments"])
         matches = []
         for row in records:
             sender = str(row.get("user_id") or row.get("sender", {}).get("user_id", ""))
-            if sender != self.settings.self_id or row.get("time", 0) < outgoing["started_at"] - 5:
+            if (sender != self.settings.bot_identity(outgoing["group_id"])
+                    or row.get("time", 0) < outgoing["started_at"] - 5):
                 continue
             parts = row.get("message", [])
             if not isinstance(parts, list):

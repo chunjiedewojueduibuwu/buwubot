@@ -128,7 +128,8 @@ def test_embedding_toggle_persists_without_loading_a_model_in_setup(tmp_path):
         assert changed.status_code == 200
         assert client.get("/api/config").json()["settings"]["embedding_provider"] == "local"
         assert client.get("/api/status").json()["embedding_loaded"] is False
-        assert client.get("/api/tools").json()["items"][0]["enabled"] is False
+        assert client.get("/api/tools").json()["items"] == []
+        assert client.get("/api/plugins").json()["available_tools"] == []
 
 
 def test_management_routes_reject_external_host_and_serve_no_secret_to_html(tmp_path):

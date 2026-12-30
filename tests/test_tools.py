@@ -22,6 +22,7 @@ async def test_skill_registration_lifecycle_and_structured_result():
     assert calls == [{'query':'示例','request_id':'job-1','operation_id':'op-1'}]
     tools.disable('web_search')
     assert not tools.definitions()[-1]['enabled']
+    assert tools.definitions(enabled_only=True) == []
     assert (await tools.invoke('web_search', {}))['state'] == 'unavailable'
     assert len(calls) == 1
     tools.enable('web_search')
@@ -32,8 +33,8 @@ async def test_skill_registration_lifecycle_and_structured_result():
     assert '画图' not in (await tools.invoke('web_search', {}))['message']
 
 
-@pytest.mark.parametrize('name', ['../escape', 'bad name', '', 'image_generate'])
-def test_plugin_tool_name_cannot_replace_reserved_or_invalid_name(name):
+@pytest.mark.parametrize('name', ['../escape', 'bad name', '', '9invalid'])
+def test_invalid_plugin_tool_name_is_rejected(name):
     tools = ToolRegistry()
     async def handler(payload):
         return {'state':'succeeded','message':'ok'}
@@ -118,12 +119,20 @@ async def test_new_skill_schema_and_data_reach_primary_before_sending(tmp_path):
     store.close()
 
 
-async def test_drawing_is_explicitly_unavailable_and_does_not_create_work():
+async def test_drawing_names_are_available_only_when_registered():
     tools = ToolRegistry()
-    assert {item["name"] for item in tools.definitions()} == {"image_generate", "image_edit"}
-    assert all(not item["enabled"] for item in tools.definitions())
+    assert tools.definitions() == []
     result = await tools.invoke("image_generate", {"prompt": "一只猫"})
-    assert result == {"state": "unavailable", "message": "暂时还不会画图"}
+    assert result == await tools.invoke("missing", {})
+    assert result["state"] == "unavailable"
+
+    async def draw(payload):
+        return {"state": "succeeded", "message": payload["prompt"]}
+
+    for name in ("image_generate", "image_edit"):
+        tools.register(name, draw, description="插件提供的绘图工具", input_schema={"type": "object"})
+        assert (await tools.invoke(name, {"prompt": "一只猫"}))["message"] == "一只猫"
+    assert [item["name"] for item in tools.definitions()] == ["image_generate", "image_edit"]
 
 
 async def test_tool_contract_preserves_idempotency_and_checks_pending_and_assets():

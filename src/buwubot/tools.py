@@ -1,4 +1,4 @@
-"""Small tool registry; drawing remains intentionally disconnected in v1."""
+"""Registry of tools supplied by active integrations."""
 
 import asyncio
 import json
@@ -48,8 +48,8 @@ class ToolRegistry:
     def register(self, name: str, handler, *, description: str, input_schema: dict,
                  continuation=False, timeout: int = 30, interruptible: bool = True):
         if (not re.fullmatch(r'[a-z][a-z0-9_]{0,63}', name) or
-                name in {'image_generate', 'image_edit'} or name in self._registered or name in self.handlers):
-            raise ValueError('invalid, reserved or duplicate tool name')
+                name in self._registered or name in self.handlers):
+            raise ValueError('invalid or duplicate tool name')
         if (not callable(handler) or not isinstance(description, str) or not description.strip()
                 or len(description) > 1000 or not isinstance(input_schema, dict)
                 or input_schema.get('type') != 'object' or type(continuation) is not bool
@@ -77,15 +77,10 @@ class ToolRegistry:
         self._timeouts.pop(name, None)
         self._interruptible.pop(name, None)
 
-    def definitions(self) -> list[dict]:
-        builtins = [
-            {"name": name, "description": description, "enabled": name in self.handlers,
-             "input": {"prompt": "string", "reference_images": "optional array of asset hashes"}}
-            for name, description in [("image_generate", "根据文字生成图片"),
-                                       ("image_edit", "按文字要求编辑参考图片")]
-        ]
-        return builtins + [deepcopy(spec) | {'enabled':spec['name'] in self.handlers}
-                           for spec, _ in tuple(self._registered.values())]
+    def definitions(self, *, enabled_only=False) -> list[dict]:
+        return [deepcopy(spec) | {'enabled': name in self.handlers}
+                for name, (spec, _) in tuple(self._registered.items())
+                if not enabled_only or name in self.handlers]
 
     def continues(self, name):
         return bool(name in self._registered and self._registered[name][0]['continuation'])
@@ -124,8 +119,7 @@ class ToolRegistry:
                      operation_id: str = "") -> dict:
         handler = self.handlers.get(name)
         if handler is None:
-            return {"state": "unavailable", "message": "暂时还不会画图" if name in
-                    {'image_generate', 'image_edit'} else "该技能尚未启用或已移除"}
+            return {"state": "unavailable", "message": "该技能尚未启用或已移除"}
         timeout = self._timeouts.get(name, 30)
         async with asyncio.timeout(timeout):
             result = await handler(payload | {"request_id":request_id, "operation_id":operation_id})

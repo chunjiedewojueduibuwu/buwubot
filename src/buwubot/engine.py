@@ -12,6 +12,7 @@ from contextlib import suppress
 from copy import copy
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import cached_property
 from itertools import groupby
 from pathlib import Path
 from urllib.parse import urlparse
@@ -20,7 +21,7 @@ import httpx
 import psutil
 from pydantic import ValidationError
 
-from .channels import ChannelError, ChannelRegistry, SendUncertain, builtin_channels
+from .channels import ChannelError, ChannelRegistry, ImageMissing, SendUncertain
 from .chat_prompts import (
     MOOD_SIGNAL_PROMPT,
     PLAN_PROMPT,
@@ -28,11 +29,13 @@ from .chat_prompts import (
     REPLY_STYLE_TASKS,
     TOOL_REPLY_PROMPT,
 )
+from .config import WEB_CHAT
 from .consolidation import ConsolidationPlan, InsufficientMemoryEvidence, MemoryConsolidation
 from .conversations import (
     ConversationRef,
     Message,
     RecallEvent,
+    image_segments,
     later_chat_context,
     message_context,
     reply_context,
@@ -61,17 +64,14 @@ from .models import (
     retry_after_seconds,
 )
 from .mood import DEEP_FEELING_MIN_INTENSITY, DEEP_FEELING_MIN_SIGNIFICANCE, ChatMood
-from .qq import QQ_MEDIA_DOMAINS, QQImageMissing
-from .qq_forward import FORWARD_VERSION, image_segments, read_forward
-from .qq_operations import DESCRIPTION as QQ_OPERATION_DESCRIPTION
-from .qq_operations import SCHEMA as QQ_OPERATION_SCHEMA
-from .qq_operations import QQOperations
-from .qq_recovery import SnowLumaRecovery
 from .replies import reply_batches
 from .schedule import SHANGHAI, Schedule
 from .sticker_classification import ADOPTION_PROMPT, StickerAssessment, adoption_actions, classify
 from .sticker_classification import POLICY_VERSION as STICKER_POLICY_VERSION
 from .store import Conflict
+from .web_chat import LocalWebChannel
+
+CHANNEL_JOBS = frozenset({"scan", "reply", "tool", "delivery", "image", "forward", "forward-images", "sticker"})
 
 CONSOLIDATION_CHECK_SECONDS = 15 * 60
 CHAT_BATCH_SIZE = 100
@@ -114,6 +114,7 @@ def _physical_batches(batches: list[list[dict]]) -> list[list[dict]]:
 
 
 def _image_download_route(segment):
+    from .qq import QQ_MEDIA_DOMAINS
     host = urlparse(segment.get('data', {}).get('url') or '').hostname or ''
     return next((domain for domain in QQ_MEDIA_DOMAINS if host == domain or host.endswith('.' + domain)),
                 'qq-file')
@@ -152,8 +153,14 @@ class BotEngine:
         self.activity_plugins = activity_plugins
         self.coordinator.draft_fingerprint = self.draft_fingerprint
         self.directory = Path(data_dir)
-        self._qq_recovery = SnowLumaRecovery(self.directory)
-        self.channels = channels if channels is not None else builtin_channels()
+        self.channels = channels if channels is not None else coordinator.channels
+        self.web = LocalWebChannel()
+        self.channels.bind("web", self.web)
+        # Older embedding clients inject their transport directly into Coordinator.
+        self._injected_qq = coordinator.qq is not None and activity_plugins is None
+        if self._injected_qq and self.channels is not coordinator.channels:
+            self.channels.bind("qq", coordinator.qq)
+        coordinator.channels = self.channels
         self.settings, self.revision = store.settings()
         self._configured_self_id = self.settings.self_id
         self.clock = clock or (lambda: datetime.now(SHANGHAI))
@@ -164,7 +171,7 @@ class BotEngine:
         self.queue = coordinator.queue
         self.configuration_changed = asyncio.Event()
         self._configuration_applied = asyncio.Event()
-        self.qq = None
+        self.qq = self.channels.instance("qq")
         self.models = None
         self.index = None
         self.learning = None
@@ -196,44 +203,96 @@ class BotEngine:
         self.coordinator.allowed = self.allowed
         self.coordinator.send_allowed = self._send_allowed
         self.coordinator.optional_send_allowed = self.owner_initiative_allowed
-        self.tools.register('qq_operation', QQOperations(store, coordinator, media,
-            lambda: self.qq, lambda: self.settings, allowed=self._qq_send_allowed),
-            description=QQ_OPERATION_DESCRIPTION, input_schema=QQ_OPERATION_SCHEMA)
-        if not (self.settings.qq_enabled and self.activity_installed("qq")):
-            self.tools.disable('qq_operation')
+        self._qq_tool_bound = False
+        self._sync_channel_tools()
+
+    @cached_property
+    def _qq_recovery(self):
+        from .qq_recovery import SnowLumaRecovery
+        return SnowLumaRecovery(self.directory)
+
+    def _sync_channel_tools(self):
+        enabled = self.qq is not None and self.settings.qq_enabled and self.activity_installed("qq")
+        if enabled and not self._qq_tool_bound:
+            from .qq_operations import DESCRIPTION, SCHEMA, QQOperations
+            self.tools.register("qq_operation", QQOperations(
+                self.store, self.coordinator, self.media, lambda: self.qq, lambda: self.settings,
+                allowed=self._qq_send_allowed), description=DESCRIPTION, input_schema=SCHEMA)
+            self._qq_tool_bound = True
+        elif not enabled and self._qq_tool_bound:
+            self.tools.unregister("qq_operation")
+            self._qq_tool_bound = False
+
+    def _tool_allowed(self, name, key):
+        return name != "qq_operation" or ConversationRef.from_key(key).channel_id == "qq"
+
+    def _chat_tools(self, key):
+        return [item for item in self.tools.definitions(enabled_only=True)
+                if self._tool_allowed(item["name"], key)]
 
     def activity_installed(self, channel_id: str) -> bool:
-        return True if self.activity_plugins is None else self.activity_plugins.is_installed(channel_id)
+        if self.activity_plugins is None:
+            return channel_id == "qq" and self._injected_qq
+        return channel_id in self.channels.names and self.activity_plugins.is_installed(channel_id)
+
+    def runtime_allowed(self) -> bool:
+        return (not self._stopping and not self.configuration_changed.is_set()
+                and self.settings.core_ready and self.settings.runtime_enabled and self.schedule_allowed())
 
     def allowed(self) -> bool:
-        return (not self._stopping and not self.configuration_changed.is_set()
-                and self.settings.ready and self.settings.runtime_enabled and self.schedule_allowed())
+        return self.runtime_allowed()
 
     def schedule_allowed(self) -> bool:
         return Schedule(self.settings).evaluate(self.clock(), self.boot_time).allowed
 
     def qq_allowed(self) -> bool:
-        return self.allowed() and self.settings.qq_enabled and self.activity_installed("qq")
+        return (self.allowed() and self.settings.ready and self.settings.qq_enabled
+                and self.qq is not None and self.activity_installed("qq"))
 
     def _qq_send_allowed(self) -> bool:
-        if not self.qq_allowed() or self._qq_attention or self.qq is None:
+        if not self.qq_allowed() or self._qq_attention or not getattr(self.qq, "connected", True):
             return False
         if self._qq_verified_adapter is None:
             # Standalone adapters may be used without starting the receive loop.
             return not self._qq_verification_required
-        return self._qq_verified_adapter is self.qq and getattr(self.qq, "connected", True)
+        return self._qq_verified_adapter is self.qq
 
     def _send_allowed(self, key) -> bool:
-        if key and ConversationRef.from_key(key).channel_id != "qq":
-            return self.allowed()
-        return self.coordinator.qq is self.qq and self._qq_send_allowed()
+        key = key or self.settings.group_id
+        if not self.channel_allowed(key):
+            return False
+        ref = ConversationRef.from_key(key)
+        adapter = self.coordinator.channels.resolve(ref)
+        if ref.channel_id == "qq":
+            return adapter is self.qq and self._qq_send_allowed()
+        return bool(adapter and adapter.connected)
+
+    def local_chat_allowed(self) -> bool:
+        return self._send_allowed(WEB_CHAT)
 
     def channel_allowed(self, key) -> bool:
-        is_qq = not key or ConversationRef.from_key(key).channel_id == "qq"
-        return self.allowed() and (not is_qq or (self.settings.qq_enabled and self.activity_installed("qq")))
+        if not self.allowed() or not key or not self.settings.allows_conversation(key):
+            return False
+        ref = ConversationRef.from_key(key)
+        if ref.channel_id == "qq":
+            return self.qq_allowed()
+        return self.channels.resolve(ref) is not None
+
+    def _job_allowed(self, job):
+        return job["kind"] not in CHANNEL_JOBS or self._send_allowed(job["payload"].get("group_id"))
+
+    def _foreground_busy(self, now):
+        # A parked reply must not keep idle work paused indefinitely.
+        rows = self.store.rows("""
+            SELECT DISTINCT kind, state='running' AS running, json_extract(payload,'$.group_id') AS target
+            FROM jobs WHERE priority<3 AND
+                (state='running' OR (state IN ('pending','retry_wait') AND next_attempt<=?))
+        """, (now,))
+        return any(row["running"] or row["kind"] not in CHANNEL_JOBS
+                   or self._send_allowed(row["target"]) for row in rows)
 
     def status(self) -> dict:
-        ready = self.settings.ready
+        ready = self.settings.core_ready
         emb = self.index.status if self.index else {"state": "disabled", "loaded": False}
         return {"mode": ("setup" if not ready else "paused" if not self.settings.runtime_enabled else "night_pause" if not self.schedule_allowed() else
                          "active" if self.clock().timestamp() - self.store.get_state("last_spoke", 0)
@@ -256,16 +315,14 @@ class BotEngine:
                 and {'video_read','video_discover'} <= self.tools.handlers.keys()
                 and now - self.store.get_state("last_spoke", 0) >= self.settings.inactive_after_seconds
                 and getattr(self.models, "status", "available") not in {"unavailable", "needs_attention"}
-                and not self.store.rows("SELECT id FROM jobs WHERE priority<3 AND "
-                    "(state='running' OR (state IN ('pending','retry_wait') AND next_attempt<=?)) LIMIT 1", (now,)))
+                and not self._foreground_busy(now))
 
     def consolidation_allowed(self) -> bool:
         now = self.clock().timestamp()
         return (self.allowed()
                 and now - self.store.get_state('last_spoke', 0) >= self.settings.inactive_after_seconds
                 and getattr(self.models, 'status', 'available') not in {'unavailable', 'needs_attention'}
-                and not self.store.rows("SELECT id FROM jobs WHERE priority<3 AND "
-                    "(state='running' OR (state IN ('pending','retry_wait') AND next_attempt<=?)) LIMIT 1", (now,)))
+                and not self._foreground_busy(now))
 
     def pause_consolidation(self):
         if self._consolidation_phase:
@@ -361,6 +418,8 @@ class BotEngine:
                 self._reader = None
             if self.qq:
                 await self.qq.close()
+                self.channels.bind("qq", None)
+                self.qq = None
         elif not settings.self_id:
             # The receive loop may have learned the account ID from login_info.
             settings.self_id = self.settings.self_id
@@ -369,15 +428,15 @@ class BotEngine:
         self.memory.archive.tag_self_replies(self.settings)
         self.settings, self.revision = settings, revision
         self._scope_services.clear()
-        if not reuse_qq:
-            self.qq = self.channels.create("qq", self.settings)
+        self.channels.bind("web", self.web)
+        self.coordinator.channels = self.channels
+        if (not reuse_qq and settings.qq_enabled and "qq" in self.channels.names
+                and self.activity_installed("qq")):
+            self.qq = self.channels.activate("qq", settings)
         elif hasattr(self.qq, 'settings'):
             self.qq.settings = self.settings
         self._image_download_lanes.clear()
-        if self.settings.qq_enabled and self.activity_installed("qq"):
-            self.tools.enable('qq_operation')
-        else:
-            self.tools.disable('qq_operation')
+        self._sync_channel_tools()
         self.models = HealthModelClient(ModelClient(self.settings, allowed=self.allowed,
             core_memory=self.memory.core_model_context,before_primary=self.pause_sticker_adoption),
             on_recovered=self._resume_gateway_lane)
@@ -563,8 +622,18 @@ class BotEngine:
             await self.learning.close()
         if self.models:
             await self.models.close()
-        if self.qq:
-            await self.qq.close()
+        for name in self.channels.active_channels():
+            await self.channels.deactivate(name)
+        self.qq = None
+        self._sync_channel_tools()
+
+    def submit_local(self, text: str) -> Message:
+        """Called under the coordinator lock with the inbox transaction open."""
+        message = self.ingest(self.web.incoming(text, self.clock().timestamp()))
+        if message is None:
+            raise WorkPaused("本地聊天暂不可用")
+        self._enqueue_conversation(WEB_CHAT)
+        return message
 
     def ingest(self, event: dict | Message | RecallEvent, *, historical: bool = False) -> Message | None:
         if not self.allowed():
@@ -575,12 +644,12 @@ class BotEngine:
             event = self.channels.normalize("qq", event, self.settings)
         if isinstance(event, (Message, RecallEvent)):
             key = event.group_id if isinstance(event, Message) else event.conversation_id
-            if ConversationRef.from_key(key).channel_id == "qq" and not self.qq_allowed():
+            if not self.channel_allowed(key):
                 return None
         message = self.memory.archive.accept(event, self.settings)
         if message:
-            if (not message.recalled and message.user_id != self.settings.self_id
-                    and self.skill_plugins is not None):
+            if (message.group_id != WEB_CHAT and not message.recalled
+                    and message.user_id != message.self_id and self.skill_plugins is not None):
                 match = self.skill_plugins.match_command(message.text)
                 if match is not None:
                     self._direct_handled_ids.add(message.id)
@@ -712,19 +781,19 @@ class BotEngine:
                 try:
                     private_key = ConversationRef('private', message.user_id).storage_key
                     if not await can_send(private_key):
-                        await report_error('未开启与你的私聊，无法发送暗骰结果。')
+                        await report_error('未开启与你的私聊，无法发送私密结果。')
                         return
                     private_id = await adapter.send(private_key, [
                         {'type': 'text', 'data': {'text': result['private_reply']}},
                     ])
                     if not private_id:
-                        await report_error('未能确认暗骰结果是否已通过私聊送达。')
+                        await report_error('未能确认私密结果是否已通过私聊送达。')
                         return
                 except SendUncertain:
-                    await report_error('未能确认暗骰结果是否已通过私聊送达，请先查看私聊再决定是否重掷。')
+                    await report_error('未能确认私密结果是否已通过私聊送达，请先查看私聊再决定是否重试。')
                     return
                 except (ChannelError, httpx.HTTPError, ValueError, OSError):
-                    await report_error('暗骰结果私聊发送失败，请检查私聊设置。')
+                    await report_error('私密结果发送失败，请检查私聊设置。')
                     return
                 if not await can_send(message.group_id):
                     return
@@ -798,8 +867,10 @@ class BotEngine:
             self.store.set_state('chat_queue_priorities_v2', True)
 
     def _enqueue_forward(self, message, priority=BACKGROUND_PRIORITY):
-        if ((message.forwarded or {}).get('version') != FORWARD_VERSION
-                and any(part.get('type') == 'forward' for part in message.segments)):
+        if not any(part.get('type') == 'forward' for part in message.segments):
+            return None
+        from .qq_forward import FORWARD_VERSION
+        if (message.forwarded or {}).get('version') != FORWARD_VERSION:
             jid = self.queue.enqueue('forward', {'group_id':message.group_id,'source_id':message.id,
                 'replan_guard_epoch':min(self.memory.epoch(),(message.forwarded or {}).get('receipt_epoch',self.memory.epoch()))},
                 dedupe_key=f'forward:{FORWARD_VERSION}:'+message.id,
@@ -810,6 +881,7 @@ class BotEngine:
         return None
 
     async def _forward_job(self, job, memory):
+        from .qq_forward import FORWARD_VERSION, read_forward
         payload = job['payload']
         message = memory.archive.get(payload['source_id'])
         if message is None or message.recalled or message.group_id != payload['group_id']:
@@ -818,7 +890,8 @@ class BotEngine:
         if (message.forwarded or {}).get('version') != FORWARD_VERSION:
             cache = payload.setdefault('checkpoint', {})
             async def fetch(identifier):
-                return await self._tool_phase(self.qq.forwarded(message.group_id,identifier),message.group_id)
+                channel = self.channels.resolve(ConversationRef.from_key(message.group_id))
+                return await self._tool_phase(channel.forwarded(message.group_id,identifier),message.group_id)
             material = await read_forward(message,fetch,cache=cache,
                 checkpoint=lambda:self.queue.payload(job['id'],payload),
                 allowed=lambda:self.channel_allowed(message.group_id))
@@ -929,7 +1002,7 @@ class BotEngine:
                 asset=self.media.cached_asset(downloads.get(position) or saved.get('asset_hash'))
                 try:
                     if not asset:
-                        asset = await self._acquire_image(segment, foreground=job['priority'] == HELP_PRIORITY)
+                        asset = await self._acquire_image(segment, key=message.group_id, foreground=job['priority'] == HELP_PRIORITY)
                         downloads[position] = asset['hash']
                         self.queue.payload(job['id'], payload)
                 except (ValueError,FileNotFoundError):
@@ -1148,7 +1221,7 @@ class BotEngine:
         return [self.memory.archive._decode(row) for row in rows],next_cursor
 
     async def plan_pending(self):
-        if not self.qq_allowed():
+        if not self.allowed():
             return
         now = self.clock().timestamp()
         active = now - self.store.get_state("last_spoke", 0) < self.settings.inactive_after_seconds
@@ -1159,8 +1232,9 @@ class BotEngine:
         if not self._force_scan and now - self._last_scan < interval:
             return
         self._force_scan = False
-        for key in self.settings.conversation_keys:
-            self._enqueue_conversation(key)
+        for key in self.settings.chat_keys:
+            if self.channel_allowed(key):
+                self._enqueue_conversation(key)
         self._last_scan = now
 
     def _is_chat_model(self, model):
@@ -1170,7 +1244,7 @@ class BotEngine:
         if (ConversationRef.from_key(message.group_id).kind == 'private'
                 or message.called):
             return True
-        if any(q.user_id == self.settings.self_id for q in
+        if any(q.user_id == memory.settings.self_id for q in
                memory.archive.quoted([message], limit=1, settings=memory.settings)):
             return True
         return any(self.store.rows("SELECT 1 FROM outgoing WHERE group_id=? AND qq_message_id=? "
@@ -1215,7 +1289,7 @@ class BotEngine:
         ambient = []
 
         def route(message):
-            if message.recalled or message.user_id == self.settings.self_id:
+            if message.recalled or message.user_id == memory.settings.self_id:
                 return None
             # The forward worker schedules its source once the material is available.
             if not forwarded and any(p.get('type') == 'forward' for p in message.segments):
@@ -1306,7 +1380,7 @@ class BotEngine:
             AND state IN ('pending','retry_wait','running','needs_attention')
             AND json_extract(payload,'$.persona_id')=?
         """, (self.settings.persona_id,))}
-        for key in self.settings.conversation_keys:
+        for key in self.settings.chat_keys:
             if key in active:
                 continue
             memory, _ = self.services_for(key)
@@ -1568,20 +1642,16 @@ class BotEngine:
         if not self.allowed():
             raise WorkPaused("本体暂停，任务保留至恢复后处理")
         key = payload.get("group_id", self.settings.group_id)
-        is_qq = not key or ConversationRef.from_key(key).channel_id == "qq"
-        if is_qq and not self.settings.qq_enabled and job["kind"] in {"scan", "reply", "tool", "forward", "forward-images", "sticker", "greeting"}:
+        if not self._job_allowed(job):
             if job["state"] in {"pending", "running", "retry_wait", "needs_attention"}:
-                self.queue.defer(jid, "QQ 聊天已停用，等待重新启用", now=self.clock().timestamp(),
+                self.queue.defer(jid, "目标会话暂不可用，等待恢复", now=self.clock().timestamp(),
                                  retry_after=300, count_failure=False)
             return
-        if not self.channel_allowed(key) and job["kind"] in {"scan", "reply", "tool", "forward", "forward-images", "sticker"}:
-            raise WorkPaused("QQ 当前暂停收发，任务保留至恢复后处理")
         if job["kind"] == "learning":
             await self.learning.step(payload["item_id"], job_id=jid)
             return
         if self.learning and job["kind"] != "context":
             self.learning.pause("先处理聊天与后台记忆")
-        key = payload.get("group_id", self.settings.group_id)
         if not self.settings.allows_conversation(key):
             self.queue.defer(jid, "任务属于未启用的会话，请核对配置", now=self.clock().timestamp(),
                              needs_attention=True)
@@ -1716,7 +1786,8 @@ class BotEngine:
             "reply_destination": group_id, "current_mood": mood, **optional,
             "owner_group_activity": owner_group_activity(self.store, self.settings, now.timestamp())
                 if group_id == 'private:' + self.settings.owner_id else None,
-            "stickers": stickers.select_for_reply(query_text=sticker_query, limit=40, curated_weight=0.6),
+            "stickers": [] if group_id == WEB_CHAT else stickers.select_for_reply(
+                query_text=sticker_query, limit=40, curated_weight=0.6),
         }
 
     async def _reply(self, job, memory=None, stickers=None):
@@ -1734,7 +1805,7 @@ class BotEngine:
         already_sent = self.coordinator.response_history(job['id'])
         persona_hash = self.draft_fingerprint(self.settings)
         if "segments" not in payload or payload.get("persona_hash") != persona_hash:
-            ambient_order = memory.archive.incoming_order(memory.settings.group_id, self.settings.self_id)
+            ambient_order = memory.archive.incoming_order(memory.settings.group_id, memory.settings.self_id)
             messages = self._forward_sources_ready([Message(**raw) for raw in payload["messages"]],
                                                    memory, job['priority'])
             payload['messages'] = [vars(message) for message in messages]
@@ -1802,7 +1873,7 @@ class BotEngine:
                             asset = asset or self.media.cached_asset(image_assets.get(f'{message.id}:{position}'))
                             if not asset:
                                 asset = self._sent_image_asset(message, segment) or await self._acquire_image(
-                                    segment, foreground=True)
+                                    segment, key=message.group_id, foreground=True)
                                 image_assets[f'{message.id}:{position}'] = asset['hash']
                                 self.queue.payload(job['id'], payload)
                         except (ValueError, FileNotFoundError, ImageDownloadDeferred, httpx.HTTPStatusError) as exc:
@@ -1869,14 +1940,14 @@ class BotEngine:
                     "reply_style":style,
                     "already_sent_for_request":already_sent,
                     "image_analyses":image_analyses,"image_coverage":image_coverage,
-                    "tools": self.tools.definitions()}, ensure_ascii=False)}]},
+                    "tools": self._chat_tools(memory.settings.group_id)}, ensure_ascii=False)}]},
             ], json_mode=True, max_tokens=1500 if style=='casual' else 3000, reply_style=style)
             if not isinstance(result.data, dict):
                 reason = '聊天回复必须是包含 text 或 messages 的 JSON 对象'
                 remember_rejection(reason)
                 raise TypeError(reason)
             if (payload.get('ambient_participation') and not already_sent
-                    and memory.archive.incoming_order(memory.settings.group_id, self.settings.self_id) != ambient_order):
+                    and memory.archive.incoming_order(memory.settings.group_id, memory.settings.self_id) != ambient_order):
                 self.coordinator.discard_ambient_draft(job['id'], payload,
                                                        ready_at=self.clock().timestamp() + 2)
                 return
@@ -1892,7 +1963,7 @@ class BotEngine:
                 return
             if result.data.get("tool"):
                 name = str(result.data["tool"])
-                if name in self.tools.handlers:
+                if name in self.tools.handlers and self._tool_allowed(name, memory.settings.group_id):
                     arguments = result.data.get("tool_args", {})
                     if not isinstance(arguments, dict):
                         remember_rejection('tool_args 必须是 JSON 对象；无需调用工具时省略 tool')
@@ -1919,8 +1990,7 @@ class BotEngine:
                             priority=job["priority"], source_time=job["source_time"])
                         self.queue.finish(job["id"])
                     return
-                tool = await self.tools.invoke(name, {})
-                response_data = {'text':tool['message']}
+                response_data = {"text": "该技能尚未启用或已移除"}
             try:
                 batches = _physical_batches(reply_batches(
                     response_data, context["stickers"], self.media, allow_empty=bool(already_sent)))
@@ -2048,6 +2118,10 @@ class BotEngine:
         if style not in ('auto','casual','help','deliverable'):
             raise ValueError('invalid reply style')
         key = payload.get('group_id', self.settings.group_id)
+        if not self._tool_allowed(payload.get("tool_name", ""), key):
+            self.queue.defer(job["id"], "当前会话不支持该工具", now=self.clock().timestamp(),
+                             needs_attention=True)
+            return
         if payload["persona_id"] != self.settings.persona_id:
             self.queue.defer(job["id"], "工具结果等待原人格恢复", now=self.clock().timestamp(), retry_after=300,
                              count_failure=False)
@@ -2164,7 +2238,7 @@ class BotEngine:
                 {"role":"user", "content":json.dumps({
                     **context, "image_analyses":payload.get('image_analyses', []),
                     "already_sent_for_request":sent, "context_memory":memory.context_memory(now=self.clock().timestamp()),
-                    "tools":self.tools.definitions(),"reply_style":style,"reply_purpose":payload.get('reply_purpose',''),
+                    "tools":self._chat_tools(key),"reply_style":style,"reply_purpose":payload.get('reply_purpose',''),
                     "tool_history":history_context,
                     "tool_history_omitted":len(history)-len(history_context),
                     "result":result,"sequence_notes":payload.get('sequence_notes',''),
@@ -2196,6 +2270,8 @@ class BotEngine:
                     if persona_hash != self.draft_fingerprint():
                         raise WorkPaused('核心设定已变化，保留资料重新决定后续工具')
                     raise ValueError('follow-up requires an unambiguous chat-model decision')
+                if not self._tool_allowed(decision['tool'], key):
+                    raise ValueError('当前会话不支持该工具')
                 arguments = self.tools.validate_call(decision['tool'],decision.get('tool_args',{}))
                 record = {field:payload[field] for field in TOOL_STEP_FIELDS if field in payload}
                 digest = lambda name,args:hashlib.sha256(json.dumps([name,args],sort_keys=True,allow_nan=False).encode()).hexdigest()
@@ -2218,6 +2294,9 @@ class BotEngine:
             text = decision.get("text", "")
             if not isinstance(text, str) or not text.strip():
                 raise ValueError("tool reply requires chat text")
+            if key == WEB_CHAT and attachments:
+                text = text.strip() + "\n（本地聊天仅支持文字，未发送附件。）"
+                attachments = []
             batches = _physical_batches([[{"type": "text", "data": {"text": text.strip()}},
                                           *attachments]])
             payload["segments"] = batches[0]
@@ -2680,8 +2759,12 @@ class BotEngine:
             db.executemany("UPDATE jobs SET next_attempt=? WHERE id=?", ready)
             return len(ready)
 
-    async def _acquire_image(self, segment, *, foreground=False):
-        path = _image_download_route(segment)
+    async def _acquire_image(self, segment, *, key=None, foreground=False):
+        ref = ConversationRef.from_key(key or self.settings.group_id)
+        channel = self.channels.resolve(ref)
+        if channel is None or (ref.channel_id != "qq" and not hasattr(channel, "fetch_image")):
+            raise ImageMissing("此会话不支持图片下载")
+        path = _image_download_route(segment) if ref.channel_id == "qq" else ref.channel_id
         lane = self._image_download_lanes.setdefault(path, ImageDownloadLane())
         now = self.clock().timestamp()
         probing = lane.failures >= 2
@@ -2692,7 +2775,7 @@ class BotEngine:
             lane.probing = True
             lane.foreground_used |= now < lane.retry_at
         try:
-            asset = await self.media.acquire(segment, self.qq)
+            asset = await self.media.acquire(segment, channel)
         except (httpx.TransportError, httpx.HTTPStatusError) as exc:
             after = 0
             if isinstance(exc, httpx.HTTPStatusError):
@@ -2732,8 +2815,8 @@ class BotEngine:
         message = Message(**payload["message"])
         asset = self.media.cached_asset(payload.get('asset_hash'))
         try:
-            asset = asset or await self._acquire_image(payload["segment"])
-        except QQImageMissing as exc:
+            asset = asset or await self._acquire_image(payload["segment"], key=message.group_id)
+        except ImageMissing as exc:
             record_failure(payload, 'qq_image_download', str(exc), self.clock().timestamp())
             with self.store.transaction():
                 self.queue.payload(job['id'], payload)
@@ -2858,7 +2941,7 @@ class BotEngine:
                         self._reader = asyncio.create_task(self._receive())
                     await self.plan_pending()
                     self.enqueue_owner_initiative()
-                    if self.qq_allowed() and self.qq.connected and time.time() - self._last_reconcile >= 15:
+                    if time.time() - self._last_reconcile >= 15:
                         await self.coordinator.recover(reset_running=False)
                         self._last_reconcile = time.time()
                     if self.consolidation_allowed() and self.clock().timestamp() - self._last_consolidate >= CONSOLIDATION_CHECK_SECONDS:
@@ -2992,13 +3075,11 @@ class BotEngine:
         async def iteration():
             nonlocal fresh_streak, active_claim
             changed = self.queue.changed
-            if (not self.settings.ready or not self.settings.runtime_enabled
+            if (not self.settings.core_ready or not self.settings.runtime_enabled
                 or self.configuration_changed.is_set()):
                 permitted=[]
             else:
                 permitted=list(kinds) if self.allowed() else []
-                if not self._qq_send_allowed():
-                    permitted=[kind for kind in permitted if kind not in {"scan", "reply", "tool", "forward", "forward-images", "sticker"}]
                 if "learning" in permitted and not self.learning_allowed():
                     permitted = [kind for kind in permitted if kind != "learning"]
                 if 'consolidate' in permitted and not self.consolidation_allowed():
@@ -3009,6 +3090,7 @@ class BotEngine:
             now = self.clock().timestamp()
             if permitted:
                 job = self.queue.claim(now, kinds=permitted,
+                    accept=self._job_allowed if CHANNEL_JOBS.intersection(permitted) else None,
                     prefer_fresh=fresh_turns > 0, recovery_turn=fresh_streak >= fresh_turns > 0)
                 if job and fresh_turns:
                     fresh_streak = 0 if job['replay'] else min(fresh_streak + 1, fresh_turns)

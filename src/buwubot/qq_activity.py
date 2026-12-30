@@ -1,5 +1,7 @@
 """QQ plugin settings; routine and heartbeat belong to the core."""
 
+from typing import Any, ClassVar
+
 QQ_SETTINGS_SECTIONS = [
     {"title": 'QQ 账号与连接',
      "description": '',
@@ -38,3 +40,15 @@ QQ_SETTINGS_SECTIONS = [
 QQ_CONFIGURATION_FIELDS = frozenset(
     field["key"] for section in QQ_SETTINGS_SECTIONS for field in section["fields"]
 ) | {"group_id", "group_ids", "private_ids", "owner_private_enabled"}
+
+
+class QQActivity:
+    """Management metadata is available without loading the transport."""
+    plugin_id = "qq"
+    management: ClassVar[dict[str, Any]] = {
+        "name": "QQ 聊天", "description": "管理 QQ 账号、连接和授权会话。",
+        "enabled_setting": "qq_enabled", "settings_sections": QQ_SETTINGS_SECTIONS,
+    }
+    configuration_fields = QQ_CONFIGURATION_FIELDS
+    capabilities = frozenset({"group", "private", "quote", "history", "members", "images", "recall",
+                              "standalone_video"})

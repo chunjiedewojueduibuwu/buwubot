@@ -4,17 +4,16 @@ import json
 import math
 import re
 from collections.abc import AsyncIterator
-from typing import ClassVar
 from urllib.parse import urljoin, urlparse
 
 import httpx
 from websockets.asyncio.client import connect
 
 from .channels import ChannelError as QQError
-from .channels import SendUncertain
+from .channels import ImageMissing, SendUncertain
 from .config import Settings
 from .conversations import ConversationRef, Message, MessageArchive, RecallEvent, resolve_source_ids
-from .qq_activity import QQ_CONFIGURATION_FIELDS, QQ_SETTINGS_SECTIONS
+from .qq_activity import QQActivity
 from .video_links import video_references
 
 __all__ = [
@@ -33,7 +32,7 @@ __all__ = [
 QQ_MEDIA_DOMAINS = ("qpic.cn", "qq.com", "qq.com.cn", "gtimg.cn", "qlogo.cn")
 
 
-class QQImageMissing(FileNotFoundError):
+class QQImageMissing(ImageMissing):
     """The channel confirmed this image is gone."""
 
 
@@ -94,12 +93,7 @@ def normalize_event(event: dict, settings: Settings) -> Message | RecallEvent | 
     return normalize_message(event, settings)
 
 
-class QQAdapter:
-    plugin_id = "qq"
-    management: ClassVar[dict] = {"name": "QQ 聊天", "description": "管理 QQ 账号、连接和授权会话。",
-                  "enabled_setting": "qq_enabled", "settings_sections": QQ_SETTINGS_SECTIONS}
-    configuration_fields = QQ_CONFIGURATION_FIELDS
-    capabilities = frozenset({"group", "private", "quote", "history", "members", "images", "recall"})
+class QQAdapter(QQActivity):
     normalize_event = staticmethod(normalize_event)
 
     def __init__(self, settings: Settings, *, client: httpx.AsyncClient | None = None,
@@ -235,7 +229,7 @@ class QQAdapter:
         return await self.call("get_login_info")
 
     async def forwarded(self, group_id: str, identifier: str) -> dict:
-        if not self.settings.qq_enabled or not self.settings.allows_conversation(group_id):
+        if not self.settings.qq_enabled or group_id not in self.settings.conversation_keys:
             raise QQError('转发所属会话未启用')
         return await self.call('get_forward_msg', {'id':identifier})
 

@@ -4,10 +4,61 @@ import sqlite3
 
 import pytest
 
-from buwubot.config import Settings
+from buwubot.channels import ChannelRegistry
+from buwubot.config import WEB_ASSISTANT, WEB_CHAT, Settings
 from buwubot.coordinator import Coordinator, JobQueue
 from buwubot.qq import MessageArchive, QQError, SendUncertain
 from buwubot.store import Store
+from buwubot.web_chat import LocalWebChannel, chat_history
+
+
+@pytest.mark.parametrize("recovery_turn", [True, False])
+def test_claim_skips_unavailable_destinations_without_charging_attempts(tmp_path, recovery_turn):
+    store = Store(tmp_path / "bot.db")
+    queue = JobQueue(store)
+    try:
+        first, second, local = [
+            queue.enqueue("reply", {"group_id": key}, dedupe_key=key, priority=i, source_time=i)
+            for i, key in enumerate(("123", "private:22", WEB_CHAT))
+        ]
+        result = queue.claim(100, kinds=["reply"], prefer_fresh=True, recovery_turn=recovery_turn,
+                             accept=lambda job: job["payload"]["group_id"] == WEB_CHAT)
+        assert result["id"] == local and not result["replay"]
+        assert queue.claim(100, accept=lambda job: False) is None
+        assert all(queue.get(jid)["attempts"] == 0 for jid in (first, second))
+        assert queue.claim(100)["id"] == first
+        assert queue.claim(100)["id"] == second
+    finally:
+        store.close()
+
+
+async def test_local_receipt_recovery_does_not_need_external_history(tmp_path):
+    store = Store(tmp_path / "bot.db")
+    registry = ChannelRegistry()
+    registry.bind("web", LocalWebChannel())
+    cfg = Settings(runtime_enabled=True, group_id="123", self_id="11", qq_enabled=True)
+    coordinator = Coordinator(store, None, cfg, channels=registry)
+    try:
+        for key in ("123", WEB_CHAT):
+            jid = coordinator.queue.enqueue("reply", {"group_id": key, "persona_id": cfg.persona_id},
+                                            dedupe_key=key, priority=0, source_time=1)
+            with store.transaction() as db:
+                db.execute("INSERT INTO outgoing(job_id,group_id,segments,started_at,status) "
+                           "VALUES(?,?,?,100,'inflight')",
+                           (jid, key, json.dumps([{"type": "text", "data": {"text": "ok"}}])))
+        assert chat_history(store, 80) == []
+        await coordinator.recover()
+        await coordinator.recover()
+        items = chat_history(store, 80)
+        assert len(items) == 1 and items[0]["text"] == "ok"
+        assert store.rows("SELECT status FROM outgoing WHERE group_id='123'")[0][0] == "inflight"
+        rows = store.rows("SELECT payload FROM jobs WHERE kind='memory'")
+        assert len(rows) == 1
+        own = json.loads(rows[0][0])["messages"][-1]
+        assert own["group_id"] == WEB_CHAT and own["user_id"] == own["self_id"] == WEB_ASSISTANT
+    finally:
+        await registry.deactivate("web")
+        store.close()
 
 
 @pytest.mark.parametrize(("prefix", "limit"), [("memory:", 30), ("image-memory:", 8)])

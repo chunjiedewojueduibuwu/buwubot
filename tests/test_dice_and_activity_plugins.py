@@ -8,7 +8,11 @@ from fastapi.testclient import TestClient
 from test_engine import build
 
 from buwubot.app import create_app
+from buwubot.config import WEB_CHAT, Settings
+from buwubot.conversations import ConversationRef, MessageArchive
+from buwubot.qq import QQAdapter
 from buwubot.skill_plugins import SkillPlugins
+from buwubot.store import Store
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -148,3 +152,47 @@ def test_activity_plugin_install_toggle_and_uninstall_lifecycle(tmp_path):
         assert removed.status_code == 200
         assert client.get('/api/activity-plugins').json()['items'] == []
         assert not client.get('/api/plugins').json()['items'][0]['installed']
+
+
+def test_legacy_qq_database_reopens_with_installed_activity(tmp_path):
+    # Keep the runtime paused so the real adapter never contacts an external service.
+    cfg = Settings(qq_enabled=True, qq_provider="snowluma", qq_url="http://127.0.0.1:9000",
+                   qq_ws_url="ws://127.0.0.1:9001", group_id="123", private_ids=["22"],
+                   self_id="11", persona="助手", workbuddy_key="fixture", runtime_enabled=False)
+    store = Store(tmp_path / "bot.db")
+    try:
+        revision = store.save_settings(cfg, store.settings()[1])
+        archive = MessageArchive(store)
+        for kind, mid in (("group", 1), ("private", 2)):
+            archive.accept({"post_type": "message", "message_type": kind, "group_id": 123,
+                            "user_id": 22, "message_id": mid, "time": 100,
+                            "message": [{"type": "text", "data": {"text": kind}}]}, cfg)
+    finally:
+        store.close()
+
+    url = "http://127.0.0.1"
+    package = _load_packager().package_activities(ROOT, tmp_path / "dist")[0]
+    with TestClient(create_app(tmp_path, run_bot=False), base_url=url) as client:
+        installed = client.post("/api/activity-plugins/install", content=package.read_bytes(),
+                                headers={"Content-Type": "application/zip"})
+        assert installed.status_code == 200
+
+    with TestClient(create_app(tmp_path), base_url=url) as client:
+        bot = client.app.state.bot
+        saved, current = bot.store.settings()
+        assert saved.storage() == cfg.storage() and current == revision
+        assert saved.core_ready and saved.ready
+        assert saved.conversation_keys == ["123", "private:22"]
+        assert isinstance(bot.qq, QQAdapter) and bot.qq is bot.coordinator.qq
+        assert client.get("/api/activity-plugins").json()["items"][0]["enabled"]
+        assert [spec["name"] for spec in bot._chat_tools("123")] == ["qq_operation"]
+        catalog = client.get("/api/plugins").json()["available_tools"]
+        assert catalog == client.get("/api/tools").json()["items"] == bot._chat_tools("123")
+        assert bot._chat_tools(WEB_CHAT) == []
+        for key, mid in (("group:123", "123:id:1"), ("private:22", "private:22:id:2")):
+            ref = ConversationRef.from_key(key)
+            assert bot.channels.resolve(ref) is bot.qq
+            assert bot.memory.archive.get(mid).group_id == ref.storage_key
+            records = client.get("/api/messages", params={"conversation_id": key}).json()
+            assert [item["id"] for item in records["items"]] == [mid]
+        assert client.get("/api/chat/messages").json() == {"items": [], "can_send": False}

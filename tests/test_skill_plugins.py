@@ -159,7 +159,8 @@ async def test_installer_rejects_links_bombs_and_tool_conflicts(tmp_path):
     await coordinator.commit(lambda:manager.install(package()))
     with pytest.raises(ValueError):
         await coordinator.commit(lambda:manager.install(package(id='another')))
-    assert len(manager.list()) == 1 and len(tools.definitions()) == 3
+    assert len(manager.list()) == 1
+    assert [item["name"] for item in tools.definitions()] == ["sample_read"]
     store.close()
 
 

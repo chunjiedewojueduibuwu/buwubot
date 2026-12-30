@@ -940,7 +940,8 @@ class MemoryService:
         def destination_current():
             cfg,_=self.store.settings()
             return (cfg.persona_id == self.settings.persona_id
-                    and (not cfg.self_id or cfg.self_id == self.settings.self_id)
+                    and (not cfg.bot_identity(self.settings.group_id)
+                         or cfg.bot_identity(self.settings.group_id) == self.settings.self_id)
                     and cfg.allows_conversation(self.settings.group_id))
 
         authorized = destination_current()

@@ -14,7 +14,7 @@ def test_plugin_listing_and_channel_switch_persist_without_secrets(tmp_path):
         assert [p["id"] for p in plugins["items"]]==["qq"]
         assert plugins["items"][0]["kind"]=="activity"
         assert plugins["items"][0]["page_id"]=="qq"
-        assert not any(p["installed"] for p in plugins["available_tools"])
+        assert plugins["available_tools"] == []
         cfg=client.get("/api/config").json()
         result=client.patch("/api/config",json={"revision":cfg["revision"],"changes":{"qq_enabled":False}})
         assert result.status_code==200 and not result.json()["settings"]["qq_enabled"]

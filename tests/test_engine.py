@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from buwubot.channels import ChannelError
-from buwubot.config import Settings
+from buwubot.config import WEB_CHAT, Settings
 from buwubot.conversations import Message
 from buwubot.coordinator import Coordinator, JobQueue
 from buwubot.engine import BotEngine
@@ -20,6 +20,8 @@ from buwubot.tools import ToolRegistry
 
 
 class QQFixture:
+    capabilities = frozenset({"standalone_video"})
+
     def __init__(self):
         self.connected = True
         self.sent = []
@@ -253,6 +255,38 @@ def build(tmp_path, clock):
     engine.qq, engine.models = qq, models
     memory.models = models
     return store, engine, qq, models
+
+
+async def test_disconnected_qq_does_not_block_local_replies(tmp_path):
+    now = datetime(2026, 10, 21, 10, tzinfo=ZoneInfo("Asia/Shanghai"))
+    store, engine, qq, models = build(tmp_path, lambda: now)
+    qq.connected = False
+    queue = engine.queue
+    blocked = queue.enqueue("reply", {"group_id": "123", "messages": []},
+                            dedupe_key="offline", priority=0, source_time=1)
+    try:
+        assert engine.consolidation_allowed()
+        assert engine.local_chat_allowed() and not engine.coordinator.send_allowed("123")
+        assert "qq_operation" in engine.tools.handlers
+        assert engine._chat_tools(WEB_CHAT) == []
+        with store.transaction():
+            message = engine.submit_local("hello")
+        worker = asyncio.create_task(engine._worker(["scan", "reply"]))
+        engine._workers.append(worker)
+        async with asyncio.timeout(3):
+            while not store.rows("SELECT 1 FROM outgoing WHERE group_id=? AND reply_id=? AND status='sent'",
+                                 (WEB_CHAT, message.id)):
+                await asyncio.sleep(0.01)
+        assert not qq.sent and models.calls.count("chat") == 1
+        assert queue.get(blocked)["state"] == "pending" and queue.get(blocked)["attempts"] == 0
+        qq.connected = True
+        async with asyncio.timeout(3):
+            while queue.get(blocked)["state"] != "succeeded":
+                await asyncio.sleep(0.01)
+        assert len(qq.sent) == 1 and qq.sent[0][0] == "123"
+    finally:
+        await engine.close()
+        store.close()
 
 
 async def test_reconfigure_syncs_only_new_groups_on_live_qq(tmp_path):
@@ -1065,7 +1099,8 @@ async def test_reconfigure_stops_old_workers_before_closing_clients_and_resizes_
     assert any(task.get_name() == 'bot-gateway-recovery' for task in engine._workers)
     assert sum(task.get_name()=="bot-learning" for task in engine._workers)==1
     assert not engine.configuration_changed.is_set()
-    assert not next(t for t in engine.tools.definitions() if t['name'] == 'qq_operation')['enabled']
+    assert 'qq_operation' not in engine.tools.handlers
+    assert all(t['name'] != 'qq_operation' for t in engine.tools.definitions())
     cfg, revision = store.settings()
     cfg.qq_enabled = True
     store.save_settings(cfg, revision)

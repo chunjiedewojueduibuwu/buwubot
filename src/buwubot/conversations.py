@@ -76,6 +76,13 @@ class Message:
         return ConversationRef.from_key(self.group_id).id
 
 
+def image_segments(message):
+    yield from enumerate(message.segments)
+    for node in (message.forwarded or {}).get('nodes', []):
+        for position, segment in enumerate(node['images']):
+            yield 'forward:' + '.'.join(map(str,node['path'])) + f':{position}', segment
+
+
 def _with_local_time(raw):
     if 'time' not in raw:
         return raw

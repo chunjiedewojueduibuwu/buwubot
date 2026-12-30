@@ -78,6 +78,59 @@ let fetch = async url => response(url === "/api/config" ?
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(page, "records");
   const initialFetch = fetch;
+  const activity = {id:"qq", page_id:"qq", name:"QQ 聊天", kind:"activity", installed:false};
+  fetch = async url => response({items:url === "/api/plugins" ? [activity] : []});
+  await loadActivityNavigation(true);
+  assert.equal($("#activity-nav").children.length, 0);
+  assert.ok(!Object.hasOwn(pages, "activity-qq"));
+  await loadOverview(navSeq);
+  const overview = [...$("#content").descendants()];
+  assert.ok(overview.some(node => node.href === "#chat"));
+  assert.ok(!overview.some(node => node.href === "#activity-qq" || node.children.includes("QQ 聊天")));
+
+  page = "chat";
+  const transcript = [];
+  fetch = async (url, options) => {
+    assert.equal(url, "/api/chat/messages");
+    if (options.method === "POST") {
+      assert.deepEqual(JSON.parse(options.body), {text:"<hello>"});
+      transcript.push({role:"user", text:"<hello>", status:"received", time:1},
+                      {role:"assistant", text:"收到", status:"sent", time:2});
+      return response({id:"web:1", status:"pending"});
+    }
+    return response({items:transcript, can_send:true});
+  };
+  await refresh({viewOnly:true});
+  const compose = $("#content").querySelector(".chat-compose");
+  const [draft, send] = compose.children;
+  assert.equal(send.disabled, false);
+  draft.value = " <hello> ";
+  draft.input({target:draft});
+  compose.submit({preventDefault(){}});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(draft.value, "");
+  assert.deepEqual($("#content").querySelector(".chat-log").children.map(
+    node => node.children[1].children[0]), ["<hello>", "收到"]);
+  assert.equal(chatDraft, "");
+  fetch = async () => response({items:transcript, can_send:false});
+  await refresh({viewOnly:true});
+  assert.equal($("#content").querySelector(".chat-compose").children[1].disabled, true);
+
+  const generic = {...activity, id:"demo", page_id:"demo", installed:true, name:"Demo",
+    settings_sections:[{title:"Settings", fields:[{key:"active_poll_seconds", type:"number", label:"间隔"}]}]};
+  fetch = async () => response({items:[generic]});
+  await loadActivityNavigation(true);
+  page = "activity-demo";
+  await refresh({viewOnly:true});
+  const save = $("#header-extra").children[0];
+  assert.equal(save.type, "submit");
+  assert.equal(save.form, "page-form");
+  assert.equal($("#content").children[0].id, save.form);
+  fetch = initialFetch;
+  await loadActivityNavigation(true);
+  assert.ok(!Object.hasOwn(pages, "activity-demo"));
+  assert.equal($("#activity-nav").children.length, 0);
+  page = "records";
   const urls = [];
   fetch = async url => {
     urls.push(url);
@@ -279,6 +332,16 @@ let fetch = async url => response(url === "/api/config" ?
 """
     subprocess.run([node, "-"], input=harness + script.read_text(encoding="utf-8") + checks,
                    encoding="utf-8", check=True, timeout=15)
+
+
+def test_static_navigation_only_exposes_core_pages():
+    web = Path(__file__).parents[1] / "src/buwubot/web"
+    html = (web / "index.html").read_text(encoding="utf-8")
+    script = (web / "app.js").read_text(encoding="utf-8")
+    assert 'href="#chat" data-page="chat"' in html
+    assert '<div id="activity-nav"></div>' in html
+    assert "#activity-qq" not in html + script
+    assert "learningPanel" not in script
 
 
 def test_tablet_and_mobile_job_summary_stays_in_flow():

@@ -1,4 +1,4 @@
-"""Channel plugin construction; built-ins currently contain only QQ."""
+"""External channel drivers and active conversation transports."""
 
 import re
 from collections.abc import AsyncIterator, Callable
@@ -8,7 +8,11 @@ from typing import TYPE_CHECKING, Protocol
 from .config import Settings
 
 if TYPE_CHECKING:
-    from .conversations import Message, RecallEvent
+    from .conversations import ConversationRef, Message, RecallEvent
+
+
+class ImageMissing(FileNotFoundError):
+    """The channel confirmed this image is gone."""
 
 
 class ChannelError(RuntimeError):
@@ -42,16 +46,58 @@ class ChannelRegistry:
         self._factories: dict[str, Callable[[Settings], ChatChannel]] = {}
         self._decoders = {}
         self._instances = {}
+        self._descriptors = {}
 
     @property
     def names(self) -> tuple[str, ...]:
         return tuple(self._factories)
 
-    def register(self, name: str, factory: Callable[[Settings], ChatChannel], *, decoder=None):
-        if not re.fullmatch(r"[a-z][a-z0-9_-]{0,39}", name) or name in self._factories:
+    def register(self, name: str, factory: Callable[[Settings], ChatChannel], *, decoder=None,
+                 describe=None):
+        if not re.fullmatch(r"[a-z][a-z0-9_-]{0,39}", name) or name in self._factories or name == "web":
             raise ValueError("invalid or duplicate channel plugin")
         self._factories[name] = factory
         self._decoders[name] = decoder or getattr(factory, "normalize_event", None)
+        self._descriptors[name] = describe or (lambda: factory)
+
+    def unregister(self, name: str):
+        if name in self._instances:
+            raise ChannelError("deactivate the channel before unregistering it")
+        del self._factories[name]
+        del self._decoders[name]
+        del self._descriptors[name]
+
+    def bind(self, name: str, instance):
+        """Bind an already owned transport, including the built-in local inbox."""
+        if instance is None:
+            self._instances.pop(name, None)
+        else:
+            self._instances[name] = instance
+
+    def activate(self, name: str, settings: Settings):
+        if name not in self._instances:
+            self.create(name, settings)
+        return self._instances[name]
+
+    async def deactivate(self, name: str):
+        instance = self._instances.pop(name, None)
+        if instance is not None:
+            await instance.close()
+
+    def resolve(self, ref: "ConversationRef"):
+        return self._instances.get(ref.channel_id)
+
+    def active_channels(self) -> tuple[str, ...]:
+        return tuple(self._instances)
+
+    def supports(self, ref: "ConversationRef", capability: str) -> bool:
+        return capability in getattr(self.resolve(ref), "capabilities", ())
+
+    def enabled_setting(self, name: str) -> str:
+        return getattr(self._descriptors[name](), "management", {}).get("enabled_setting", "")
+
+    def instance(self, name: str):
+        return self._instances.get(name)
 
     def create(self, name: str, settings: Settings) -> ChatChannel:
         if name not in self._factories:
@@ -62,7 +108,8 @@ class ChannelRegistry:
 
     def manifests(self, settings: Settings, *, installed: dict[str, dict] | None = None) -> list[dict]:
         items = []
-        for name, factory in self._factories.items():
+        for name, describe in self._descriptors.items():
+            factory = describe()
             manifest = getattr(factory, "management", {})
             instance = self._instances.get(name)
             enabled = getattr(settings, manifest.get("enabled_setting", ""), False)
@@ -81,7 +128,7 @@ class ChannelRegistry:
         return items
 
     def configuration_fields(self, name: str) -> frozenset[str]:
-        return frozenset(getattr(self._factories[name], "configuration_fields", ()))
+        return frozenset(getattr(self._descriptors[name](), "configuration_fields", ()))
 
     def normalize(self, name: str, event: dict, settings: Settings):
         if name not in self._factories:
@@ -93,8 +140,18 @@ class ChannelRegistry:
 
 
 def builtin_channels() -> ChannelRegistry:
-    from .qq import QQAdapter
+    def describe():
+        from .qq_activity import QQActivity
+        return QQActivity
+
+    def create(settings):
+        from .qq import QQAdapter
+        return QQAdapter(settings)
+
+    def decode(event, settings):
+        from .qq import normalize_event
+        return normalize_event(event, settings)
 
     registry = ChannelRegistry()
-    registry.register("qq", QQAdapter)
+    registry.register("qq", create, decoder=decode, describe=describe)
     return registry

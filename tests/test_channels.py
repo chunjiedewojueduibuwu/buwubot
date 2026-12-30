@@ -1,4 +1,5 @@
 from datetime import datetime
+from types import SimpleNamespace
 from typing import ClassVar
 from zoneinfo import ZoneInfo
 
@@ -54,11 +55,14 @@ async def test_engine_reconfigures_registered_channel_without_replacing_persona_
     coordinator = Coordinator(store, None, cfg)
     engine = BotEngine(store, coordinator, memory, media, StickerService(store,cfg,media),
         ToolRegistry(), tmp_path, channels=registry,
+        activity_plugins=SimpleNamespace(is_installed=lambda name: name == "qq"),
         clock=lambda:datetime(2026,10,22,10,tzinfo=ZoneInfo("Asia/Shanghai")))
     job = engine.queue.enqueue("reply", {"fixture":True}, dedupe_key="keep-me",priority=0,source_time=1)
     try:
         await engine._configure()
         assert engine.qq is created[0] and coordinator.qq is created[0]
+        assert engine.channels.active_channels() == ("web", "qq")
+        assert "qq_operation" in engine.tools.handlers
         await engine._configure()
         assert created[0].closed and engine.qq is created[1]
         assert all(item.persona_id == cfg.persona_id for item in created)
@@ -68,6 +72,7 @@ async def test_engine_reconfigures_registered_channel_without_replacing_persona_
         await engine.close()
         store.close()
     assert created[-1].closed
+    assert not registry.active_channels()
 
 
 

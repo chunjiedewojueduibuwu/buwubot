@@ -10,6 +10,9 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, m
 
 from .memory_dynamics import DAY, DynamicsPolicy
 
+WEB_CHAT = "web:private:local"
+WEB_ASSISTANT = "web:assistant"
+
 
 class MemoryLayerPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
@@ -241,14 +244,22 @@ class Settings(BaseModel):
             private.insert(0, self.owner_id)
         return [*self.enabled_groups, *("private:" + target for target in dict.fromkeys(private))]
 
+    @property
+    def chat_keys(self) -> list[str]:
+        """Include the local inbox without adding it to external history sync."""
+        return [WEB_CHAT, *self.conversation_keys]
+
     def allows_conversation(self, key: str) -> bool:
-        return key in self.conversation_keys
+        return key == WEB_CHAT or key in self.conversation_keys
+
+    def bot_identity(self, key: str) -> str:
+        return WEB_ASSISTANT if key == WEB_CHAT else self.self_id
 
     def scoped(self, key: str):
         # Internal snapshot only: legacy group_id column also holds private:<QQ> scopes.
         if not self.allows_conversation(key):
             raise ValueError("conversation is not enabled")
-        return self.model_copy(update={"group_id": key})
+        return self.model_copy(update={"group_id": key, "self_id": self.bot_identity(key)})
 
     @field_validator("bedtime", "reboot_wakeup", "continuous_wakeup", "morning_cutoff")
     @classmethod
@@ -300,8 +311,13 @@ class Settings(BaseModel):
             sort_keys=True).encode()).hexdigest()
 
     @property
+    def core_ready(self) -> bool:
+        return bool(self.persona.strip() and self.workbuddy_key.get_secret_value())
+
+    @property
     def ready(self) -> bool:
-        return bool(self.conversation_keys and self.persona.strip() and self.workbuddy_key.get_secret_value())
+        """Legacy readiness for callers that require external conversations."""
+        return self.core_ready and bool(self.conversation_keys)
 
     def storage(self) -> dict:
         result = self.model_dump(mode="json")

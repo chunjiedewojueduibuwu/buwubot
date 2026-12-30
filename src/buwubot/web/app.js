@@ -30,7 +30,7 @@ const pages = {
   "memory-settings": ["记忆设置", ""],
   stickers: ["表情包", ""],
   plugins: ["插件", ""],
-  "activity-qq": ["QQ 聊天", ""],
+  chat: ["本地聊天", ""],
   retrieval: ["记忆检索", ""],
   records: ["运行记录", ""],
 };
@@ -134,7 +134,8 @@ const date = (timestamp) => timestamp ? new Date(timestamp * 1000).toLocaleStrin
 function conversationChoices(includePublic = false) {
   const cfg = config.settings;
   const groups = [...new Set([cfg.group_id, ...cfg.group_ids].filter(Boolean))];
-  const choices = [["all", "全部会话"], ...groups.map(id => ["group:" + id, "群 " + id])];
+  const choices = [["all", "全部会话"], ["web:private:local", "本地聊天"],
+    ...groups.map(id => ["group:" + id, "群 " + id])];
   if (cfg.owner_private_enabled && cfg.owner_id) choices.push(["private:" + cfg.owner_id, "主号私聊 " + cfg.owner_id]);
   for (const id of cfg.private_ids || []) if (id !== cfg.owner_id) choices.push(["private:" + id, "私聊 " + id]);
   if (includePublic) choices.push(["knowledge:public", "公开学习知识"]);
@@ -149,6 +150,7 @@ function scopeSelect(includePublic = false, onReload = refresh) {
 }
 function formatScope(groupId) {
   if (!groupId) return "";
+  if (groupId === "web:private:local") return "本地聊天";
   if (groupId === "knowledge:public") return "公开知识";
   if (groupId.startsWith("persona:core:") || groupId.startsWith("core:")) return "角色共用";
   if (groupId.startsWith("private:")) return "私聊 " + groupId.slice(8);
@@ -182,6 +184,7 @@ function statusDot(tone) {
 function icon(name) {
   const paths = {
     home:["M3 10 12 3l9 7v11h-6v-7H9v7H3Z"], file:["M14 3H5v18h14V8Z","M14 3v5h5M8 12h8M8 16h6"],
+    chat:["M21 14a4 4 0 0 1-4 4H9l-6 4V6a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4Z","M8 8h8M8 12h5"],
     memory:["M4 6c0-4 16-4 16 0s-16 4-16 0Z","M4 6v6c0 4 16 4 16 0V6M4 12v6c0 4 16 4 16 0v-6"],
     smile:["M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z","M8 14c2 3 6 3 8 0M8 9h.01M16 9h.01"],
     tool:["m14 7 3 3 4-4a6 6 0 0 1-7 8L6 22l-4-4 8-8a6 6 0 0 1 8-7Z"],
@@ -470,6 +473,7 @@ function setHeaderActions(...nodes) {
 }
 function activitySettingsForm(plugin) {
   if(!plugin.settings_sections?.length)return empty("此活动范围没有可在此处修改的设置。");
+  setHeaderActions(h("button", {type:"submit", form:"page-form", class:"primary"}, "保存设置"));
   const form=configForm((changes,revision)=>saveActivityConfig(plugin,changes,revision));
   for(const section of plugin.settings_sections) form.append(configSection(section.title,section.description,
     section.fields.map(item=>field(item.key,item.label,item.type || "text",item.hint || "",item.options || null))));
@@ -486,9 +490,12 @@ async function loadActivityNavigation(force = false, seq = navSeq) {
   const data=await api("plugins");
   if (seq !== navSeq) return;
   const items=data.items.filter(item=>item.kind==="activity" && item.installed);
+  for (const key of Object.keys(activityPlugins)) delete pages[key];
   activityPlugins=Object.fromEntries(items.map(item=>["activity-"+item.page_id,item]));
   activityNavLoaded = true;
-  $("#activity-nav").replaceChildren(h("p",{class:"nav-heading"},"活动范围"),...items.map(item=>{
+  const nav = $("#activity-nav");
+  if (!items.length) { nav.replaceChildren(); return; }
+  nav.replaceChildren(h("p",{class:"nav-heading"},"活动范围"),...items.map(item=>{
     const key="activity-"+item.page_id;
     pages[key]=[item.name,item.description || `管理「${item.name}」的连接和授权。`];
     return h("a",{href:"#"+key,"data-page":key,...(page === key ? {"aria-current":"page"} : {})},h("span",{"aria-hidden":"true"},icon("connect")),item.name);
@@ -496,7 +503,7 @@ async function loadActivityNavigation(force = false, seq = navSeq) {
 }
 async function loadChannels(plugin) {
   const cfg=config.settings;
-  const form=activitySettingsForm(plugin);
+  const form=qqTab === "settings" ? activitySettingsForm(plugin) : null;
   const save=changes=>saveActivityConfig(plugin,changes);
   const groups=[...new Set([cfg.group_id,...cfg.group_ids].filter(Boolean))];
   const rows=groups.map(id=>["QQ 群聊",h("div",{},h("strong",{},id),h("small",{class:"row-note"},"群号")),h("span",{class:"badge"},"已授权"),
@@ -553,7 +560,6 @@ async function loadChannels(plugin) {
         table(["类型","会话","状态","操作"], rows, "尚未授权任何会话"),
         add,
       ];
-  setHeaderActions(qqTab === "settings" ? h("button", {type:"submit", form:"page-form", class:"primary"}, "保存设置") : null);
   $("#content").replaceChildren(channelNotice(), summary, ...body);
 }
 
@@ -563,7 +569,7 @@ async function loadOverview(seq) {
   if (seq !== navSeq) return;
   const nodes = [];
   if (!status.configured) nodes.push(h("section", {class:"setup-banner"}, h("span", {class:"symbol", "aria-hidden":"true"}, "ⓘ"),
-    h("div", {}, h("h3", {}, "尚未完成配置"), h("p", {}, "请先设置角色和模型连接，再添加会话授权。")), h("a", {href:"#config"}, "前往配置 →")));
+    h("div", {}, h("h3", {}, "尚未完成配置"), h("p", {}, "请设置人格和模型连接，启用运行后即可在本地聊天。")), h("a", {href:"#config"}, "前往配置 →")));
   const statusItem = (name, title, value, dotTone = "") => h("div", {class:"status-item"}, h("span", {class:"status-icon", "aria-hidden":"true"}, icon(name)),
     h("div", {}, h("small", {}, title), h("strong", {}, dotTone ? statusDot(dotTone) : null, value)));
   const modelTone = status.model_state === "available" ? "ok" : status.model_state === "unavailable" || status.model_state === "needs_attention" ? "err" : "warn";
@@ -594,20 +600,15 @@ async function loadOverview(seq) {
   const pending = jobs.items.filter(item=>["pending","running","retry_wait","needs_attention"].includes(item.state));
   const tasks = panel(h("div", {class:"panel-heading"}, h("h2", {}, "待处理任务"), h("a", {href:"#records"}, `查看全部 · ${status.pending_jobs} →`)),
     table(["类型", "状态", "时间"], pending.map(job=>[textLabel(job.kind),textLabel(job.state),date(job.created_at)]), "暂无待处理任务"));
-  const groupCount = [...new Set([cfg.group_id, ...(cfg.group_ids || [])].filter(Boolean))].length;
-  const privateCount = (cfg.private_ids || []).filter(x => x !== cfg.owner_id).length + (cfg.owner_private_enabled && cfg.owner_id ? 1 : 0);
-  const activity = panel(
-    h("div", {class:"panel-heading"},
-      h("h2", {}, "QQ 聊天"),
-      h("div", {class:"mood-summary-pills"},
-        h("span", {class:"badge" + (status.qq_connected ? "" : " subtle")}, status.qq_mode === "night_pause" ? "夜间暂停" : status.qq_connected ? "已连接" : "未连接"),
-        h("a", {href:"#activity-qq"}, "管理 →"))),
-    kvStrip([
-      ["通道状态", cfg.qq_enabled ? "已启用" : "已停用"],
-      ["授权群聊", `${groupCount} 个`],
-      ["授权私聊", `${privateCount} 个`],
-    ]));
-  nodes.push(h("div", {class:"overview-grid"}, heartbeat, retrieval, tasks, activity));
+  const chat = panel(h("div", {class:"panel-heading"}, h("h2", {}, "本地聊天"),
+    h("a", {href:"#chat"}, "打开聊天 →")),
+    h("p", {}, "与当前人格直接对话，聊天记录保存在本机。"));
+  const activities = Object.entries(activityPlugins).map(([key, item]) => panel(
+    h("div", {class:"panel-heading"}, h("h2", {}, item.name),
+      h("a", {href:"#"+key}, "管理 →")),
+    kvStrip([["通道状态", item.enabled ? "已启用" : "已停用"],
+             ["连接状态", item.connected ? "已连接" : "未连接"]])));
+  nodes.push(h("div", {class:"overview-grid"}, heartbeat, retrieval, tasks, chat, ...activities));
   $("#content").replaceChildren(...nodes);
 }
 
@@ -617,7 +618,7 @@ const integerBounds = {
   qq_ambient_reply_delay_seconds:[0,300], history_reply_hours:[1,168], retention_days:[1,365],
   embedding_dimensions:[1,16384], local_threads:[1,4], local_batch_size:[1,32],
   background_concurrency:[1,4], model_timeout_seconds:[5,600], learning_segment_seconds:[10,300],
-  learning_sleep_max_seconds:[60,14400], drawing_daily_limit:[1],
+  learning_sleep_max_seconds:[60,14400],
 };
 function field(name, title, type = "text", hint = "", options = null) {
   let input;
@@ -633,7 +634,7 @@ function field(name, title, type = "text", hint = "", options = null) {
     input.min = min;
     if (max != null) input.max = max;
     input.step = 1;
-    input.required = name !== "drawing_daily_limit";
+    input.required = true;
   }
   if (name === "group_id" || name === "self_id") { input.inputMode = "numeric"; input.pattern = "[0-9]*"; }
   return h("label", {class:"field" + (type==="textarea" ? " full" : "")}, title, input, hint && h("small", {}, hint));
@@ -650,8 +651,8 @@ function configForm(saver=saveConfig) {
       const changes = {};
       for (const input of form.elements) {
         if (!input.name || input.disabled) continue;
-        let value = input.type === "checkbox" ? input.checked : input.type === "number" ?
-          (input.value === "" && input.name === "drawing_daily_limit" ? null : Number(input.value)) : input.value;
+        let value = input.type === "checkbox" ? input.checked :
+          input.type === "number" ? Number(input.value) : input.value;
         if (input.type === "password" && value === "") continue;
         if (["aliases","group_ids","private_ids","learning_topics","learning_sources"].includes(input.name)) value = value.split(/[,，\n]/).map(x=>x.trim()).filter(Boolean);
         if (JSON.stringify(value) !== JSON.stringify(initial.settings[input.name])) changes[input.name] = value;
@@ -744,40 +745,77 @@ async function loadConfig(mode, seq) {
   $("#content").replaceChildren(form);
 }
 
-async function learningPanel() {
-  const data=await api("learning");
-  const add=h("form",{class:"filter-bar",onSubmit:event=>{
-    event.preventDefault();run(async()=>{
-      await api("learning","POST",{url:add.elements.url.value.trim(),part:Number(add.elements.part.value)});
-      await refresh();notify("资料已加入学习队列；关闭学习或运行暂停时不会读取。");
-    },event.submitter);
-  }},h("label",{class:"field"},"视频地址",h("input",{name:"url",type:"url",required:true,placeholder:"https://www.bilibili.com/video/BV…/"})),
-    h("label",{class:"field"},"分 P",h("input",{name:"part",type:"number",value:1,min:1,max:10000,required:true})),
-    h("button",{type:"submit"},"加入队列"));
-  const control=(item,action,title)=>button(title,async()=>{
-    if(action==="abandon" && !await confirmDialog("放弃学习任务", "放弃这条学习任务？已保存的知识和笔记仍会保留。", "确认放弃"))return;
-    await api(`learning/${item.id}/${action}`,"POST",{});await refresh();
-  });
-  return panel(h("h2",{},"学习队列与检查点"),
-    h("p",{class:"hint"},"已读表示材料已保存，已学表示笔记已提交。字幕或少量抽帧不代表已完整理解声音与画面。"),add,
-    table(["资料","状态","进度","操作"],data.items.map(item=>[
-      h("a",{href:item.url+(item.part>1?`?p=${item.part}`:""),target:"_blank",rel:"noreferrer"},`${item.title || item.url} · P${item.part}`),
-      h("div",{},h("div",{class:"nowrap"},textLabel(item.state)),item.reason && h("p",{class:"hint"},item.reason)),
-      `已读 ${Math.floor(item.read_seconds)} 秒 / 已学 ${Math.floor(item.cursor_seconds)} 秒`,
-      ["completed","abandoned"].includes(item.state)?"—":h("div",{class:"item-actions"},
-        control(item,"pause","暂停"),control(item,"resume","继续"),control(item,"abandon","放弃"))
-    ]),"暂无学习资料"),
-    h("h3",{},"聊天中的视频候选"),
-    h("p",{class:"hint"},"这里只记录推荐出处，由当前角色在闲时选择；列入候选不表示已经观看。"),
-    table(["视频","推荐来源","收到时间"],(data.recommendations||[]).map(item=>[
-      h("a",{href:item.url+(item.part>1?`?p=${item.part}`:""),target:"_blank",rel:"noreferrer"},`${item.url} · P${item.part}`),
-      `${item.group_id.startsWith("private:")?"私聊":"群"} ${item.group_id.replace("private:","")} · QQ ${item.user_id} · 消息 ${item.source_id}`,
-      date(item.created_at)
-    ]),"暂无聊天推荐"),
-    h("h3",{},"最近学习笔记"),...data.notes.map(note=>h("article",{class:"memory-item"},
-      h("a",{href:note.url+(note.part>1?`?p=${note.part}`:""),target:"_blank",rel:"noreferrer"},`${note.title} · P${note.part} · ${Math.floor(note.start_seconds)}–${Math.floor(note.end_seconds)} 秒`),
-      h("p",{},note.summary),h("small",{},`UP 主：${note.uploader} · ${{sampled_frames:"抽样画面，未分析声音",timeline_frames:"分段时序画面，音轨范围见笔记"}[note.coverage]||"仅字幕"} · ${date(note.created_at)}`),
-      note.suggestions.length?h("p",{class:"hint"},`待审建议：${note.suggestions.join("；")}`):null)));
+let chatDraft = "", chatTimer;
+async function loadChat(seq) {
+  const log = h("div", {class:"chat-log", role:"log", "aria-label":"聊天记录", tabIndex:0});
+  const input = h("textarea", {rows:2, maxLength:6000, required:true, value:chatDraft,
+    placeholder:"输入消息，Enter 发送，Shift + Enter 换行", "aria-label":"消息",
+    onInput: event => { chatDraft = event.target.value; },
+    onKeydown: event => {
+      if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+        event.preventDefault();
+        if (!send.disabled) form.requestSubmit();
+      }
+    }});
+  const send = h("button", {type:"submit", class:"primary"}, "发送");
+  const note = h("div", {class:"chat-note hint", role:"status"});
+  const form = h("form", {class:"chat-compose", onSubmit:event => {
+    event.preventDefault();
+    const text = input.value.trim();
+    if (!text || send.disabled) return;
+    run(async () => {
+      send.disabled = true;
+      input.readOnly = true;
+      clearTimeout(chatTimer);
+      ++request;
+      try {
+        await api("chat/messages", "POST", {text});
+        if (chatDraft === input.value) chatDraft = "";
+        if (seq !== navSeq) return;
+        input.value = "";
+        input.focus();
+      } finally {
+        input.readOnly = false;
+        send.disabled = false;
+        if (seq === navSeq) await update();
+      }
+    });
+  }}, input, send);
+  let request = 0, previous = "";
+  async function update() {
+    const current = ++request;
+    const data = await api("chat/messages");
+    if (seq !== navSeq || current !== request) return;
+    send.disabled = !data.can_send;
+    const states = {pending:"等待回复", running:"正在回复", retry_wait:"等待重试",
+      needs_attention:"需要检查", failed_review:"回复失败", held:"等待发送"};
+    const signature = JSON.stringify(data.items);
+    if (signature !== previous) {
+      const follow = !previous || log.scrollHeight - log.scrollTop - log.clientHeight < 60;
+      previous = signature;
+      log.replaceChildren(...(data.items.length ? data.items.map(item => {
+        const mine = item.role === "user";
+        const state = states[item.status] || (item.status.startsWith("skipped_") ? "未回复" : "");
+        return h("article", {class:"chat-message" + (mine ? " mine" : "")},
+          h("small", {}, [mine ? "我" : config.settings.persona_name, date(item.time), state].filter(Boolean).join(" · ")),
+          h("div", {}, item.text));
+      }) : [empty("还没有聊天记录，发一条消息开始吧。")]));
+      if (follow) log.scrollTop = log.scrollHeight;
+    }
+    if (data.can_send) note.replaceChildren();
+    else if (status.preview_mode) note.replaceChildren("预览模式下只能查看历史记录。");
+    else if (!status.configured) note.replaceChildren("请先设置 ", h("a",{href:"#persona"},"人格"), " 和 ", h("a",{href:"#config"},"模型连接"), "。");
+    else if (!config.settings.runtime_enabled) note.replaceChildren("本体已暂停。", h("a",{href:"#config"},"前往设置启用运行"));
+    else note.replaceChildren("当前暂停收发，请检查作息或稍后重试。");
+    const waiting = data.items.some(item => ["pending","running","retry_wait","held"].includes(item.status));
+    if (!status.preview_mode && (waiting || (!data.can_send && status.configured && config.settings.runtime_enabled))) {
+      chatTimer = setTimeout(() => { if (seq === navSeq) run(update); }, waiting ? 1500 : 5000);
+    }
+  }
+  $("#content").replaceChildren(panel(h("div", {class:"panel-heading"},
+    h("h2", {}, config.settings.persona_name), h("span", {class:"hint"}, "最近 80 条消息")), log, note, form));
+  send.disabled = true;
+  await update();
 }
 
 function showEditor(title, fields, save, submitLabel="保存") {
@@ -922,7 +960,7 @@ async function renderMemories(seq, requestedOffset) {
     : await fetchPage("memories", filters, requestedOffset, seq);
   if (seq !== navSeq) return;
   const search = h("form", {class:"filter-bar", onSubmit:event=>{event.preventDefault();showMood=false;memoryQuery=search.elements.query.value;memoryTier=search.elements.tier.value;offset=0;run(loadMemories);}},
-    h("label",{class:"field"},"检索内容",h("input",{name:"query",value:memoryQuery,placeholder:"关键词或群友记忆"})),
+    h("label",{class:"field"},"检索内容",h("input",{name:"query",value:memoryQuery,placeholder:"关键词或人物记忆"})),
     h("label",{class:"field"},"记忆层级",h("select",{name:"tier"}, [["","全部层级"],...layerOptions.map(value=>[value,textLabel(value)])].map(([value,label])=>h("option",{value,selected:value===memoryTier},label)))),
     h("button",{type:"submit"},"筛选"));
   const toolbar = h("div",{class:"bar-split"},h("div",{class:"memory-toolbar"},search,
@@ -953,7 +991,7 @@ async function renderMemories(seq, requestedOffset) {
     h("div",{class:"item-meta"},
       h("span",{class:"badge"},textLabel(item.tier)),
       scopeBadge(item),
-      h("span",{},item.tier==="core"?"角色共用":item.subject_id ? `QQ ${item.subject_id}` : "会话记忆"),
+      h("span",{},item.tier==="core"?"角色共用":item.subject_id ? item.subject_id : "会话记忆"),
       h("span",{},`版本 ${item.revision}`),
       h("span",{},date(item.updated_at))),
     h("p",{class:"item-text"},item.content), tagChips(item.tags),
@@ -1144,7 +1182,7 @@ async function renderStickers(seq, nextOffset) {
 }
 function memberNameEditor(item, allScopes, seq, nameInputs) {
   const input = h("input", {type:"text", value:item.preferred_name || "", maxLength:64,
-    placeholder:"留空可清除", "aria-label":`${formatScope(item.group_id)} QQ ${item.user_id} 的常用称呼`});
+    placeholder:"留空可清除", "aria-label":`${formatScope(item.group_id)} ${item.user_id} 的常用称呼`});
   if (!nameInputs.has(item.user_id)) nameInputs.set(item.user_id, []);
   const matching = nameInputs.get(item.user_id);
   matching.push(input);
@@ -1179,13 +1217,13 @@ async function renderRecords(seq, requestedOffset) {
     rows=result.items.map(item=>[date(item.time),textLabel(item.kind),formatError(item.summary || item.reason || item.message),
       formatEventDetails(item.details) || "—"]);
   } else if(recordType==="messages") {
-    headings=["时间","群友","内容"];
+    headings=["时间","发送者","内容"];
     rows=result.items.map(item=>[date(item.time),`${item.message.display_name || item.user_id} · ${item.user_id}`,
       h("div",{},h("p",{class:"item-text"},item.message.text || "[图片或其他消息]"), item.recalled ? h("span",{class:"badge"},"已撤回") : null)]);
   } else if(recordType==="members") {
     const allScopes = scopes.records === "all";
     const nameInputs = new Map();
-    headings=["QQ 号","当前昵称",allScopes ? "常用称呼（同 QQ 全部会话）" : "常用称呼（本会话）","昵称历史"];
+    headings=["用户标识","当前昵称",allScopes ? "常用称呼（同一用户 全部会话）" : "常用称呼（本会话）","昵称历史"];
     rows=result.items.map(item=>[
       h("div",{},item.user_id,allScopes ? h("span",{class:"row-note"},formatScope(item.group_id)) : null),
       item.display_name || item.nickname || "—", memberNameEditor(item, allScopes, seq, nameInputs),
@@ -1229,6 +1267,7 @@ const loadPlugins = () => page === "plugins" && refresh({viewOnly:true});
 
 async function refresh({force = true, viewOnly = false, nextOffset = offset} = {}) {
   const seq = ++navSeq;
+  clearTimeout(chatTimer);
   for (const control of document.querySelectorAll(".pager button:enabled")) {
     control.dataset.pending = "true";
     control.disabled = true;
@@ -1247,12 +1286,13 @@ async function refresh({force = true, viewOnly = false, nextOffset = offset} = {
     if (seq !== navSeq) return;
     if (!viewOnly && ["memories","records"].includes(page)) conversationChoices(page === "memories");
     const environment=$("#environment"); environment.hidden=!status.preview_mode;
-    environment.textContent=status.preview_mode?"独立预览：使用测试配置，不连接 QQ，也不会发送消息。":"";
+    environment.textContent=status.preview_mode?"独立预览：使用测试配置，不连接外部通道，也不会发送消息。":"";
     const controls=$("#scope-controls");
     controls.hidden=true;
     controls.replaceChildren();
     setHeaderActions();
     if (page === "overview") await loadOverview(seq);
+    else if (page === "chat") await loadChat(seq);
     else if (["config","persona","retrieval"].includes(page)) await loadConfig(page, seq);
     else if (["memories","memory-settings"].includes(page)) nextOffset = await renderMemories(seq, nextOffset);
     else if (page === "stickers") nextOffset = await renderStickers(seq, nextOffset);
@@ -1287,7 +1327,10 @@ async function navigate() {
     catch (error) { if (seq === navSeq) throw error; }
     if (seq !== navSeq) return;
   }
-  if(location.hash==="#channels")history.replaceState(null,"","#activity-qq");
+  if (location.hash === "#channels") {
+    const legacy = Object.keys(activityPlugins).find(key => activityPlugins[key].id === "qq");
+    history.replaceState(null, "", legacy ? "#" + legacy : "#plugins");
+  }
   const next = Object.hasOwn(pages, location.hash.slice(1)) ? location.hash.slice(1) : "overview";
   if (dirty && next === page) return;
   if (dirty) {
@@ -1324,7 +1367,7 @@ $("#cancel-editor").addEventListener("click",()=>$("#editor").close());
 window.addEventListener("hashchange",()=>run(navigate));
 window.addEventListener("beforeunload",event=>{if(dirty){event.preventDefault();event.returnValue="";}});
 run(navigate);
-for(const [key,name]of Object.entries({overview:"home",persona:"smile",config:"tool",memories:"memory",stickers:"image",plugins:"cube",retrieval:"memory",records:"file"})) {
+for(const [key,name]of Object.entries({overview:"home",chat:"chat",persona:"smile",config:"tool",memories:"memory",stickers:"image",plugins:"cube",retrieval:"memory",records:"file"})) {
   document.querySelector(`a[data-page="${key}"] span`)?.replaceChildren(icon(name));
 }
 $("#refresh span").replaceChildren(icon("refresh"));

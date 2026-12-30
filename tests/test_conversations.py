@@ -164,6 +164,7 @@ async def test_multi_conversation_runtime_shares_memory_with_source_but_keeps_ch
         sent.append((target,parts,reply_id))
         return str(len(sent))
     qq.send_to=send
+    qq.connected=True
     coordinator=Coordinator(store,qq,cfg)
     now=datetime(2026,10,21,10,tzinfo=ZoneInfo("Asia/Shanghai"))
     engine=BotEngine(store,coordinator,memory,media,stickers,ToolRegistry(),tmp_path,clock=lambda:now)

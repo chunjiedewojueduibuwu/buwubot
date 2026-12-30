@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from .admin import register_admin
+from .channels import ChannelRegistry
 from .coordinator import Coordinator
 from .engine import BotEngine
 from .memory import MemoryService
@@ -35,7 +36,8 @@ logger = logging.getLogger(__name__)
 _fault_log = None
 
 
-def create_app(data_dir: Path | None = None, *, run_bot: bool = True, port: int = 8765) -> FastAPI:
+def create_app(data_dir: Path | None = None, *, run_bot: bool = True, port: int = 8765,
+               channels: ChannelRegistry | None = None) -> FastAPI:
     load_local_env()
     directory = resolve_data_dir(data_dir)
     site_cfg = load_site_config(directory)
@@ -49,7 +51,7 @@ def create_app(data_dir: Path | None = None, *, run_bot: bool = True, port: int 
             app.state.bot = None
             app.state.site_config = site_cfg
             settings, _ = store.settings()
-            app.state.coordinator = Coordinator(store, None, settings)
+            app.state.coordinator = Coordinator(store, None, settings, channels=channels)
             app.state.memory = MemoryService(store, settings, owner_relation_tags=owner_tags)
             app.state.media = MediaStore(store, directory / "media")
             app.state.stickers = StickerService(store, settings, app.state.media)
@@ -104,8 +106,8 @@ def create_app(data_dir: Path | None = None, *, run_bot: bool = True, port: int 
         store = request.app.state.store
         settings, revision = store.settings()
         result = {
-            "mode": "setup" if not settings.ready else "not_started",
-            "configured": settings.ready,
+            "mode": "setup" if not settings.core_ready else "not_started",
+            "configured": settings.core_ready,
             "preview_mode": not run_bot,
             "config_revision": revision,
             "embedding_loaded": False,
@@ -144,7 +146,7 @@ def main():
     global _fault_log
     import uvicorn
 
-    parser = argparse.ArgumentParser(description="BuwuBot local QQ companion")
+    parser = argparse.ArgumentParser(description="BuwuBot local chat companion")
     parser.add_argument("--data-dir", type=Path, default=None)
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()

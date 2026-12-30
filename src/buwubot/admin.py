@@ -18,10 +18,10 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .affect import EMOTIONS, AffectProfile, EmotionScores
-from .channels import builtin_channels
 from .config import Settings
 from .consolidation import MemoryConsolidation
 from .conversations import ConversationRef
+from .coordinator import WorkPaused
 from .memory import KNOWLEDGE_SCOPE, MemoryProposal, core_scope
 from .memory_dynamics import DynamicsPolicy
 from .memory_maintenance import MaintenancePlan, MemoryMaintenance
@@ -29,6 +29,12 @@ from .memory_migration import MemoryMigration
 from .models import ModelClient, ModelUnavailable
 from .sticker_classification import classify
 from .store import Conflict
+from .web_chat import chat_history
+
+
+class ChatInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    text: str = Field(min_length=1, max_length=6000)
 
 
 class ConfigPatch(BaseModel):
@@ -175,7 +181,7 @@ class StickerCollectionPatch(BaseModel):
 
 def all_scopes(state, *, include_public=False):
     cfg, _ = state.store.settings()
-    keys = list(cfg.conversation_keys)
+    keys = list(cfg.chat_keys)
     if include_public:
         keys.append(KNOWLEDGE_SCOPE)
     return list(dict.fromkeys(keys))
@@ -207,8 +213,8 @@ def sticker_settings(state, cfg: Settings) -> Settings:
 
 def scoped_services(state, conversation_id=None, *, allow_public=False, allow_core=False):
     cfg, _ = state.store.settings()
-    cfg = cfg.model_copy(update={"group_id": scope_key(state, conversation_id,
-        allow_public=allow_public, allow_core=allow_core)})
+    key = scope_key(state, conversation_id, allow_public=allow_public, allow_core=allow_core)
+    cfg = cfg.model_copy(update={"group_id": key, "self_id": cfg.bot_identity(key)})
     memory, stickers = copy(state.memory), copy(state.stickers)
     memory.settings, stickers.settings = cfg, sticker_settings(state, cfg)
     return memory, stickers
@@ -226,6 +232,31 @@ def register_admin(app: FastAPI):
             raise HTTPException(422,'插件包或设置无效，请核对清单、文件和参数') from None
         except OSError:
             raise HTTPException(503,'插件文件暂时无法访问，请稍后再试') from None
+
+    @app.get("/api/chat/messages")
+    def get_chat(request: Request, limit: int = Query(80, ge=1, le=200)):
+        state = request.app.state
+        # Read receipts and outstanding jobs from the same snapshot.
+        with state.store.transaction():
+            items = chat_history(state.store, limit)
+        return {"items": items, "can_send": bool(state.bot and state.bot.local_chat_allowed())}
+
+    @app.post("/api/chat/messages", status_code=202)
+    async def submit_chat(request: Request, body: ChatInput):
+        state = request.app.state
+
+        def submit():
+            bot = state.bot
+            if bot is None or not bot.local_chat_allowed():
+                raise HTTPException(409, "请先配置人格和模型、启用运行，并确认当前允许聊天。")
+            with state.store.transaction():
+                message = bot.submit_local(body.text)
+            return {"id": message.id, "time": message.time, "status": "pending"}
+
+        try:
+            return await state.coordinator.commit(submit)
+        except WorkPaused as exc:
+            raise HTTPException(409, str(exc)) from None
 
     @app.get('/api/skill-plugins')
     def skill_plugins(request: Request):
@@ -263,7 +294,7 @@ def register_admin(app: FastAPI):
     def activity_plugins(request: Request):
         state = request.app.state
         cfg, _ = state.store.settings()
-        registry = state.bot.channels if state.bot else builtin_channels()
+        registry = (state.bot or state.coordinator).channels
         installed = state.activity_plugins.installed_map()
         items = [item for item in registry.manifests(cfg, installed=installed) if item['installed']]
         return {'items': items}
@@ -276,7 +307,7 @@ def register_admin(app: FastAPI):
                 raise HTTPException(413, '插件包不能超过 8 MiB')
             content.extend(chunk)
         state = request.app.state
-        registry = state.bot.channels if state.bot else builtin_channels()
+        registry = (state.bot or state.coordinator).channels
         installed = await skill_change(state, lambda: state.activity_plugins.install(
             bytes(content), known_channels=registry.names))
         if state.bot:
@@ -286,14 +317,13 @@ def register_admin(app: FastAPI):
     @app.patch('/api/activity-plugins/{pid}/enabled')
     async def activity_enabled(pid: str, body: SkillEnabled, request: Request):
         state = request.app.state
-        registry = state.bot.channels if state.bot else builtin_channels()
+        registry = (state.bot or state.coordinator).channels
         installed = state.activity_plugins.installed_map()
-        if pid not in installed:
+        if pid not in registry.names or pid not in installed:
             raise HTTPException(404, '活动插件未安装')
         if installed[pid]['revision'] != body.revision:
             raise HTTPException(409, '插件状态已更新，请刷新后重试')
-        factory = registry._factories.get(pid)
-        setting_key = getattr(factory, 'management', {}).get('enabled_setting', '')
+        setting_key = registry.enabled_setting(pid)
         if not setting_key:
             raise HTTPException(422, '此活动插件不支持开关')
         _, cfg_rev = state.store.settings()
@@ -314,17 +344,15 @@ def register_admin(app: FastAPI):
     def plugins(request: Request):
         state = request.app.state
         cfg, _ = state.store.settings()
-        registry = state.bot.channels if state.bot else builtin_channels()
+        registry = (state.bot or state.coordinator).channels
         installed = state.activity_plugins.installed_map() if getattr(state, 'activity_plugins', None) else None
         return {"items": registry.manifests(cfg, installed=installed),
-                "available_tools": [{"id": "search", "name": "网页搜索", "installed": False},
-                {"id": "video", "name": "视频读取", "installed": False},
-                {"id": "drawing", "name": "绘图", "installed": False}]}
+                "available_tools": state.tools.definitions()}
 
     @app.patch("/api/plugins/{plugin_id}/settings")
     async def plugin_settings(plugin_id: str, request: Request, body: ConfigPatch):
         state = request.app.state
-        registry = state.bot.channels if state.bot else builtin_channels()
+        registry = (state.bot or state.coordinator).channels
         if plugin_id not in registry.names:
             raise HTTPException(404, "活动范围插件不存在")
         if not set(body.changes) <= registry.configuration_fields(plugin_id):
@@ -742,7 +770,8 @@ def register_admin(app: FastAPI):
             if scope not in services:
                 # The query already restricted rows to this request's scopes.
                 memory = copy(state.memory)
-                memory.settings = settings.model_copy(update={"group_id": scope})
+                memory.settings = settings.model_copy(update={
+                    "group_id": scope, "self_id": settings.bot_identity(scope)})
                 services[scope] = memory, MemoryConsolidation(memory)
             return services[scope]
 

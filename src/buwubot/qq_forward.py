@@ -4,8 +4,11 @@ import json
 import math
 import re
 
+from .conversations import image_segments
 from .coordinator import WorkPaused
 from .video_links import video_references
+
+__all__ = ["FORWARD_IMAGE_LIMIT", "FORWARD_VERSION", "image_segments", "read_forward"]
 
 FORWARD_VERSION = 'images-batched-v2'
 FORWARD_IMAGE_LIMIT = 128
@@ -13,13 +16,6 @@ FORWARD_IMAGE_LIMIT = 128
 
 def _handle(value):
     return str(value) if type(value) in (str, int) and re.fullmatch(r'[!-~]{1,512}', str(value)) else None
-
-
-def image_segments(message):
-    yield from enumerate(message.segments)
-    for node in (message.forwarded or {}).get('nodes', []):
-        for position, segment in enumerate(node['images']):
-            yield 'forward:' + '.'.join(map(str,node['path'])) + f':{position}', segment
 
 
 def _nodes(response):
