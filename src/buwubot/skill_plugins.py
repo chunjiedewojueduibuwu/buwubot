@@ -28,7 +28,15 @@ from .capabilities import HookName, tool_destination
 from .channels import builtin_channels
 from .config import Settings
 from .coordinator import require_coordinator
-from .media_capabilities import HOST_CAPABILITIES, STICKERS, sticker_limits, validate_sticker_limits
+from .media_capabilities import (
+    HOST_CAPABILITIES,
+    STICKERS,
+    VISION,
+    sticker_limits,
+    validate_sticker_limits,
+    vision_api_key,
+    vision_base_url,
+)
 from .plugin_catalog import PluginCatalog
 from .plugin_compat import legacy_capabilities
 from .process_tree import contain_process
@@ -246,6 +254,18 @@ class Manifest(PluginManifest):
     def sticker_settings(self):
         return self.host_binding and self.provides[0].name == STICKERS and bool(self.settings)
 
+    def validate_host_config(self, config):
+        if not self.host_binding:
+            return
+        for field in self.settings:
+            value = field.value(config.get(field.name, field.default))
+            if field.name == 'vision_base_url':
+                config[field.name] = vision_base_url(value)
+            elif field.name == 'vision_api_key':
+                config[field.name] = vision_api_key(value)
+        if self.sticker_settings:
+            validate_sticker_limits(config)
+
     @model_validator(mode='after')
     def check_names(self):
         if self.host_binding:
@@ -257,10 +277,15 @@ class Manifest(PluginManifest):
             fields = HOST_CAPABILITIES.get((cap.name, cap.version))
             if cap.name == STICKERS and not self.settings and fields is not None:
                 return self  # Installed v1 packages predating capacity settings.
+            if cap.name == VISION and fields is not None and len(self.settings) == 1:
+                fields = {'vision_model': 'string'}  # Installed v1 packages without gateway settings.
             if (fields is None or len(self.settings) != len(fields)
                     or {f.name: f.type for f in self.settings} != fields
-                    or any(f.secret for f in self.settings)):
+                    or any(f.secret != (f.name == 'vision_api_key') for f in self.settings)):
                 raise ValueError('unknown host capability or invalid settings')
+            # A package must never choose where to send the user's inherited gateway key.
+            if any(f.name == 'vision_base_url' and f.default for f in self.settings):
+                raise ValueError('vision gateway must be configured by the user')
             if cap.name == STICKERS:
                 validate_sticker_limits({f.name: f.default for f in self.settings})
             return self
@@ -488,11 +513,7 @@ class SkillPlugins(InstalledPlugins):
             config = json.loads(row['config'])
             if not isinstance(config, dict):
                 raise TypeError('invalid plugin config')
-            if manifest.host_binding:
-                for field in manifest.settings:
-                    field.value(config.get(field.name, field.default))
-                if manifest.sticker_settings:
-                    validate_sticker_limits(config)
+            manifest.validate_host_config(config)
             if isinstance(config.get('max_concurrency'), int) and type(config.get('max_concurrency')) is int:
                 limit = max(1, min(10, config['max_concurrency']))
                 self._semaphores[row['id']] = asyncio.Semaphore(limit)
@@ -663,8 +684,7 @@ class SkillPlugins(InstalledPlugins):
         if set(changes) - fields.keys():
             raise ValueError('unknown plugin setting')
         config = json.loads(row['config']) | {key:fields[key].value(value) for key,value in changes.items()}
-        if manifest.sticker_settings:
-            validate_sticker_limits(config)
+        manifest.validate_host_config(config)
         with self.store.transaction() as db:
             if manifest.sticker_settings and apply_sticker_limits and self.catalog.nodes[manifest.key].active:
                 apply_sticker_limits(config)

@@ -203,7 +203,8 @@ class MediaStore:
         client = getattr(models, 'client', models)
         cfg = getattr(client, 'settings', None)
         identity = [context[:3000],VISION_PROMPT,INPUT_POLICY_VERSION, getattr(client, 'vision_model', ''),
-                    *[getattr(cfg,key,'') for key in ('workbuddy_url','auxiliary_model','reviewer_model')]]
+                    getattr(client, 'vision_url', getattr(cfg, 'workbuddy_url', '')),
+                    *[getattr(cfg,key,'') for key in ('auxiliary_model','reviewer_model')]]
         context_hash = hashlib.sha256(json.dumps(identity,ensure_ascii=False).encode()).hexdigest()
         key = digest, scope_key, context_hash
         pending = self._analyses.get(key)

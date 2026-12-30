@@ -116,7 +116,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Manage-BuwuBot.ps1
 在「活动插件」上传 `dist/activities/` 下的活动包，在「工具与能力」上传 `dist/skills/` 下的工具包或 `dist/capabilities/` 下的能力包。单包上限为 8 MiB。新安装的插件默认停用。若旧库保存了 `learning_enabled=true`，手动安装[自主学习](plugins/activities/learning/README.md)后会恢复该启用设置。未安装该活动时不会执行学习任务。已安装的 QQ 活动沿用原有的 `qq_enabled` 开关。
 
 - [搜索与网页读取](plugins/skills/web_search/README.md)：基于公开搜索 RSS 与静态网页提取，无需搜索密钥；不支持需要登录、验证码、动态渲染或 PDF 的页面。
-- [视觉理解](plugins/capabilities/vision/README.md)为来图、合并转发和视频画面提供识图能力。可在插件设置里指定同一网关的多模态模型，留空沿用后台辅助模型，后台辅助模型也留空则使用主模型。
+- [视觉理解](plugins/capabilities/vision/README.md)为来图、合并转发和视频画面提供识图能力。可单独设置多模态模型、接口地址和密钥。模型名留空时沿用后台辅助模型，后台辅助模型也留空则使用主模型。地址和密钥分别默认复用主模型配置，只填写地址会将主模型密钥发送到该网关。
 - [表情包库](plugins/capabilities/stickers/README.md)支持手动导入、分类、编辑和发送。启用视觉理解后还会识别精选导入的图片，并可自动收藏来图。两个能力均需单独安装和启用。升级后原有表情和图片文件仍保留，重新启用即可使用。
 - [B 站视频读取](plugins/skills/bilibili_video/README.md)可读取公开字幕。音轨转写和画面采样需要服务环境 `PATH` 中的 `ffmpeg` 和 `ffprobe`。画面还需启用视觉理解，音轨转写需先准备独立语音环境。
 - [群内骰娘](plugins/skills/dice/README.md)：支持 `.r` / `.rd` / `.ra` / `.rh` 等标准指令实时直通回复（断线不补回），并支持自然语言聊天调用掷骰。

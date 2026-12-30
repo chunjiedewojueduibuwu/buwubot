@@ -20,7 +20,7 @@ from buwubot.app import create_app
 from buwubot.capabilities import CapabilityRegistry
 from buwubot.config import Settings
 from buwubot.coordinator import WorkPaused
-from buwubot.models import Completion, ModelClient
+from buwubot.models import Completion, HealthModelClient, ModelClient, ModelUnavailable
 from buwubot.stickers import StickerCandidate
 
 NOW = datetime(2026, 10, 21, 10, tzinfo=ZoneInfo('Asia/Shanghai'))
@@ -161,6 +161,122 @@ async def test_vision_model_selection_and_disable_at_request_boundary():
             await client.call('vision', [])
         assert calls == [settings.primary_model, 'aux', 'flash']
         assert settings.auxiliary_model == 'aux'
+
+
+@pytest.mark.parametrize('base_url,key,expected_base,expected_key', [
+    (' https://vision.test/api/v1/ ', 'image-fixture', 'https://vision.test/api/v1', 'image-fixture'),
+    ('http://vision.test:8080/v1/chat/completions', '', 'http://vision.test:8080/v1', 'core-fixture'),
+    ('', 'image-fixture', 'https://core.test/v1', 'image-fixture'),
+    ('', '', 'https://core.test/v1', 'core-fixture'),
+    ('  ', '  ', 'https://core.test/v1', 'core-fixture'),
+])
+async def test_vision_gateway_and_key_are_independent(base_url, key, expected_base, expected_key):
+    registry = CapabilityRegistry()
+    bind_media(registry, 'vision', configurations={'skill:vision': {
+        'vision_model': 'image-model', 'vision_base_url': base_url, 'vision_api_key': key}})
+    settings = Settings(workbuddy_url='https://core.test/v1/', workbuddy_key='core-fixture')
+    calls = []
+
+    def respond(request):
+        calls.append((str(request.url), request.headers['authorization'], json.loads(request.content)['model']))
+        return httpx.Response(200, json={'choices': [{'message': {'content': 'ok'}}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        client = ModelClient(settings, http=http, capabilities=registry)
+        await client.call('vision', [])
+        await client.call('primary', [])
+    assert calls == [
+        (expected_base + '/chat/completions', 'Bearer ' + expected_key, 'image-model'),
+        ('https://core.test/v1/chat/completions', 'Bearer core-fixture', settings.primary_model),
+    ]
+
+
+async def test_vision_gateway_cooldown_is_isolated(caplog):
+    caplog.set_level('INFO')
+    registry = CapabilityRegistry()
+    bind_media(registry, 'vision', configurations={'skill:vision': {
+        'vision_base_url': 'https://vision.test', 'vision_api_key': 'image-fixture'}})
+    settings = Settings(workbuddy_url='https://core.test', workbuddy_key='core-fixture')
+    calls = []
+
+    def respond(request):
+        calls.append(request.url.host)
+        if request.url.host == 'vision.test':
+            return httpx.Response(429, headers={'Retry-After': '60'}, text='image-fixture')
+        return httpx.Response(200, json={'choices': [{'message': {'content': 'ok'}}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        models = HealthModelClient(ModelClient(settings, http=http, capabilities=registry))
+        with pytest.raises(ModelUnavailable) as failed:
+            await models.call('vision', [])
+        assert failed.value.retry_after >= 60 and 'image-fixture' not in str(failed.value)
+        with pytest.raises(ModelUnavailable) as waiting:
+            await models.call('vision', [])
+        assert waiting.value.circuit_open and waiting.value.lane == 'vision'
+        assert (await models.call('primary', [])).content == 'ok'
+        assert models.status == 'available'
+    assert calls == ['vision.test', 'core.test']
+    assert 'image-fixture' not in caplog.text
+
+
+async def test_vision_retry_stops_when_credentials_change():
+    registry = CapabilityRegistry()
+    config = {'vision_base_url': 'https://vision.test/v1', 'vision_api_key': 'before'}
+    bind_media(registry, 'vision', configurations={'skill:vision': config})
+    calls = []
+
+    def respond(request):
+        calls.append(request.url.host)
+        config['vision_api_key'] = 'after'
+        bind_media(registry, 'vision', configurations={'skill:vision': config})
+        return httpx.Response(503)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        client = ModelClient(Settings(workbuddy_key='core-fixture'), http=http, capabilities=registry)
+        with pytest.raises(WorkPaused):
+            await client.call('vision', [])
+    assert calls == ['vision.test']
+
+
+def test_vision_settings_validate_url_and_hide_saved_key(tmp_path):
+    endpoint = '/api/skill-plugins/vision/settings'
+    with TestClient(create_app(tmp_path, run_bot=False), base_url='http://127.0.0.1') as client:
+        enable_media(client, 'vision')
+        for url in ('file:///tmp/model', 'ftp://vision.test', 'https://', 'http://bad host',
+                    'https://x:99999', 'https://user@vision.test', 'https://vision.test/v1?q=1',
+                    'https://vision.test/v1#fragment'):
+            rejected = client.patch(endpoint, json={'revision': 2, 'changes': {
+                'vision_base_url': url, 'vision_api_key': 'image-fixture'}})
+            assert rejected.status_code == 422 and 'image-fixture' not in rejected.text
+        saved = client.patch(endpoint, json={'revision': 2, 'changes': {
+            'vision_base_url': 'https://vision.test/v1/', 'vision_api_key': 'image-fixture'}})
+        assert saved.status_code == 200 and 'image-fixture' not in saved.text
+        assert saved.json()['config']['vision_base_url'] == 'https://vision.test/v1'
+        assert client.patch(endpoint, json={'revision': 3, 'changes': {'vision_model': 'flash'}}).is_success
+    with TestClient(create_app(tmp_path, run_bot=False), base_url='http://127.0.0.1') as client:
+        registry = client.app.state.tools.capabilities
+        assert registry.host_config('vision.understand')['vision_api_key'] == 'image-fixture'
+        listing = client.get('/api/skill-plugins')
+        assert 'image-fixture' not in listing.text
+        assert 'image-fixture' not in client.get('/api/plugins').text
+        plugin, = listing.json()['items']
+        assert 'vision_api_key' not in plugin['config']
+        assert plugin['secret_fields_set'] == ['vision_api_key']
+        cleared = client.patch(endpoint, json={'revision': plugin['revision'], 'changes': {'vision_api_key': ''}})
+        assert cleared.json()['secret_fields_set'] == []
+        assert registry.host_config('vision.understand')['vision_api_key'] == ''
+
+
+def test_local_sticker_import_can_use_only_the_vision_key(tmp_path, monkeypatch):
+    classify = AsyncMock(return_value=SimpleNamespace(category='开心', meaning='笑', tags=[]))
+    monkeypatch.setattr('buwubot.admin.classify', classify)
+    with TestClient(create_app(tmp_path, run_bot=False), base_url='http://127.0.0.1') as client:
+        enable_media(client, 'stickers', 'vision')
+        assert client.patch('/api/skill-plugins/vision/settings', json={
+            'revision': 2, 'changes': {'vision_api_key': 'image-fixture'}}).is_success
+        body = {'filename': 'red.png', 'content_base64': base64.b64encode(image_bytes('red')).decode()}
+        assert client.post('/api/stickers/import', json=body).json()['item']['meaning'] == '笑'
+        classify.assert_awaited_once()
 
 
 def test_inactive_library_leaves_legacy_schema_untouched(tmp_path):

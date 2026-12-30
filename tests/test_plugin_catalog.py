@@ -40,7 +40,8 @@ def test_optional_media_bindings_follow_catalog_and_restart(tmp_path):
         enable_media(client, 'stickers')
         installed = install(client, media_package('vision')).json()
         assert not installed['active'] and not registry.providers('vision.understand')
-        assert installed['config'] == {'vision_model': ''}
+        assert installed['config'] == {'vision_model': '', 'vision_base_url': ''}
+        assert installed['secret_fields_set'] == []
         assert registry.providers('reply.stickers')[0].provider == 'skill:stickers'
         assert toggle(client, 'vision').json()['active']
         assert registry.providers('vision.understand')[0].provider == 'skill:vision'
@@ -60,6 +61,32 @@ def test_optional_media_bindings_follow_catalog_and_restart(tmp_path):
         assert library['active'] and not library['optional_capabilities'][0]['available']
         assert remove(client, 'stickers', 2).status_code == 200
         assert not registry.providers('reply.stickers') and client.get('/api/stickers').status_code == 404
+
+
+def test_vision_legacy_manifest_and_gateway_safeguards(tmp_path):
+    with ZipFile(io.BytesIO(media_package('vision'))) as archive:
+        manifest = json.loads(archive.read('plugin.json'))
+    fields = {field['name']: field for field in manifest['settings']}
+
+    def package_with(settings):
+        buf = io.BytesIO()
+        with ZipFile(buf, 'w') as archive:
+            archive.writestr('plugin.json', json.dumps(manifest | {'settings': settings}))
+        return buf.getvalue()
+
+    with TestClient(create_app(tmp_path, run_bot=False), base_url=BASE) as client:
+        model, url, key = (fields[name] for name in ('vision_model', 'vision_base_url', 'vision_api_key'))
+        assert install(client, package_with([model, url, key | {'secret': False}])).status_code == 422
+        supplied = url | {'default': 'https://packaged.test/v1'}
+        assert install(client, package_with([model, supplied, key])).status_code == 422
+        assert install(client, package_with([model])).json()['config'] == {'vision_model': ''}
+        assert toggle(client, 'vision').json()['active']
+        saved = client.patch('/api/skill-plugins/vision/settings', json={
+            'revision': 2, 'changes': {'vision_model': 'legacy'}})
+        assert saved.json()['config'] == {'vision_model': 'legacy'}
+    with TestClient(create_app(tmp_path, run_bot=False), base_url=BASE) as client:
+        config = client.app.state.tools.capabilities.host_config('vision.understand')
+        assert config == {'vision_model': 'legacy'}
 
 
 def skill(pid, **changes):

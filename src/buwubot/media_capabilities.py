@@ -2,6 +2,8 @@
 
 import json
 
+from pydantic import AnyHttpUrl, TypeAdapter
+
 from .config import WEB_CHAT
 from .conversations import ConversationRef
 
@@ -9,9 +11,31 @@ VISION = 'vision.understand'
 STICKERS = 'reply.stickers'
 STICKER_LIMITS = {'sticker_total': 10000, 'sticker_per_category': 2000}
 HOST_CAPABILITIES = {
-    (VISION, 1): {'vision_model': 'string'},
+    (VISION, 1): dict.fromkeys(('vision_model', 'vision_base_url', 'vision_api_key'), 'string'),
     (STICKERS, 1): dict.fromkeys(STICKER_LIMITS, 'integer'),
 }
+_HTTP_URL = TypeAdapter(AnyHttpUrl)
+
+
+def vision_base_url(value: str) -> str:
+    value = value.strip()
+    if not value:
+        return ''
+    url = _HTTP_URL.validate_python(value, strict=True)
+    if (not url.host or url.port == 0 or url.username is not None or url.password is not None
+            or url.query is not None or url.fragment is not None):
+        raise ValueError('invalid vision gateway base URL')
+    base = str(url).rstrip('/')
+    if (url.path or '').rstrip('/').endswith('/chat/completions'):
+        base = base.removesuffix('/chat/completions').rstrip('/')
+    return base
+
+
+def vision_api_key(value: str) -> str:
+    value = value.strip()
+    if not value.isascii() or not value.isprintable():
+        raise ValueError('invalid vision API key')
+    return value
 
 
 def validate_sticker_limits(overrides):

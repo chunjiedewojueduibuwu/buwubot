@@ -174,6 +174,9 @@ async def test_image_analysis_cache_tracks_model_and_prompt_changes(tmp_path,mon
         monkeypatch.setattr(module,'VISION_PROMPT',module.VISION_PROMPT+'\nUpdated analysis rule.')
         await media.analyze(asset['hash'],'same context',models,scope_key='123')
         assert models.calls == 3
+        getattr(models, 'client', models).vision_url = 'https://vision.test/v1'
+        await media.analyze(asset['hash'],'same context',models,scope_key='123')
+        assert models.calls == 4
     finally:
         store.close()
 

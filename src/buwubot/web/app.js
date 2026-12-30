@@ -985,7 +985,10 @@ async function loadChat(seq) {
 function showEditor(title, fields, save, submitLabel="保存") {
   $("#edit-title").textContent = title; $("#edit-error").textContent = "";
   $("#edit-form").querySelector('[type="submit"]').textContent=submitLabel;
-  $("#edit-fields").replaceChildren(...visibleChildren(fields));
+  const container = $("#edit-fields");
+  container.replaceChildren(...visibleChildren(fields));
+  const first = container.querySelector(':is(input, textarea, select):enabled:not([type="hidden"])');
+  if (first) first.autofocus = true;
   $("#edit-form").onsubmit = async(event)=>{
     event.preventDefault(); event.submitter.disabled = true;
     try {

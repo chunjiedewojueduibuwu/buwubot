@@ -22,7 +22,7 @@ from .config import WEB_CHAT, Settings
 from .consolidation import MemoryConsolidation
 from .conversations import ConversationRef
 from .coordinator import WorkPaused
-from .media_capabilities import sticker_limits, stickers_available, vision_available
+from .media_capabilities import VISION, sticker_limits, stickers_available, vision_available
 from .memory import KNOWLEDGE_SCOPE, MemoryProposal, core_scope
 from .memory_dynamics import DynamicsPolicy
 from .memory_maintenance import MaintenancePlan, MemoryMaintenance
@@ -964,8 +964,9 @@ def register_admin(app: FastAPI):
         category, tags = "精选", []
         meaning = Path(body.filename).stem.strip()[:40] or "手动精选表情包"
         assessment = None
-        if (vision_available(state.tools.capabilities)
-                and (account != LOCAL_STICKER_ACCOUNT or cfg.workbuddy_key.get_secret_value())):
+        vision = state.tools.capabilities.host_config(VISION)
+        if vision is not None and (account != LOCAL_STICKER_ACCOUNT or cfg.workbuddy_key.get_secret_value()
+                                   or vision.get('vision_api_key', '').strip()):
             models = getattr(state.bot, "models", None)
             owned_client = ModelClient(cfg, capabilities=state.tools.capabilities) if models is None else None
             try:

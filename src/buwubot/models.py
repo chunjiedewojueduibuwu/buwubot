@@ -13,10 +13,11 @@ from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
+from pydantic import SecretStr
 
 from .config import Settings
 from .coordinator import WorkPaused
-from .media_capabilities import VISION
+from .media_capabilities import VISION, vision_api_key, vision_base_url
 from .schedule import SHANGHAI
 
 logger = logging.getLogger(__name__)
@@ -202,13 +203,23 @@ class ModelClient:
         self._chat_probe_at = {}
         self._nonstreaming_models = set()
 
-    @property
-    def vision_model(self):
+    def _vision_target(self) -> tuple[str, str, SecretStr]:
         config = self.capabilities.host_config(VISION) if self.capabilities is not None else {}
         if config is None:
             raise WorkPaused('视觉理解已停用')
-        return (config.get('vision_model', '').strip() or self.settings.auxiliary_model.strip()
-                or self.settings.primary_model)
+        model = (config.get('vision_model', '').strip() or self.settings.auxiliary_model.strip()
+                 or self.settings.primary_model)
+        url = vision_base_url(config.get('vision_base_url', '')) or self.settings.workbuddy_url
+        key = vision_api_key(config.get('vision_api_key', ''))
+        return model, url, SecretStr(key) if key else self.settings.workbuddy_key
+
+    @property
+    def vision_model(self):
+        return self._vision_target()[0]
+
+    @property
+    def vision_url(self):
+        return self._vision_target()[1]
 
     def prioritize(self, role):
         if model_lane(role) == 'primary' and role != 'primary' and self.before_primary:
@@ -354,7 +365,8 @@ class ModelClient:
             choices = [cfg.reviewer_model, cfg.auxiliary_model]
         elif role == 'vision':
             # A review-only model is not evidence of image-input support.
-            choices = [self.vision_model]
+            model, url, key = self._vision_target()
+            choices = [model]
         else:
             choices = [cfg.auxiliary_model, cfg.reviewer_model]
         choices = [model for model in dict.fromkeys(choices) if model != exclude_model]
@@ -394,7 +406,7 @@ class ModelClient:
             try:
                 async with asyncio.timeout(deadline):
                     while True:
-                        if role == 'vision' and model != self.vision_model:
+                        if role == 'vision' and (model, url, key) != self._vision_target():
                             raise WorkPaused('视觉模型配置已更改')
                         async with self.http.stream(
                             "POST", url.rstrip("/") + "/chat/completions", json=body,

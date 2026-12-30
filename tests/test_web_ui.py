@@ -44,6 +44,10 @@ class Node {
   }
   querySelector(selector) {
     if (selector === '[type="submit"]') return [...this.descendants()].find(node => node.type === "submit");
+    if (selector === ':is(input, textarea, select):enabled:not([type="hidden"])') {
+      return [...this.descendants()].find(node =>
+        ["input", "textarea", "select"].includes(node.localName) && !node.disabled && node.type !== "hidden");
+    }
     return [...this.descendants()].find(node => node.className?.split(" ").includes(selector.slice(1)));
   }
   replaceChildren(...values) { this.children = []; this.append(...values); }
@@ -77,7 +81,7 @@ const document = {
     return nodes.get(key);
   },
   querySelectorAll: selector => selector === "#sidebar nav a" ? [memoryLink] : [],
-  createElement: () => new Node(),
+  createElement: localName => Object.assign(new Node(), {localName}),
   createElementNS: () => new Node(),
   createDocumentFragment: () => new Node(),
 };
@@ -556,11 +560,17 @@ def test_async_views_and_conversation_isolation():
   form.append(submitter);
   skillSettingsEditor(library);
   const capacities = $("#edit-fields").elements;
+  assert.equal(capacities.sticker_total.autofocus, true);
+  assert.ok(!capacities.sticker_per_category.autofocus);
   assert.equal(capacities.sticker_total.value, 75);
   assert.equal(capacities.sticker_per_category.value, 20);
   assert.equal(capacities.sticker_total.max, 10000);
   assert.equal(capacities.sticker_per_category.max, 2000);
   $("#editor").close();
+  const note = h("textarea", {name:"note"});
+  showEditor("编辑", [h("input", {type:"hidden"}), h("input", {disabled:true}), note], () => {});
+  assert.equal(note.autofocus, true);
+  editor.close();
   showEditor("容量设置", [], () => patchSettings("skill-plugins/stickers/settings",
     {revision:2, changes:{sticker_total:1}}));
   for (const confirm of [false, true]) {
