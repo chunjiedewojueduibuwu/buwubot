@@ -96,7 +96,7 @@ async def test_local_chat_without_installed_plugins(tmp_path, monkeypatch, saved
         assert (await client.get(endpoint, params={"limit": 1})).json()["items"] == items[1:]
         assert (await client.get(endpoint, params={"limit": 201})).status_code == 422
         assert len(prompts) == 1 and prompts[0]["reply_destination"] == WEB_CHAT
-        assert prompts[0]["tools"] == []
+        assert [tool["name"] for tool in prompts[0]["tools"]] == ["search_chat_history"]
         if sticker_id:
             assert [s["id"] for s in prompts[0]["stickers"]] == [sticker_id]
         else:

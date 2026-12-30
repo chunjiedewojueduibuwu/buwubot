@@ -233,10 +233,10 @@ def test_legacy_qq_database_reopens_with_installed_activity(tmp_path):
             assert not bot.tools.capabilities.providers(name, destination=WEB_CHAT)
         row = bot.store.rows("SELECT manifest,digest FROM activity_plugins WHERE id='qq'")[0]
         assert row["manifest"] == manifest and row["digest"] == digest
-        assert [spec["name"] for spec in bot._chat_tools("123")] == ["qq_operation"]
+        assert {spec["name"] for spec in bot._chat_tools("123")} == {"qq_operation", "search_chat_history"}
         catalog = client.get("/api/plugins").json()["available_tools"]
         assert catalog == client.get("/api/tools").json()["items"] == bot._chat_tools("123")
-        assert bot._chat_tools(WEB_CHAT) == []
+        assert [spec["name"] for spec in bot._chat_tools(WEB_CHAT)] == ["search_chat_history"]
         for key, mid in (("group:123", "123:id:1"), ("private:22", "private:22:id:2")):
             ref = ConversationRef.from_key(key)
             assert bot.channels.resolve(ref) is bot.qq

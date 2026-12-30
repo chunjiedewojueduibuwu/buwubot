@@ -43,6 +43,7 @@ from .process_tree import contain_process
 from .store import Conflict
 from .tools import ToolRegistry, ToolResult
 
+BUILTIN_TOOLS = frozenset({'qq_operation', 'learning_schedule', 'search_chat_history'})
 RESERVED = {'con', 'prn', 'aux', 'nul', *(f'com{n}' for n in range(1,10)),
             *(f'lpt{n}' for n in range(1,10))}
 
@@ -508,8 +509,8 @@ class SkillPlugins(InstalledPlugins):
             return None
         self._detach(row['id'])
         try:
-            if any(tool.name == 'qq_operation' for tool in manifest.tools):
-                raise ValueError('tool name belongs to the QQ channel')
+            if any(tool.name in BUILTIN_TOOLS for tool in manifest.tools):
+                raise ValueError('tool name belongs to a built-in tool')
             config = json.loads(row['config'])
             if not isinstance(config, dict):
                 raise TypeError('invalid plugin config')
@@ -662,8 +663,8 @@ class SkillPlugins(InstalledPlugins):
 
     def install(self, package: bytes):
         with self._installation(package) as (db, manifest, digest):
-            if any(tool.name == 'qq_operation' for tool in manifest.tools):
-                raise ValueError('tool name belongs to the QQ channel')
+            if any(tool.name in BUILTIN_TOOLS for tool in manifest.tools):
+                raise ValueError('tool name belongs to a built-in tool')
             existing = {tool['name'] for tool in self.tools.definitions()}
             for node in self.catalog.nodes.values():
                 if node.manifest.plugin_type != 'activity':

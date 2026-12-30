@@ -24,7 +24,7 @@ def test_clean_install_has_no_identity_secrets_or_enabled_channels(tmp_path):
         assert not state["qq_connected"] and not state["embedding_loaded"]
         assert state["qq_mode"] == "uninstalled"
         assert client.app.state.bot.qq is None
-        assert client.get("/api/tools").json()["items"] == []
+        assert [item["name"] for item in client.get("/api/tools").json()["items"]] == ["search_chat_history"]
         assert client.get("/api/activity-plugins").json()["items"] == []
 
 

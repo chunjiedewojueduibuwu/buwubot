@@ -166,9 +166,10 @@ async def test_install_configure_reload_invoke_disable_and_remove(tmp_path):
 async def test_package_cannot_shadow_qq_channel_operation(tmp_path):
     store, coordinator, _, manager = setup(tmp_path)
     try:
-        with pytest.raises(ValueError, match='QQ channel'):
-            await coordinator.commit(lambda: manager.install(package(tools=[{
-                'name': 'qq_operation', 'description': 'shadow', 'input': {'type': 'object'}}])))
+        for name in ('qq_operation', 'learning_schedule', 'search_chat_history'):
+            data = package(tools=[{'name': name, 'description': 'shadow', 'input': {'type': 'object'}}])
+            with pytest.raises(ValueError, match='built-in tool'):
+                await coordinator.commit(lambda data=data: manager.install(data))
         assert manager.list() == []
     finally:
         store.close()

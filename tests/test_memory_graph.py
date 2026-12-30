@@ -3,9 +3,11 @@ import json
 import pytest
 from test_memory import proposal, setup_memory
 
+from buwubot.config import WEB_CHAT
 from buwubot.memory_graph import MemoryGraph
 from buwubot.models import Completion
 from buwubot.store import Conflict
+from buwubot.web_chat import LocalWebChannel
 
 
 async def facts(tmp_path):
@@ -24,6 +26,44 @@ async def facts(tmp_path):
 def mention(mid, **updates):
     return {'memory_id': mid, 'expected_revision': 1, 'node_type': 'person',
             'name': 'Alias Alpha', 'aliases': ['Alpha'], 'confidence': .9} | updates
+
+
+@pytest.mark.parametrize("key, expected", [
+    ("123", "qq:22"), ("private:22", "qq:22"), (WEB_CHAT, "web:web:local"),
+])
+async def test_person_identity_and_context_use_the_channel(tmp_path, key, expected):
+    store, memory, coordinator = setup_memory(tmp_path)
+    try:
+        cfg, revision = store.settings()
+        cfg.private_ids = ["22"]
+        store.save_settings(cfg, revision)
+        memory.settings = cfg.scoped(key)
+        source = memory.archive.get("123:id:1")
+        if key == WEB_CHAT:
+            source = memory.archive.accept(LocalWebChannel.incoming("Alias Alpha lives in Harbor.", 101), cfg)
+        elif key == "private:22":
+            source = memory.archive.accept({
+                "time": 101, "post_type": "message", "message_type": "private",
+                "user_id": 22, "self_id": 11, "message_id": 2, "sender": {"nickname": "Alpha"},
+                "message": [{"type": "text", "data": {"text": "Alias Alpha lives in Harbor."}}],
+            }, cfg)
+        fact = proposal().model_copy(update={
+            "group_id": key, "subject_id": source.user_id, "source_message_ids": [source.id],
+            "content": "Alias Alpha lives in Harbor.", "tier": "important",
+        })
+        mid = await coordinator.commit(lambda: memory.commit(fact, reviewed=True))
+        graph = MemoryGraph(memory)
+        drafts = [mention(mid), mention(mid, node_type="place", name="Harbor", aliases=[])]
+        edge = {"source_index": 0, "target_index": 1, "relation_type": "located_at",
+                "evidence_memory_ids": [mid], "summary": "Lives in Harbor.", "confidence": .9}
+        await coordinator.commit(lambda: graph.apply(
+            drafts, edges=[edge], origin_model=cfg.primary_model, reviewed=True))
+        assert graph.lookup("Alpha")[0]["identity_key"] == expected
+        # An unrelated record can reach this edge only via the subject identity.
+        context = graph.context([{"id": "other", "subject_id": source.user_id}])
+        assert [item["summary"] for item in context] == ["Lives in Harbor."]
+    finally:
+        store.close()
 
 
 async def test_exact_aliases_keep_same_names_on_different_accounts_separate_and_read_only(tmp_path):

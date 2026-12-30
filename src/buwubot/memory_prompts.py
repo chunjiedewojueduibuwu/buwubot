@@ -63,8 +63,8 @@ merges最多24组，只使用mergeable_ids，每组至少一个focus，每条记
 保留内容最完整、条件最准确的目标；结果保留全部重复记录中的最高普通层级，内容和原事件时间保持原样，
 其他重复条目只归档，原版本/来源保留。每合并一条重复记忆由程序按分层参数算一次轻微回想增强，
 不改原事件时间；同批重试不重复增强，不由模型指定强度，不改情绪层。普通扫描、索引和提炼仍不增强。
-不自动合并QQ身份，即使已知是小号也保留账号及对应称呼；昵称相同不构成重复事实依据。
-人物用QQ身份，昵称可相同或变化，小号关系要有明确证据。时间/否定/来源条件必须保留。
+人物用账号身份（如 QQ 号或用户 ID）区分。昵称可相同或变化，不能据此认定事实重复。
+小号关系要有明确证据，即使已知是小号也不合并账号，保留各自称呼。时间/否定/来源条件必须保留。
 普通提炼不生成core；只有growth_kind由程序转为可成长核心条目。固定人设、原始记录和情绪不可修改，不输出思维链。
 本阶段不输出recent/feeling分层或昵称处理规则；只输出上述三类操作。普通细节留原库，
 secondary是可复用但相对次要的精炼要点，important是稳定昵称/身份/偏好或关键经历。
@@ -93,7 +93,7 @@ Optional entity_mentions is a list of {"memory_id":"focus record id","expected_r
 "discriminator":"explicit distinction, or empty","confidence":0.9}.
 Only annotate current focus records. Every name/alias must appear in that record's content/tags;
 do not infer aliases from nearby people or use member-directory names as evidence.
-Person identity comes from the source memory's subject_id QQ, never from a shared display name.
+Use the source memory's subject_id as the account identity, regardless of shared display names.
 Do not annotate a person when subject_id is empty. Same-name accounts stay separate;
 non-person homonyms require an explicit discriminator. The discriminator MUST be an exact
 text fragment present in that SAME memory's content/tags (e.g. an actually written location).
@@ -188,7 +188,7 @@ tags不得自行填写persona_growth:开头的保留标记，程序根据growth_
 独立审核必须逐项核对固定人设不变、核心成长有实际来源、否定/条件与隐私，冲突或证据不足拒绝，不以文风自然为通过依据。
 """
 OWNER_TEACHING_RULES = """【主号明确教导，与自然成长分开】
-owner_qq和owner_teaching_messages由程序从原消息提供。只有该QQ本人在本次正文中明确教助手表达/相处方式，
+owner_qq和owner_teaching_messages由程序从原消息提供。只有该账号本人在本次正文中明确教助手表达/相处方式，
 如纠正“以后别用这个说法”“可以这样回应”，才可提出直接教导；这不需要两次独立经历或24小时冷却。
 明确指出助手某种表达不好听/很AI，也可提炼该表达在当前同类场景中的调整，不要求反复提醒或额外说“以后”。
 泛泛骂AI、谈别人的用语或无具体对象的笑话不能据此提炼；不能将一次批评扩成所有场景的永久禁令。
@@ -256,7 +256,7 @@ explain a reference but cannot supply an unlisted claim. Reject a distillation t
 information from a different source. Dates must match original local_time or an explicitly stated
 date in those bound records; the runtime date is not evidence that an old event happened today.
 An entity_edge may optionally supersede an exact supplied existing_entity_edges id when
-new original evidence explicitly replaces the SAME source entity's predicate. Check source QQ,
+new original evidence explicitly replaces the SAME source entity's predicate. Check the source account,
 predicate and event order; do not confuse retaining the old relation as closed history with
 editing core settings or merging the old fact. Changed location is not a duplicate fact.
 The program preserves original memories and marks only the old edge valid_to; unknown or
@@ -266,7 +266,7 @@ Check entity_edges against all bound evidence: validate both endpoint references
 type, direction, conditions and time. Co-occurrence is not enough; reject unsupported relationships.
 Check entity_mentions against exact focus record revisions and text/tags:
 name and aliases must refer to the same entity, not arbitrary nearby names. Person names belong to
-that record's subject_id QQ; no inferred account merge. Reject unsupported entity types or aliases.
+the account identified by that record's subject_id. Reject inferred account merges and unsupported entity types or aliases.
 The subject_id restriction applies ONLY to person entities. A person's memory can also mention
 a work, place, product or topic: subject_id identifies the person, not the type of every entity
 mentioned in their sentence. For example, a named game in a person's question may be annotated
@@ -279,7 +279,7 @@ distillations的全部来源必须在mutable_ids、至少一端focus且同人物
 知识或可复用约定也可提炼，不需要所有提炼都是稳定偏好；不得把他人说法升级成已核实知识或擅长。
 merges限mergeable_ids中的真正重复事实，需有duplicate关系，结果保留目标和来源中的最高普通层级。
 合并沿用目标正文并保留原版本和来源，不需要在distillations里再提供合并正文。
-同主题不同事实、时间变化、不同QQ或同名小号不能直接合并；感受只记主观经历，不改强度。
+同主题不同事实、时间变化、不同账号或同名小号不能直接合并。感受只记主观经历，不改强度。
 固定人设不可自动改；普通合并不得覆盖人工维护。只有具备独立经历及当前核心版本的growth_kind提炼
 可经target_core_id更新可成长核心条目，不能以此修改固定身份或关系。无法支持任何一条就拒绝整批。
 只返回JSON {"approved":true或false,"reason":"简短依据"}，不输出思维链。

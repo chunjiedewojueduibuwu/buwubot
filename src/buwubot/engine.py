@@ -12,7 +12,7 @@ from contextlib import suppress
 from copy import copy
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from functools import cached_property
+from functools import cached_property, partial
 from itertools import groupby
 from pathlib import Path
 from urllib.parse import urlparse
@@ -28,6 +28,14 @@ from .chat_prompts import (
     REPLY_PROMPT,
     REPLY_STYLE_TASKS,
     TOOL_REPLY_PROMPT,
+)
+from .chat_tools import (
+    HISTORY_DESCRIPTION,
+    HISTORY_SCHEMA,
+    LEARNING_DESCRIPTION,
+    LEARNING_SCHEMA,
+    learning_schedule,
+    search_chat_history,
 )
 from .config import WEB_CHAT
 from .consolidation import ConsolidationPlan, InsufficientMemoryEvidence, MemoryConsolidation
@@ -215,7 +223,10 @@ class BotEngine:
         self.coordinator.allowed = self.allowed
         self.coordinator.send_allowed = self._send_allowed
         self.coordinator.optional_send_allowed = self.owner_initiative_allowed
+        self.tools.register("search_chat_history", partial(search_chat_history, self),
+                            description=HISTORY_DESCRIPTION, input_schema=HISTORY_SCHEMA)
         self._qq_tool_bound = False
+        self._learning_tool_bound = False
         self._sync_channel_tools()
 
     @cached_property
@@ -234,6 +245,15 @@ class BotEngine:
         elif not enabled and self._qq_tool_bound:
             self.tools.unregister("qq_operation")
             self._qq_tool_bound = False
+
+        learning = not self._stopping and self.settings.learning_enabled and self.activity_active("learning")
+        if learning and not self._learning_tool_bound:
+            self.tools.register("learning_schedule", partial(learning_schedule, self),
+                                description=LEARNING_DESCRIPTION, input_schema=LEARNING_SCHEMA)
+            self._learning_tool_bound = True
+        elif not learning and self._learning_tool_bound:
+            self.tools.unregister("learning_schedule")
+            self._learning_tool_bound = False
 
     def _tool_allowed(self, name, key):
         return (self.tools.model_visible(name) and self.tools.can_deliver(name, key)
@@ -675,6 +695,8 @@ class BotEngine:
             await self.channels.deactivate(name)
         self.qq = None
         self._sync_channel_tools()
+        if "search_chat_history" in self.tools.handlers:
+            self.tools.unregister("search_chat_history")
 
     def submit_local(self, text: str) -> Message:
         """Called under the coordinator lock with the inbox transaction open."""

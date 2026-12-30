@@ -348,7 +348,7 @@ async def test_text_destination_filters_declared_and_legacy_media_tools(tmp_path
     try:
         await engine.coordinator.commit(lambda: skills.install(data))
         await engine.coordinator.commit(lambda: skills.set_enabled("sample", True, expected_revision=1))
-        assert [t["name"] for t in engine._chat_tools(WEB_CHAT)] == ["read_text"]
+        assert {t["name"] for t in engine._chat_tools(WEB_CHAT)} == {"read_text", "search_chat_history"}
         assert set(media) <= {t["name"] for t in engine._chat_tools("123")}
         for name in media:
             result = await engine.tools.invoke(name, {}, destination=WEB_CHAT)
@@ -374,7 +374,7 @@ async def test_disconnected_qq_does_not_block_local_replies(tmp_path):
         assert engine.consolidation_allowed()
         assert engine.local_chat_allowed() and not engine.coordinator.send_allowed("123")
         assert "qq_operation" in engine.tools.handlers
-        assert engine._chat_tools(WEB_CHAT) == []
+        assert [t["name"] for t in engine._chat_tools(WEB_CHAT)] == ["search_chat_history"]
         with store.transaction():
             message = engine.submit_local("hello")
         worker = asyncio.create_task(engine._worker(["scan", "reply"]))

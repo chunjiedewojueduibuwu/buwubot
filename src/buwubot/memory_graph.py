@@ -11,12 +11,22 @@ from typing import Literal, NamedTuple
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .config import Settings
+from .conversations import ConversationRef
 from .coordinator import require_coordinator
 from .store import Conflict
 
 
 def normalize_name(value):
     return ' '.join(unicodedata.normalize('NFKC', value).casefold().split())
+
+
+def _person_key(group_id: str, subject_id: str) -> str | None:
+    if not subject_id or not subject_id.strip():
+        return None
+    channel = ConversationRef.from_key(group_id).channel_id
+    if channel == 'qq' and not re.fullmatch(r'[0-9]{1,20}', subject_id):
+        return None
+    return f'{channel}:{subject_id}'
 
 
 class EntityMention(BaseModel):
@@ -140,9 +150,9 @@ class MemoryGraph:
             if draft.discriminator and normalize_name(draft.discriminator) not in evidence:
                 raise ValueError('entity discriminator requires bound source evidence')
             if draft.node_type == 'person':
-                if not re.fullmatch(r'[0-9]{1,20}', item['subject_id']):
-                    raise ValueError('person entities require the memory subject QQ identity')
-                key = 'qq:' + item['subject_id']
+                key = _person_key(cfg.group_id, item['subject_id'])
+                if key is None:
+                    raise ValueError('person entities require a valid subject account identity')
             else:
                 key = json.dumps([normalize_name(draft.name), normalize_name(draft.discriminator)], ensure_ascii=False)
             identity = [cfg.group_id, cfg.persona_id, draft.node_type, key]
@@ -395,10 +405,10 @@ class MemoryGraph:
             and self.edge_current(rows[0], traversal=traversal) for step in path['steps'])
 
     def context(self, records, *, max_chars=12000):
-        """Current edges linked to exact source records or stable QQ identities, never other scopes."""
+        """Current edges linked to exact source records or channel accounts in this scope."""
         cfg = self.memory.settings
         ids = [item['id'] for item in records]
-        people = ['qq:' + item['subject_id'] for item in records if item['subject_id']]
+        people = [key for item in records if (key := _person_key(cfg.group_id, item['subject_id']))]
         rows = self.store.rows("""SELECT r.* FROM memory_graph_edges r
             JOIN memory_graph_entities e ON e.id=r.source_id
             WHERE r.group_id=? AND r.persona_id=? AND (e.identity_key IN (SELECT value FROM json_each(?))

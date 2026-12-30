@@ -29,7 +29,9 @@ def test_fresh_start_with_empty_channel_registry(tmp_path):
         assert registry.resolve(ConversationRef.from_key(WEB_CHAT)) is bot.web
         assert bot.qq is None and bot._reader is None
         assert not bot.allowed() and not bot.qq_allowed()
-        assert client.get("/api/plugins").json() == {"items": [], "available_tools": []}
+        plugins = client.get("/api/plugins").json()
+        assert plugins["items"] == []
+        assert [item["name"] for item in plugins["available_tools"]] == ["search_chat_history"]
         assert client.get("/api/skill-plugins").json()["items"] == []
         assert client.post("/api/chat/messages", json={"text": "hello"}).status_code == 409
         assert not app.state.store.pending_count()
