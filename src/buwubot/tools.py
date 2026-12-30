@@ -8,7 +8,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
-from .capabilities import CapabilityRegistry, tool_destination
+from .capabilities import LEGACY_DELIVERY, CapabilityRegistry, tool_destination
+from .conversations import ConversationRef
 
 
 class ToolResult(BaseModel):
@@ -43,13 +44,15 @@ class ToolResult(BaseModel):
 class ToolRegistry:
     def __init__(self):
         self.handlers = {}
+        self.channels = None
         self.capabilities = CapabilityRegistry(self)
         self._registered = {}
         self._timeouts = {}
         self._interruptible = {}
 
     def register(self, name: str, handler, *, description: str, input_schema: dict,
-                 continuation=False, timeout: int = 30, interruptible: bool = True):
+                 continuation=False, timeout: int = 30, interruptible: bool = True,
+                 required_delivery: Literal['images', 'videos'] | None = None):
         if (not re.fullmatch(r'[a-z][a-z0-9_]{0,63}', name) or
                 name in self._registered or name in self.handlers):
             raise ValueError('invalid or duplicate tool name')
@@ -62,6 +65,8 @@ class ToolRegistry:
         schema = json.loads(json.dumps(input_schema, allow_nan=False))
         self._registered[name] = ({'name':name, 'description':description, 'input':schema,
                                   'continuation':continuation}, handler)
+        if delivery := required_delivery or LEGACY_DELIVERY.get(name):
+            self._registered[name][0]['required_delivery'] = delivery
         self._timeouts[name] = timeout
         self._interruptible[name] = interruptible
         self.enable(name)
@@ -87,6 +92,15 @@ class ToolRegistry:
 
     def continues(self, name):
         return bool(name in self._registered and self._registered[name][0]['continuation'])
+
+    def can_deliver(self, name, destination):
+        if not destination or name not in self._registered:
+            return True
+        required = self._registered[name][0].get('required_delivery')
+        if not required:
+            return True
+        ref = ConversationRef.from_key(destination) if isinstance(destination, str) else destination
+        return self.channels is not None and self.channels.supports(ref, required)
 
     def is_interruptible(self, name: str) -> bool:
         return bool(self._interruptible.get(name, True))
@@ -123,6 +137,8 @@ class ToolRegistry:
         handler = self.handlers.get(name)
         if handler is None:
             return {"state": "unavailable", "message": "该技能尚未启用或已移除"}
+        if not self.can_deliver(name, destination):
+            return {"state": "unavailable", "message": "当前会话无法接收该工具的输出"}
         timeout = self._timeouts.get(name, 30)
         previous = tool_destination.set(destination)
         try:

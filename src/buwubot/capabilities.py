@@ -9,6 +9,8 @@ from .conversations import ConversationRef
 # Standalone ToolRegistry embedders predate manifests. A managed registry never
 # infers capabilities from arbitrary plugin tool names.
 LEGACY_VIDEO = {'learning.read': 'video_read', 'learning.discover': 'video_discover'}
+LEGACY_QQ_CAPABILITIES = ('message.private.send', 'message.forward.read')
+LEGACY_DELIVERY = {'generate_image': 'images', 'generate_video': 'videos'}
 tool_destination = ContextVar('tool_destination', default=None)
 
 

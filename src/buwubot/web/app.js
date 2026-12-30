@@ -1147,6 +1147,8 @@ async function renderStickers(seq, nextOffset) {
     },
   });
   const importButton = button("导入精选", () => fileInput.click(), "primary");
+  importButton.disabled = result.can_import === false;
+  importButton.title = result.import_reason || "";
   const limitsButton = button("容量设置", () => showEditor("自动收集容量设置", [
     h("label", {class:"field"}, "每类表情包上限", h("input", {name:"sticker_per_category", type:"number", min:1, max:2000, required:true, value:config.settings.sticker_per_category})),
     h("label", {class:"field"}, "表情包总量上限", h("input", {name:"sticker_total", type:"number", min:1, max:10000, required:true, value:config.settings.sticker_total})),
@@ -1200,7 +1202,9 @@ async function renderStickers(seq, nextOffset) {
         h("label", {class:"field"}, "类别", select),
         stickerCollection === "curated" ? importButton : limitsButton),
       pager(result.total, nextOffset)),
-    items.length ? h("div", {class:"sticker-grid"}, items) : panel(empty(stickerCollection === "curated" ? "精选库为空，点击「导入精选」添加" : "自动收集库为空")),
+    ...(stickerCollection === "curated" && importButton.disabled ? [h("p", {class:"hint"}, importButton.title)] : []),
+    items.length ? h("div", {class:"sticker-grid"}, items) : panel(empty(stickerCollection === "curated"
+      ? (importButton.disabled ? "精选库为空" : "精选库为空，点击「导入精选」添加") : "自动收集库为空")),
     pager(result.total, nextOffset));
   return nextOffset;
 }

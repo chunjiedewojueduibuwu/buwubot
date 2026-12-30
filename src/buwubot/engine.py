@@ -161,6 +161,7 @@ class BotEngine:
         if self._injected_qq and self.channels is not coordinator.channels:
             self.channels.bind("qq", coordinator.qq)
         coordinator.channels = self.channels
+        self.tools.channels = self.channels
         self.settings, self.revision = store.settings()
         self._configured_self_id = self.settings.self_id
         self.clock = clock or (lambda: datetime.now(SHANGHAI))
@@ -224,7 +225,8 @@ class BotEngine:
             self._qq_tool_bound = False
 
     def _tool_allowed(self, name, key):
-        return name != "qq_operation" or ConversationRef.from_key(key).channel_id == "qq"
+        return (self.tools.can_deliver(name, key)
+                and (name != "qq_operation" or ConversationRef.from_key(key).channel_id == "qq"))
 
     def _chat_tools(self, key):
         return [item for item in self.tools.definitions(enabled_only=True)
@@ -289,7 +291,10 @@ class BotEngine:
     def _foreground_busy(self, now):
         # A parked reply must not keep idle work paused indefinitely.
         rows = self.store.rows("""
-            SELECT DISTINCT kind, state='running' AS running, json_extract(payload,'$.group_id') AS target
+            SELECT DISTINCT kind, json_extract(payload,'$.group_id') AS target,
+                state='running' AND NOT EXISTS (
+                    SELECT 1 FROM outgoing WHERE job_id=jobs.id AND status IN ('inflight','uncertain')
+                ) AS running
             FROM jobs WHERE priority<3 AND
                 (state='running' OR (state IN ('pending','retry_wait') AND next_attempt<=?))
         """, (now,))

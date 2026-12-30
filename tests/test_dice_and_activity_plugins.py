@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import importlib.util
+import json
 from datetime import datetime
 from pathlib import Path
 from zipfile import ZipFile
@@ -175,7 +176,14 @@ def test_legacy_qq_database_reopens_with_installed_activity(tmp_path):
         store.close()
 
     url = "http://127.0.0.1"
-    package = _load_packager().package_activities(ROOT, tmp_path / "dist")[0]
+    source = ROOT / "plugins/activities/qq"
+    legacy = json.loads((source / "plugin.json").read_text(encoding="utf-8"))
+    legacy.pop("provides")
+    assert legacy["version"] == "1.0.0"
+    package = tmp_path / "qq-1.0.0.zip"
+    with ZipFile(package, "w") as bundle:
+        bundle.writestr("plugin.json", json.dumps(legacy, ensure_ascii=False))
+        bundle.write(source / "README.md", "README.md")
     # Reproduce the pre-catalog schema with QQ already installed.
     digest = hashlib.sha256(package.read_bytes()).hexdigest()
     with ZipFile(package) as bundle:
@@ -199,6 +207,14 @@ def test_legacy_qq_database_reopens_with_installed_activity(tmp_path):
         assert isinstance(bot.qq, QQAdapter) and bot.qq is bot.coordinator.qq
         item = client.get("/api/activity-plugins").json()["items"][0]
         assert item["enabled"] and item["active"] and item["revision"] == 7
+        expected = {"message.private.send", "message.forward.read"}
+        assert {c["name"] for c in item["provides"]} == expected
+        for name in expected:
+            bindings = bot.tools.capabilities.providers(name, destination="123")
+            assert [binding.provider for binding in bindings] == ["activity:qq"]
+            assert not bot.tools.capabilities.providers(name, destination=WEB_CHAT)
+        row = bot.store.rows("SELECT manifest,digest FROM activity_plugins WHERE id='qq'")[0]
+        assert row["manifest"] == manifest and row["digest"] == digest
         assert [spec["name"] for spec in bot._chat_tools("123")] == ["qq_operation"]
         catalog = client.get("/api/plugins").json()["available_tools"]
         assert catalog == client.get("/api/tools").json()["items"] == bot._chat_tools("123")

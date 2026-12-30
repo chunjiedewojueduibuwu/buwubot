@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from buwubot.channels import ChannelError
+from buwubot.channels import ChannelError, SendUncertain
 from buwubot.config import WEB_CHAT, Settings
 from buwubot.conversations import Message
 from buwubot.coordinator import Coordinator, JobQueue
@@ -255,6 +255,74 @@ def build(tmp_path, clock):
     engine.qq, engine.models = qq, models
     memory.models = models
     return store, engine, qq, models
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+async def test_offline_uncertain_send_does_not_block_idle_work_after_restart(tmp_path, disabled):
+    now = datetime(2026, 10, 21, 10, tzinfo=ZoneInfo("Asia/Shanghai"))
+    store, engine, qq, _ = build(tmp_path, lambda: now)
+    try:
+        jid = engine.queue.enqueue("reply", {"group_id": "123", "persona_hash": engine.draft_fingerprint()},
+                                   dedupe_key="ambiguous", priority=0, source_time=1)
+        qq.send = AsyncMock(side_effect=SendUncertain("interrupted"))
+        await engine.coordinator.send(jid, [{"type": "text", "data": {"text": "hello"}}], now=now.timestamp())
+        assert engine.queue.get(jid)["state"] == "running"
+        assert not engine.consolidation_allowed()
+    finally:
+        await engine.close()
+        store.close()
+
+    store, engine, qq, _ = build(tmp_path, lambda: now)
+    try:
+        qq.connected = disabled
+        engine.settings.qq_enabled = not disabled
+        engine.settings.learning_enabled = True
+        engine.tools.handlers["video_read"] = AsyncMock()
+        await engine.coordinator.recover()
+        assert engine.learning_allowed() and engine.consolidation_allowed()
+        assert store.rows("SELECT status FROM outgoing WHERE job_id=?", (jid,))[0][0] == "uncertain"
+        assert engine.queue.get(jid)["state"] == "running"
+
+        qq.connected = engine.settings.qq_enabled = True
+        assert not engine.consolidation_allowed()
+        await engine.coordinator.recover()
+        assert engine.queue.get(jid)["state"] == "skipped_uncertain"
+        assert not qq.sent
+    finally:
+        await engine.close()
+        store.close()
+
+
+async def test_text_destination_filters_declared_and_legacy_media_tools(tmp_path):
+    from test_skill_plugins import package
+
+    from buwubot.skill_plugins import SkillPlugins
+
+    now = datetime(2026, 10, 21, 10, tzinfo=ZoneInfo("Asia/Shanghai"))
+    store, engine, qq, _ = build(tmp_path, lambda: now)
+    qq.capabilities = {"images", "videos"}
+    skills = SkillPlugins(store, engine.tools, tmp_path / "skills")
+    spec = {"description": "test", "input": {"type": "object"}}
+    media = ["generate_image", "generate_video", "render_chart"]
+    data = package(tools=[spec | {"name": "generate_image"}, spec | {"name": "generate_video"},
+                          spec | {"name": "render_chart", "required_delivery": "images"},
+                          spec | {"name": "read_text"}])
+    try:
+        await engine.coordinator.commit(lambda: skills.install(data))
+        await engine.coordinator.commit(lambda: skills.set_enabled("sample", True, expected_revision=1))
+        assert [t["name"] for t in engine._chat_tools(WEB_CHAT)] == ["read_text"]
+        assert set(media) <= {t["name"] for t in engine._chat_tools("123")}
+        for name in media:
+            result = await engine.tools.invoke(name, {}, destination=WEB_CHAT)
+            assert result["state"] == "unavailable"
+        jid = engine.queue.enqueue("tool", {"group_id": WEB_CHAT, "tool_name": "generate_image"},
+                                   dedupe_key="queued-media", priority=0, source_time=1)
+        await engine.process(engine.queue.get(jid))
+        assert engine.queue.get(jid)["state"] == "needs_attention"
+        assert not (tmp_path / "skills/data/sample/invoked").exists()
+    finally:
+        await engine.close()
+        store.close()
 
 
 async def test_disconnected_qq_does_not_block_local_replies(tmp_path):

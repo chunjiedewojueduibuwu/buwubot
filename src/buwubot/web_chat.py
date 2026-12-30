@@ -43,7 +43,7 @@ def chat_history(store, limit: int) -> list[dict]:
         FROM messages WHERE group_id=? AND recalled=0
         UNION ALL
         SELECT 'outgoing:' || job_id, started_at, 'assistant', segments, reply_id, status, rowid
-        FROM outgoing WHERE group_id=? AND status='sent'
+        FROM outgoing WHERE group_id=? AND status='sent' AND segments!='[]'
         ORDER BY time DESC, role ASC, sequence DESC LIMIT ?
     """, (WEB_CHAT, WEB_CHAT, limit))
     items = []

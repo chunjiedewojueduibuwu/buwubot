@@ -51,4 +51,4 @@ class QQActivity:
     }
     configuration_fields = QQ_CONFIGURATION_FIELDS
     capabilities = frozenset({"group", "private", "quote", "history", "members", "images", "recall",
-                              "standalone_video"})
+                              "videos", "standalone_video"})

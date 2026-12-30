@@ -521,6 +521,9 @@ async def test_admin_curated_sticker_import_and_collection_endpoints(tmp_path):
         return None
 
     with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        for scope in ("all", "web:private:local"):
+            unavailable = client.get("/api/stickers", params={"conversation_id": scope}).json()
+            assert not unavailable["can_import"] and unavailable["import_reason"]
         app.state.bot = SimpleNamespace(models=VisionStub(), close=_noop, settings=Settings(self_id="11"))
         resp = client.post("/api/stickers/import", json={
             "filename": "cat.png", "content_base64": raw_b64,
@@ -534,6 +537,7 @@ async def test_admin_curated_sticker_import_and_collection_endpoints(tmp_path):
         assert item["meaning"] == "歪头卖萌表示期待"
 
         listed = client.get("/api/stickers?collection=curated").json()
+        assert listed["can_import"] and not listed["import_reason"]
         assert listed["total"] == 1
         assert listed["counts"] == {"curated": 1, "auto": 0}
         cats = client.get("/api/sticker-categories?collection=curated").json()

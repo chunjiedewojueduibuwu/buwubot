@@ -18,13 +18,13 @@ import zipfile
 from contextlib import asynccontextmanager, contextmanager, suppress
 from functools import partial
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from packaging.specifiers import SpecifierSet
 from packaging.version import InvalidVersion, Version
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .capabilities import LEGACY_VIDEO, tool_destination
+from .capabilities import LEGACY_QQ_CAPABILITIES, LEGACY_VIDEO, tool_destination
 from .channels import builtin_channels
 from .config import Settings
 from .coordinator import require_coordinator
@@ -69,6 +69,7 @@ class SkillTool(BaseModel):
     continuation: bool = Field(default=False, strict=True)
     timeout: int = Field(default=25, ge=5, le=900)
     interruptible: bool = Field(default=True, strict=True)
+    required_delivery: Literal['images', 'videos'] | None = None
 
 
 class SkillCommand(BaseModel):
@@ -348,6 +349,13 @@ class InstalledPlugins:
             shutil.rmtree(path)
 
 
+class _Registration(NamedTuple):
+    digest: str
+    revision: int
+    enabled: bool
+    manifest: Manifest
+
+
 class SkillPlugins(InstalledPlugins):
     manifest_type = Manifest
 
@@ -410,7 +418,7 @@ class SkillPlugins(InstalledPlugins):
         self._semaphores.pop(pid, None)
 
     def _attach(self,row,manifest):
-        stamp = row['digest'], row['revision'], row['enabled'], row['manifest']
+        stamp = _Registration(row['digest'], row['revision'], row['enabled'], manifest)
         if self._attached.get(row['id']) == stamp:
             return None
         self._detach(row['id'])
@@ -430,7 +438,7 @@ class SkillPlugins(InstalledPlugins):
                 reg_timeout = min(1800, max(30, tool.timeout * (3 if has_limit else 1)))
                 self.tools.register(tool.name,handler,description=tool.description,input_schema=tool.input,
                                     continuation=tool.continuation,timeout=reg_timeout,
-                                    interruptible=tool.interruptible)
+                                    interruptible=tool.interruptible, required_delivery=tool.required_delivery)
                 self._owned[row['id']].append(tool.name)
                 if not row['enabled']:
                     self.tools.disable(tool.name)
@@ -621,7 +629,21 @@ class SkillPlugins(InstalledPlugins):
             self._safe_remove(self._package_path(row['digest']))
         # Per-plugin operation data is retained for reinstall/resume, never mixed with persona memory.
 
+    def _current_registration(self, digest, manifest):
+        # Unrelated catalog refreshes retain the registration. Even a reinstall of
+        # the same ZIP must not inherit calls waiting on the previous semaphore.
+        current = self._attached.get(manifest.id)
+        node = self.catalog.nodes.get(manifest.key)
+        return (node is not None and node.active and current is not None and current.enabled
+                and current.digest == digest and current.manifest is manifest)
+
     async def _exec_process(self, digest, manifest, request_obj, *, timeout=None):
+        # Both command and tool callers hold their slot and have finished staging inputs.
+        if not self._current_registration(digest, manifest):
+            message = '技能已停用或配置已更改，未执行排队请求'
+            if 'command' in request_obj:
+                return {'handled': True, 'reply': message}
+            return {'state': 'failed', 'message': message}
         request_obj['context'] = self.catalog.integrations(
             manifest, destination=request_obj.get('group_id') or tool_destination.get(),
             available_only=True)
@@ -787,6 +809,13 @@ class SkillPlugins(InstalledPlugins):
 
 class ActivityPlugins(InstalledPlugins):
     manifest_type = ActivityManifest
+
+    def load_manifest(self, row):
+        manifest, error = super().load_manifest(row)
+        if (not error and manifest.id == manifest.channel_id == 'qq' and manifest.version == '1.0.0'
+                and 'provides' not in manifest.model_fields_set):
+            manifest.provides = [CapabilitySpec(name=name) for name in LEGACY_QQ_CAPABILITIES]
+        return manifest, error
 
     def __init__(self, store, directory: Path, *, catalog=None):
         self.store = store

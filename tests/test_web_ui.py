@@ -193,19 +193,25 @@ let fetch = async url => response(url === "/api/config" ?
     requests.push([category, start]);
     const total = category === "removed" ? 0 : 51;
     const items = start >= total ? [] : [{category:"kept", collection:"curated", collected_at:1}];
-    return response({items, total});
+    const can_import = category === "kept";
+    return response({items, total, can_import, import_reason:can_import ? "" : "请先确认账号"});
   };
   await refresh({viewOnly:true, nextOffset:50});
   assert.deepEqual(requests.splice(0), [["removed", 50], [null, 0]]);
   assert.equal(stickerCategory, "");
   assert.equal(offset, 0);
   assert.ok($("#content").querySelector(".sticker-grid"));
+  const importControl = () => [...$("#content").descendants()].find(n => n.children.includes("导入精选"));
+  assert.equal(importControl().disabled, true);
+  assert.equal(importControl().title, "请先确认账号");
+  assert.ok([...$("#content").descendants()].some(n => n.children.includes("请先确认账号")));
   stickerCategory = "kept";
   await refresh({viewOnly:true, nextOffset:100});
   assert.deepEqual(requests, [["kept", 100], ["kept", 50]]);
   assert.equal(offset, 50);
   assert.equal(stickerCategory, "kept");
   assert.ok($("#content").querySelector(".sticker-grid"));
+  assert.equal(importControl().disabled, false);
 
   const patches = [];
   fetch = async (url, options) => {

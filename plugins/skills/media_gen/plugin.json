@@ -9,6 +9,7 @@
   "tools": [
     {
       "name": "generate_image",
+      "required_delivery": "images",
       "description": "当用户用自然语言请求画图、生成图片、改图或参考原图创作时调用。传入清晰具体的画面描述 prompt；如果用户附带了图片或引用了图片要求参考/改图，务必把 image_analyses 里对应的 asset_hash 放进 reference_images 数组传入。",
       "timeout": 660,
       "interruptible": false,
@@ -36,6 +37,7 @@
     },
     {
       "name": "generate_video",
+      "required_delivery": "videos",
       "description": "当用户用自然语言请求生成视频、动画或图生视频时调用。传入清晰具体的视频画面与动作描述 prompt；如果用户附带或引用了原图作为参考画面，务必把 image_analyses 里对应的 asset_hash 放进 reference_images 数组传入。生成耗时约 1~2 分钟，完成后会直接发送 MP4 视频给用户。",
       "timeout": 660,
       "interruptible": false,

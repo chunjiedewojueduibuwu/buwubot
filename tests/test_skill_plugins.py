@@ -1,3 +1,4 @@
+import asyncio
 import io
 import json
 import stat
@@ -73,6 +74,39 @@ def setup(tmp_path):
     tools = ToolRegistry()
     manager = SkillPlugins(store,tools,tmp_path / 'skills')
     return store, coordinator, tools, manager
+
+
+@pytest.mark.parametrize('action', ['disable', 'uninstall', 'reinstall'])
+async def test_waiting_tools_and_commands_require_the_original_registration(tmp_path, action, monkeypatch):
+    store, coordinator, tools, manager = setup(tmp_path)
+    data = package(settings=[{'name': 'max_concurrency', 'label': 'limit', 'type': 'integer', 'default': 1}],
+                   commands=[{'name': 'draw', 'prefixes': ['.draw'], 'description': 'draw'}])
+
+    async def unexpected_launch(*args, **kwargs):
+        pytest.fail('queued request launched a process after its registration was removed')
+
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', unexpected_launch)
+    try:
+        await coordinator.commit(lambda: manager.install(data))
+        await coordinator.commit(lambda: manager.set_enabled('sample', True, expected_revision=1))
+        async with manager._semaphores['sample']:
+            command = manager.match_command('.draw cat')
+            direct = asyncio.create_task(manager.run_command(command, text='.draw cat'))
+            tool = asyncio.create_task(tools.invoke('sample_read', {}))
+            await asyncio.sleep(0)
+            assert not direct.done() and not tool.done()
+            if action == 'disable':
+                await coordinator.commit(lambda: manager.set_enabled('sample', False, expected_revision=2))
+            else:
+                await coordinator.commit(lambda: manager.uninstall('sample', expected_revision=2))
+                if action == 'reinstall':
+                    await coordinator.commit(lambda: manager.install(data))
+                    await coordinator.commit(lambda: manager.set_enabled('sample', True, expected_revision=1))
+        reply, result = await asyncio.gather(direct, tool)
+        assert reply['handled'] and '未执行' in reply['reply']
+        assert result['state'] == 'failed' and not manager.active_calls
+    finally:
+        store.close()
 
 
 async def test_install_configure_reload_invoke_disable_and_remove(tmp_path):
@@ -249,8 +283,6 @@ async def test_enable_resumes_only_this_skills_unavailable_tasks(tmp_path):
 
 
 async def test_uninstall_reinstall_while_call_runs_preserves_reinstalled_files(tmp_path):
-    import asyncio
-
     script = SCRIPT.replace("request=json.load(sys.stdin)",
         "request=json.load(sys.stdin)\nimport time\npathlib.Path('started').write_text('yes')\ntime.sleep(.3)")
     raw = package(script)

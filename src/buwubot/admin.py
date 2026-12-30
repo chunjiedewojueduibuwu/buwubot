@@ -205,6 +205,9 @@ def scope_key(state, conversation_id=None, *, allow_public=False, allow_core=Fal
         raise HTTPException(422, "会话标识格式无效") from None
 
 
+STICKER_ACCOUNT_REQUIRED = "尚未确认 QQ 账号，请登录后重试"
+
+
 def sticker_settings(state, cfg: Settings) -> Settings:
     runtime = getattr(getattr(state, "bot", None), "settings", None)
     if not cfg.self_id and (bot_id := getattr(runtime, "self_id", "")):
@@ -215,9 +218,10 @@ def sticker_settings(state, cfg: Settings) -> Settings:
 def scoped_services(state, conversation_id=None, *, allow_public=False, allow_core=False):
     cfg, _ = state.store.settings()
     key = scope_key(state, conversation_id, allow_public=allow_public, allow_core=allow_core)
-    cfg = cfg.model_copy(update={"group_id": key, "self_id": cfg.bot_identity(key)})
+    cfg = cfg.model_copy(update={"group_id": key})
     memory, stickers = copy(state.memory), copy(state.stickers)
-    memory.settings, stickers.settings = cfg, sticker_settings(state, cfg)
+    memory.settings = cfg.model_copy(update={"self_id": cfg.bot_identity(key)})
+    stickers.settings = sticker_settings(state, cfg)
     return memory, stickers
 
 
@@ -882,7 +886,9 @@ def register_admin(app: FastAPI):
         total = selected.count(category=category, collection=collection)
         items = selected.list(category=category, collection=collection,
                               limit=limit, offset=min(offset, total))
-        return {"items": items, "total": total, "counts": selected.counts()}
+        can_import = bool(selected.settings.self_id)
+        return {"items": items, "total": total, "counts": selected.counts(),
+                "can_import": can_import, "import_reason": "" if can_import else STICKER_ACCOUNT_REQUIRED}
 
     @app.get("/api/sticker-categories")
     def categories(request: Request, collection: Literal["auto", "curated"] | None = None,
@@ -899,7 +905,7 @@ def register_admin(app: FastAPI):
         _, selected = scoped_services(state, conversation_id)
         account = selected.settings.self_id
         if not account:
-            raise HTTPException(409, "尚未确认 QQ 账号，请登录后重试")
+            raise HTTPException(409, STICKER_ACCOUNT_REQUIRED)
         raw_b64 = body.content_base64.strip()
         if "," in raw_b64 and raw_b64.startswith("data:"):
             raw_b64 = raw_b64.split(",", 1)[1]
@@ -939,7 +945,7 @@ def register_admin(app: FastAPI):
         def save():
             _, current = scoped_services(state, selected.settings.group_id)
             if not current.settings.self_id:
-                raise HTTPException(409, "尚未确认 QQ 账号，请登录后重试")
+                raise HTTPException(409, STICKER_ACCOUNT_REQUIRED)
             if account != current.settings.self_id:
                 raise HTTPException(409, "QQ 账号已变化，请刷新后重试")
             return current.import_curated(

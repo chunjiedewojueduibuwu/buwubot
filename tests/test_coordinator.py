@@ -56,6 +56,10 @@ async def test_local_receipt_recovery_does_not_need_external_history(tmp_path):
         assert len(rows) == 1
         own = json.loads(rows[0][0])["messages"][-1]
         assert own["group_id"] == WEB_CHAT and own["user_id"] == own["self_id"] == WEB_ASSISTANT
+        # Retention keeps the delivery record but clears its text.
+        with store.transaction() as db:
+            db.execute("UPDATE outgoing SET segments='[]' WHERE group_id=?", (WEB_CHAT,))
+        assert chat_history(store, 80) == []
     finally:
         await registry.deactivate("web")
         store.close()
