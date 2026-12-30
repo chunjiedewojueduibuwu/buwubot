@@ -44,9 +44,9 @@ body { text-wrap: pretty; overflow-wrap: anywhere; }
 summary:focus:not(:focus-visible) { outline: none; }
 #feature-group summary:focus-visible {
   outline: none;
-  color: var(--accent);
-  box-shadow: inset 3px 0 var(--accent);
-  background: var(--accent-soft);
+  color: var(--ink-1);
+  background: var(--surface-2);
+  box-shadow: inset 0 0 0 1px var(--hairline-strong);
 }
 h1, h2, h3, legend, strong { font-weight: 600; color: var(--ink-1); }
 h1, h2, h3 { line-height: 1.4; text-wrap: balance; }
@@ -139,7 +139,9 @@ button, .action {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 12px;
+  min-height: 30px;
+  padding: 4px 12px;
+  margin-bottom: 2px;
   border-radius: var(--radius-sm);
   color: var(--ink-4);
   font-size: 12px;
@@ -149,13 +151,13 @@ button, .action {
 }
 #feature-group summary::-webkit-details-marker { display: none; }
 #feature-group summary svg {
-  width: 16px;
-  height: 16px;
+  width: 14px;
+  height: 14px;
   color: inherit;
   transition: transform 180ms var(--ease-out);
 }
 #feature-group[open] summary svg { transform: rotate(90deg); }
-#feature-group:not([open]):has([aria-current]) summary { color: var(--accent); background: var(--accent-soft); }
+#feature-group:not([open]):has([aria-current]) summary { color: var(--accent); }
 #feature-nav a { min-height: 38px; }
 .sidebar footer {
   display: flex;
