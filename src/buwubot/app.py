@@ -17,6 +17,7 @@ from .channels import ChannelRegistry
 from .coordinator import Coordinator
 from .engine import BotEngine
 from .memory import MemoryService
+from .plugin_catalog import PluginCatalog
 from .runtime import InstanceLock
 from .site_config import (
     load_local_env,
@@ -56,14 +57,18 @@ def create_app(data_dir: Path | None = None, *, run_bot: bool = True, port: int 
             app.state.media = MediaStore(store, directory / "media")
             app.state.stickers = StickerService(store, settings, app.state.media)
             app.state.tools = ToolRegistry()
-            app.state.skill_plugins = SkillPlugins(store,app.state.tools,directory / 'skills',media=app.state.media)
-            app.state.activity_plugins = ActivityPlugins(store, directory / 'activities')
+            catalog = app.state.plugin_catalog = PluginCatalog(store, app.state.coordinator.channels)
+            app.state.skill_plugins = SkillPlugins(store, app.state.tools, directory / 'skills',
+                                                   media=app.state.media, catalog=catalog)
+            app.state.activity_plugins = ActivityPlugins(store, directory / 'activities', catalog=catalog)
+            catalog.refresh()
             try:
                 if run_bot:
                     app.state.bot = BotEngine(store, app.state.coordinator, app.state.memory,
                                              app.state.media, app.state.stickers, app.state.tools,
                                              directory, skill_plugins=app.state.skill_plugins,
                                              activity_plugins=app.state.activity_plugins)
+                    catalog.on_activity_change = app.state.bot.configuration_changed.set
                     await app.state.bot.start()
                 yield
             finally:

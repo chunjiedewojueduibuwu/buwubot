@@ -331,7 +331,10 @@ class PluginLearningSource:
         self.tools, self.media = tools, media
         self.operations = {}
 
-    async def _invoke(self, name, arguments):
+    async def _invoke(self, capability, arguments):
+        name = self.tools.capabilities.resolve(capability)
+        if not name:
+            raise WorkPaused('学习能力尚未启用，保留学习进度')
         key = hashlib.sha256(json.dumps([name,arguments], sort_keys=True).encode()).hexdigest()
         result = await self.tools.invoke(name, arguments, request_id='learning-' + key,
                                          operation_id=self.operations.get(key, ''))
@@ -346,7 +349,10 @@ class PluginLearningSource:
         return result
 
     async def discover(self):
-        result = await self._invoke('video_discover', {'batch': int(time.time() // 300)})
+        if (not self.tools.capabilities.resolve('learning.discover')
+                and self.tools.capabilities.resolve('learning.read')):
+            return []
+        result = await self._invoke('learning.discover', {'batch': int(time.time() // 300)})
         candidates = result['data'].get('candidates')
         if not isinstance(candidates, list) or len(candidates) > 10:
             raise SourceUnavailable('视频候选资料格式无效')
@@ -361,7 +367,7 @@ class PluginLearningSource:
 
     async def read_segment(self, url, part, start_seconds, span_seconds):
         video_id = self.identity(url)
-        result = await self._invoke('video_read', {'url': url, 'part': part,
+        result = await self._invoke('learning.read', {'url': url, 'part': part,
             'start_seconds': start_seconds, 'span_seconds': span_seconds})
         material = LearningSegment.model_validate(result['data'].get('segment'))
         if (self.identity(material.url) != video_id or material.video_id != video_id

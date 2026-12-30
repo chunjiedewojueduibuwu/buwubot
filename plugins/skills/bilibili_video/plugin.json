@@ -5,6 +5,11 @@
   "version": "1.2.2",
   "description": "分段顺序读取公开视频画面和音轨语音，保存进度并支持中断续做；不读取评论、弹幕或私信。",
   "entrypoint": "main.py",
+  "files": ["asr_worker.py"],
+  "provides": [
+    {"name": "learning.read", "version": 1, "handler": "video_read"},
+    {"name": "learning.discover", "version": 1, "handler": "video_discover"}
+  ],
   "tools": [
     {
       "name": "video_discover",

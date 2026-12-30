@@ -1,55 +1,57 @@
-"""Build bundled skill and activity plugin packages without caches or credentials."""
+"""Build deterministic packages containing only the files declared by each plugin."""
 
-import json
+import sys
+from io import BytesIO
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
-EXTRA_FILES = {
-    'bilibili_video': ('asr_worker.py',),
-}
 
+def _package(root: Path, output: Path, kind: str) -> list[Path]:
+    from buwubot.skill_plugins import ActivityManifest, Manifest, package_file
 
-def _pack_directory(source: Path, target: Path, files: list[str]) -> Path:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with ZipFile(target, 'w', compression=ZIP_DEFLATED) as archive:
-        for name in sorted(files):
-            file = source / name
-            if file.is_symlink() or not file.is_file():
-                raise ValueError(f'Bundled source missing or linked: {file}')
-            info = ZipInfo(name, date_time=(2020, 1, 1, 0, 0, 0))
-            info.compress_type = ZIP_DEFLATED
-            archive.writestr(info, file.read_bytes())
-    return target
+    model = Manifest if kind == 'skills' else ActivityManifest
+    directory = root / 'plugins' / kind
+    if any(p.is_symlink() or p.is_junction() for p in (directory.parent, directory)):
+        raise ValueError(f'linked plugin directory: {directory}')
+    if not directory.is_dir():
+        return []
+    packages = []
+    for source in sorted(directory.iterdir()):
+        if source.is_symlink() or source.is_junction():
+            raise ValueError(f'linked plugin directory: {source}')
+        if not source.is_dir():
+            continue
+        path = package_file(source, 'plugin.json')
+        if path.stat().st_size > 65536:
+            raise ValueError('oversized plugin manifest')
+        manifest = model.model_validate_json(path.read_bytes())
+        files = [*manifest.package_files, 'README.md']
+        buffer = BytesIO()
+        size = 0
+        with ZipFile(buffer, 'w') as archive:
+            for name in sorted(files):
+                path = package_file(source, name)
+                size += path.stat().st_size
+                if size > 16 * 1024 * 1024 or len(files) > 128:
+                    raise ValueError('expanded plugin package exceeds limits')
+                info = ZipInfo(name, date_time=(2020, 1, 1, 0, 0, 0))
+                info.create_system = 3
+                archive.writestr(info, path.read_bytes(), compress_type=ZIP_DEFLATED)
+        if buffer.tell() > 8 * 1024 * 1024:
+            raise ValueError('plugin package exceeds 8 MiB')
+        target = output / kind / f'{source.name}-{manifest.version}.zip'
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(buffer.getvalue())
+        packages.append(target)
+    return packages
 
 
 def package_skills(root: Path, output: Path) -> list[Path]:
-    skills_dir = root / 'plugins' / 'skills'
-    out_dir = output / 'skills'
-    packages = []
-    for source in sorted(skills_dir.iterdir()):
-        if not source.is_dir() or source.is_symlink():
-            continue
-        manifest = json.loads((source / 'plugin.json').read_text(encoding='utf-8'))
-        names = ['plugin.json', 'main.py', 'README.md', *EXTRA_FILES.get(source.name, ())]
-        target = out_dir / f'{source.name}-{manifest["version"]}.zip'
-        packages.append(_pack_directory(source, target, names))
-    return packages
+    return _package(root, output, 'skills')
 
 
 def package_activities(root: Path, output: Path) -> list[Path]:
-    activities_dir = root / 'plugins' / 'activities'
-    if not activities_dir.is_dir():
-        return []
-    out_dir = output / 'activities'
-    packages = []
-    for source in sorted(activities_dir.iterdir()):
-        if not source.is_dir() or source.is_symlink():
-            continue
-        manifest = json.loads((source / 'plugin.json').read_text(encoding='utf-8'))
-        names = ['plugin.json', 'README.md']
-        target = out_dir / f'{source.name}-{manifest["version"]}.zip'
-        packages.append(_pack_directory(source, target, names))
-    return packages
+    return _package(root, output, 'activities')
 
 
 def package_all(root: Path, output: Path) -> list[Path]:
@@ -58,5 +60,6 @@ def package_all(root: Path, output: Path) -> list[Path]:
 
 if __name__ == '__main__':
     project = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(project / 'src'))
     for package in package_all(project, project / 'dist'):
         print(package.relative_to(project / 'dist'))

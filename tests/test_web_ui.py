@@ -88,6 +88,23 @@ let fetch = async url => response(url === "/api/config" ?
   assert.ok(overview.some(node => node.href === "#chat"));
   assert.ok(!overview.some(node => node.href === "#activity-qq" || node.children.includes("QQ 聊天")));
 
+  const blocked = pluginCard({...activity, installed:true, enabled:false, key:"activity:qq",
+    requires:[{key:"skill:base", version:">=1", available:false}],
+    optional_requires:[{key:"skill:extra", available:true}],
+    optional_capabilities:[{name:"audio.synthesize", version:1, available:true, providers:["skill:voice"]}],
+    can_enable:false, blocked_by:[{key:"skill:base", reason:"disabled"}],
+    required_by:["skill:client"], can_uninstall:false});
+  const controls = [...blocked.descendants()];
+  const messages = controls.flatMap(n => n.children).filter(s => typeof s === "string").join(" ");
+  assert.match(messages, /skill:base >=1（不可用）/);
+  assert.match(messages, /skill:extra（可用）/);
+  assert.match(messages, /audio.synthesize v1（可用 · skill:voice）/);
+  assert.ok(controls.some(n => n.disabled && n.title.includes("skill:base")));
+  assert.ok(controls.some(n => n.disabled && n.title.includes("skill:client")));
+  const provider = pluginCard({...activity, installed:true, enabled:true, active:true,
+    enabled_dependents:["skill:child"], can_disable:false});
+  assert.ok([...provider.descendants()].some(n => n.disabled && n.title.includes("skill:child")));
+
   page = "chat";
   const transcript = [];
   fetch = async (url, options) => {

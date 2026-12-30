@@ -1,7 +1,10 @@
 import hashlib
 import importlib.util
+import json
 from pathlib import Path
 from zipfile import ZipFile
+
+import pytest
 
 from buwubot.skill_plugins import ActivityManifest, Manifest
 
@@ -32,18 +35,71 @@ def test_bundled_skill_build_is_repeatable_and_excludes_local_files(tmp_path):
         with ZipFile(package) as archive:
             manifest = Manifest.model_validate_json(archive.read('plugin.json'))
             skill_ids.append(manifest.id)
-            expected = {'plugin.json', 'main.py', 'README.md'}
+            expected = {'plugin.json', manifest.entrypoint, 'README.md', *manifest.files}
             if manifest.id == 'bilibili_video':
-                expected.add('asr_worker.py')
+                assert 'asr_worker.py' in archive.namelist()
+                assert {c.name: c.handler for c in manifest.provides} == {
+                    'learning.read': 'video_read', 'learning.discover': 'video_discover'}
             assert set(archive.namelist()) == expected
             assert manifest.entrypoint in expected
+    assert 'bilibili_video' in skill_ids
     assert sorted(skill_ids) == expected_skill_ids
     for package in activities:
         with ZipFile(package) as archive:
             manifest = ActivityManifest.model_validate_json(archive.read('plugin.json'))
             activity_ids.append(manifest.id)
             assert manifest.kind == 'activity'
-            assert set(archive.namelist()) == {'plugin.json', 'README.md'}
+            assert set(archive.namelist()) == {'plugin.json', 'README.md', *manifest.files}
     assert sorted(activity_ids) == expected_activity_ids
     again = module.package_all(root, tmp_path)
     assert before == {p.name: hashlib.sha256(p.read_bytes()).digest() for p in again}
+
+
+@pytest.mark.parametrize('kind', ['skills', 'activities'])
+def test_declarative_package_files(tmp_path, kind):
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location('package_skills', root / 'scripts/package_skills.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    output = tmp_path / 'dist'
+    assert module.package_all(tmp_path, output) == []
+    source = tmp_path / 'plugins' / kind / 'demo'
+    (source / 'data').mkdir(parents=True)
+    sample = 'skills/dice' if kind == 'skills' else 'activities/qq'
+    manifest = json.loads((root / 'plugins' / sample / 'plugin.json').read_text(encoding='utf-8'))
+    manifest.update(id='demo', files=['data/help.txt'])
+    names = ['README.md', 'data/help.txt']
+    if kind == 'skills':
+        manifest['entrypoint'] = 'custom.py'
+        names.append('custom.py')
+    (source / 'plugin.json').write_text(json.dumps(manifest), encoding='utf-8')
+    for name in [*names, 'ignored.txt']:
+        (source / name).write_text(name, encoding='utf-8')
+    package, = module.package_all(tmp_path, output)
+    with ZipFile(package) as archive:
+        assert archive.namelist() == sorted([*names, 'plugin.json'])
+    (source / 'data' / 'help.txt').unlink()
+    with pytest.raises(ValueError, match='missing'):
+        module.package_all(tmp_path, output)
+
+
+def test_packager_rejects_linked_parent(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location('package_skills', root / 'scripts/package_skills.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    source = tmp_path / 'plugins' / 'activities' / 'demo'
+    source.mkdir(parents=True)
+    manifest = json.loads((root / 'plugins/activities/qq/plugin.json').read_text(encoding='utf-8'))
+    manifest['files'] = ['data/help.txt']
+    (source / 'plugin.json').write_text(json.dumps(manifest), encoding='utf-8')
+    (source / 'README.md').write_text('README')
+    real = source / 'real'
+    real.mkdir()
+    (real / 'help.txt').write_text('text')
+    try:
+        (source / 'data').symlink_to(real, target_is_directory=True)
+    except OSError:
+        pytest.skip('Directory symlinks unavailable')
+    with pytest.raises(ValueError, match='linked'):
+        module.package_all(tmp_path, tmp_path / 'dist')

@@ -1,7 +1,9 @@
 import asyncio
+import hashlib
 import importlib.util
 from datetime import datetime
 from pathlib import Path
+from zipfile import ZipFile
 from zoneinfo import ZoneInfo
 
 from fastapi.testclient import TestClient
@@ -149,6 +151,8 @@ def test_activity_plugin_install_toggle_and_uninstall_lifecycle(tmp_path):
 
         # Uninstall
         removed = client.request('DELETE', '/api/activity-plugins/qq?revision=1', json={})
+        assert removed.status_code == 409 and toggled.json()['revision'] == 2
+        removed = client.request('DELETE', '/api/activity-plugins/qq?revision=2', json={})
         assert removed.status_code == 200
         assert client.get('/api/activity-plugins').json()['items'] == []
         assert not client.get('/api/plugins').json()['items'][0]['installed']
@@ -172,10 +176,19 @@ def test_legacy_qq_database_reopens_with_installed_activity(tmp_path):
 
     url = "http://127.0.0.1"
     package = _load_packager().package_activities(ROOT, tmp_path / "dist")[0]
-    with TestClient(create_app(tmp_path, run_bot=False), base_url=url) as client:
-        installed = client.post("/api/activity-plugins/install", content=package.read_bytes(),
-                                headers={"Content-Type": "application/zip"})
-        assert installed.status_code == 200
+    # Reproduce the pre-catalog schema with QQ already installed.
+    digest = hashlib.sha256(package.read_bytes()).hexdigest()
+    with ZipFile(package) as bundle:
+        bundle.extractall(tmp_path / "activities" / "objects" / digest)
+        manifest = bundle.read("plugin.json").decode()
+    store = Store(tmp_path / "bot.db")
+    try:
+        with store.transaction() as db:
+            db.execute("CREATE TABLE activity_plugins(id TEXT PRIMARY KEY, manifest TEXT NOT NULL, "
+                       "digest TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1)")
+            db.execute("INSERT INTO activity_plugins VALUES('qq',?,?,7)", (manifest, digest))
+    finally:
+        store.close()
 
     with TestClient(create_app(tmp_path), base_url=url) as client:
         bot = client.app.state.bot
@@ -184,7 +197,8 @@ def test_legacy_qq_database_reopens_with_installed_activity(tmp_path):
         assert saved.core_ready and saved.ready
         assert saved.conversation_keys == ["123", "private:22"]
         assert isinstance(bot.qq, QQAdapter) and bot.qq is bot.coordinator.qq
-        assert client.get("/api/activity-plugins").json()["items"][0]["enabled"]
+        item = client.get("/api/activity-plugins").json()["items"][0]
+        assert item["enabled"] and item["active"] and item["revision"] == 7
         assert [spec["name"] for spec in bot._chat_tools("123")] == ["qq_operation"]
         catalog = client.get("/api/plugins").json()["available_tools"]
         assert catalog == client.get("/api/tools").json()["items"] == bot._chat_tools("123")

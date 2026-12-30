@@ -115,16 +115,23 @@ class ChannelRegistry:
             enabled = getattr(settings, manifest.get("enabled_setting", ""), False)
             meta = installed.get(name) if installed is not None else None
             is_installed = True if installed is None else (meta is not None)
-            entry = {"id": name, "name": manifest.get("name", name), "kind": "activity",
+            entry = {"id": name, "channel_id": name, "key": "activity:" + name,
+                "name": manifest.get("name", name), "kind": "activity",
                 "page_id": name, "description": manifest.get("description", ""),
                 "installed": is_installed, "enabled": (enabled is True) and is_installed,
                 "connected": bool(instance and instance.connected and is_installed),
                 "capabilities": sorted(getattr(factory, "capabilities", ())),
-                "settings_sections": deepcopy(manifest.get("settings_sections", []))}
+                "settings_sections": deepcopy(manifest.get("settings_sections", [])),
+                "enabled_setting": manifest.get("enabled_setting", ""),
+                "active": enabled is True and is_installed, "requires": [], "optional_requires": [],
+                "provides": [], "optional_capabilities": [], "required_by": [], "blocked_by": [],
+                "can_enable": is_installed, "can_disable": is_installed, "can_uninstall": is_installed}
             if meta is not None:
-                entry["version"] = meta["version"]
-                entry["revision"] = meta["revision"]
+                entry.update(meta)
             items.append(entry)
+        for channel, meta in (installed or {}).items():
+            if channel not in self._descriptors:
+                items.append(meta | {"page_id": channel, "connected": False, "capabilities": [], "settings_sections": []})
         return items
 
     def configuration_fields(self, name: str) -> frozenset[str]:

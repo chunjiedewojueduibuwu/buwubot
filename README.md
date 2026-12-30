@@ -113,7 +113,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Manage-BuwuBot.ps1
 .\.venv\Scripts\python.exe scripts\package_skills.py
 ```
 
-脚本会在 `dist/` 下生成 `dist/web_search-1.0.2.zip` 与 `dist/bilibili_video-1.2.2.zip`。打开管理页 **`技能插件`** 上传安装（单包上限 8 MiB），安装后默认停用，核对插件设置后再手动启用：
+脚本将技能包写入 `dist/skills/`，活动包写入 `dist/activities/`。打开管理页 **插件**，选择相应类别上传安装（单包上限 8 MiB）。新安装的插件默认停用，核对设置后再手动启用。升级时，已安装的 QQ 活动会沿用原有的 `qq_enabled` 开关。
 
 - [搜索与网页读取](plugins/skills/web_search/README.md)：基于公开搜索 RSS 与静态网页提取，无需搜索密钥；不支持需要登录、验证码、动态渲染或 PDF 的页面。
 - [B 站视频读取](plugins/skills/bilibili_video/README.md)：需自行安装 FFmpeg 并确保 `ffmpeg` 和 `ffprobe` 位于服务运行环境的 `PATH` 中。插件按 1 fps 时序拼图截取画面交由辅助模型理解；如需同时转写音轨语音，须先执行独立语音环境准备脚本：
@@ -124,6 +124,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Prepare-VideoAudio
 ```
 
 脚本会创建独立语音虚拟环境并下载固定版本的 `faster-whisper-tiny` 模型，随后在视频插件设置中填入输出的 Python 路径与模型目录。若暂不使用语音转写，请先在插件设置中关闭 `读取音轨语音`。该插件仅读取公开视频，不访问评论、弹幕或私信，启用插件本身也不会开启 `learning_enabled`。
+
+### 插件依赖与能力
+
+`format_version: 1` 的清单可选填以下字段，省略时均为空列表。
+
+- `requires` 声明必需插件。每项包含 `kind`（`skill` 或 `activity`）、插件 `id` 和可选的 PEP 440 版本条件 `version`（如 `>=1.2,<2`）。活动依赖按清单的 `id` 匹配，`channel_id` 用于路由会话。安装前请先安装依赖，启用前请先启用依赖。停用或移除时按相反顺序操作。
+- `optional_requires` 使用同样的格式。缺少可选插件或版本不符时，插件仍可独立运行。
+- `provides` 和 `optional_capabilities` 按名称 `name` 与整数版本 `version`（默认 1）匹配。技能可用 `handler` 指定清单中已声明的工具。例如提供 `learning.read` v1 即可读取手动加入的资料，自动发现另需 `learning.discover` v1。
+- `files` 列出需要额外打包的文件。使用以插件目录为起点、用 `/` 分隔的相对路径，禁止上级目录和符号链接。打包脚本会自动加入 `plugin.json`、`README.md` 和技能的 `entrypoint`。
+
+技能的工具和指令每次启动时都能从 JSON 请求的 `context.optional_requires` 和 `context.optional_capabilities` 读取当前可用的集成。前者含插件标识 `key` 和已安装版本 `installed_version`，后者含提供方列表 `providers` 和已声明的工具映射 `handlers`。有目标会话时只列出对应通道的活动能力。多个技能提供同一学习能力时，按 `skill:<id>` 字典序选取首个可用处理器。
+
+若启动时依赖缺失或文件损坏，插件会保留启用设置并显示阻塞原因。修复文件后重启，或补装并启用缺失的依赖，即可恢复。
 
 ### 语义向量检索与进阶记忆配置
 

@@ -7,7 +7,7 @@ import pytest
 
 from buwubot.config import Settings
 from buwubot.coordinator import Coordinator
-from buwubot.skill_plugins import SkillPlugins
+from buwubot.skill_plugins import ActivityManifest, Manifest, SkillPlugins
 from buwubot.store import Conflict, Store
 from buwubot.tools import ToolRegistry
 
@@ -32,6 +32,39 @@ def package(script=SCRIPT, **changes):
         archive.writestr('plugin.json', json.dumps(manifest,ensure_ascii=False))
         archive.writestr('main.py', script)
     return buf.getvalue()
+
+
+@pytest.mark.parametrize('changes', [
+    {'requires': [{'kind': 'skill', 'id': 'sample'}]},
+    {'optional_requires': [{'kind': 'activity', 'id': 'bad/id'}]},
+    {'requires': [{'kind': 'skill', 'id': 'demo', 'version': '>>broken'}]},
+    {'requires': [{'kind': 'activity', 'id': 'qq'}],
+     'optional_requires': [{'kind': 'activity', 'id': 'qq'}]},
+    {'provides': [{'name': 'audio..send'}]},
+    {'provides': [{'name': 'audio.send', 'handler': 'missing'}]},
+    {'optional_capabilities': [{'name': 'audio.send', 'version': True}]},
+    {'provides': [{'name': 'audio.send'}, {'name': 'audio.send', 'version': 1}]},
+    {'optional_capabilities': [{'name': f'audio.name_{n}'} for n in range(33)]},
+    {'files': ['MAIN.py']}, {'files': ['a', 'A']}, {'files': ['../parent']},
+    {'files': ['a/../b']}, {'files': [r'c:\root']}, {'files': ['CON.txt']},
+    {'files': ['a//b']}, {'files': ['/outside']}, {'files': ['a'] * 126},
+])
+def test_invalid_plugin_declarations(changes):
+    with zipfile.ZipFile(io.BytesIO(package(**changes))) as archive, pytest.raises(ValueError):
+        Manifest.model_validate_json(archive.read('plugin.json'))
+
+
+def test_legacy_manifests_and_unconstrained_versions():
+    with zipfile.ZipFile(io.BytesIO(package(version='snapshot-dev'))) as archive:
+        skill = Manifest.model_validate_json(archive.read('plugin.json'))
+    activity = ActivityManifest(format_version=1, kind='activity', id='chat', version='custom',
+                                name='Chat', description='fixture', channel_id='qq')
+    for item in [skill, activity]:
+        assert item.requires == item.optional_requires == item.files == []
+        assert item.provides == item.optional_capabilities == []
+    with pytest.raises(ValueError):
+        ActivityManifest.model_validate(activity.model_dump() | {
+            'optional_requires': [{'kind': 'activity', 'id': 'chat'}]})
 
 
 def setup(tmp_path):

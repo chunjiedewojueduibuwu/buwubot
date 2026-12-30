@@ -405,6 +405,63 @@ async def test_metadata_without_readable_caption_url_is_not_treated_as_learning(
             await LearningSource(http=http).read_segment(URL,1,0,60)
 
 
+@pytest.mark.parametrize('legacy', [False, True])
+async def test_manual_learning_with_read_only_capability_and_legacy_package(tmp_path, legacy):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from test_engine import build
+    from test_skill_plugins import package
+
+    from buwubot.learning import PluginLearningSource
+    from buwubot.skill_plugins import SkillPlugins
+
+    now = datetime(2026, 10, 21, 10, tzinfo=ZoneInfo('Asia/Shanghai'))
+    store, engine, _, _ = build(tmp_path, lambda: now)
+    cfg, revision = store.settings()
+    engine.settings = cfg.model_copy(update={'learning_enabled': True})
+    store.save_settings(engine.settings, revision)
+    skills = SkillPlugins(store, engine.tools, tmp_path / 'skills')
+    name = 'video_read' if legacy else 'custom_reader'
+    pid = 'bilibili_video' if legacy else 'reader'
+    spec = {'name': name, 'description': 'test', 'input': {'type': 'object'}}
+    tools = [spec]
+    changes = {}
+    if legacy:
+        tools.append(spec | {'name': 'video_discover'})
+    else:
+        changes['provides'] = [{'name': 'learning.read', 'handler': name}]
+    segment = await SourceFixture().read_segment(URL, 1, 0, 60)
+    script = f"""import json, sys
+request = json.load(sys.stdin)
+data = {{'candidates': []}} if request['tool'] == 'video_discover' else {{'segment': {segment.model_dump()!r}}}
+print(json.dumps({{'state': 'succeeded', 'data': data}}))
+"""
+    data = package(script, id=pid, tools=tools, **changes)
+    source = PluginLearningSource(engine.tools, media=engine.media)
+    service = LearningService(store, engine.coordinator, engine.memory, ModelsFixture(), source,
+                              allowed=engine.learning_allowed)
+    try:
+        await engine.coordinator.commit(lambda: skills.install(data))
+        assert not engine.learning_allowed()
+        await engine.coordinator.commit(lambda: skills.set_enabled(pid, True, expected_revision=1))
+        assert engine.learning_allowed()
+        assert engine.tools.capabilities.resolve('learning.read') == name
+        assert engine.tools.capabilities.resolve('learning.discover') == ('video_discover' if legacy else None)
+        assert await source.discover() == []
+        item = service.enqueue(URL)
+        await service.step(item)
+        assert service.get(item)['cursor_seconds'] == 60
+        await engine.coordinator.commit(lambda: skills.set_enabled(pid, False, expected_revision=2))
+        assert not engine.learning_allowed()
+        with pytest.raises(WorkPaused):
+            await source.read_segment(URL, 1, 0, 60)
+    finally:
+        await service.close()
+        await engine.close()
+        store.close()
+
+
 class SourceFixture:
     def __init__(self):self.calls=0
     async def discover(self):return []

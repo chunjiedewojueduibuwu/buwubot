@@ -8,6 +8,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
+from .capabilities import CapabilityRegistry, tool_destination
+
 
 class ToolResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -41,6 +43,7 @@ class ToolResult(BaseModel):
 class ToolRegistry:
     def __init__(self):
         self.handlers = {}
+        self.capabilities = CapabilityRegistry(self)
         self._registered = {}
         self._timeouts = {}
         self._interruptible = {}
@@ -116,13 +119,17 @@ class ToolRegistry:
         return json.loads(json.dumps(arguments,allow_nan=False))
 
     async def invoke(self, name: str, payload: dict, *, request_id: str = "",
-                     operation_id: str = "") -> dict:
+                     operation_id: str = "", destination=None) -> dict:
         handler = self.handlers.get(name)
         if handler is None:
             return {"state": "unavailable", "message": "该技能尚未启用或已移除"}
         timeout = self._timeouts.get(name, 30)
-        async with asyncio.timeout(timeout):
-            result = await handler(payload | {"request_id":request_id, "operation_id":operation_id})
+        previous = tool_destination.set(destination)
+        try:
+            async with asyncio.timeout(timeout):
+                result = await handler(payload | {"request_id":request_id, "operation_id":operation_id})
+        finally:
+            tool_destination.reset(previous)
         result = ToolResult.model_validate(result)
         if result.next_arguments is not None and not self.continues(name):
             raise ValueError('tool has no continuation permission')

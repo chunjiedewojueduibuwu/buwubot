@@ -212,7 +212,7 @@ class BotEngine:
         return SnowLumaRecovery(self.directory)
 
     def _sync_channel_tools(self):
-        enabled = self.qq is not None and self.settings.qq_enabled and self.activity_installed("qq")
+        enabled = self.qq is not None and self.settings.qq_enabled and self.activity_active("qq")
         if enabled and not self._qq_tool_bound:
             from .qq_operations import DESCRIPTION, SCHEMA, QQOperations
             self.tools.register("qq_operation", QQOperations(
@@ -235,6 +235,11 @@ class BotEngine:
             return channel_id == "qq" and self._injected_qq
         return channel_id in self.channels.names and self.activity_plugins.is_installed(channel_id)
 
+    def activity_active(self, channel_id: str) -> bool:
+        if not hasattr(self.activity_plugins, 'is_active'):
+            return self.activity_installed(channel_id)
+        return channel_id in self.channels.names and self.activity_plugins.is_active(channel_id)
+
     def runtime_allowed(self) -> bool:
         return (not self._stopping and not self.configuration_changed.is_set()
                 and self.settings.core_ready and self.settings.runtime_enabled and self.schedule_allowed())
@@ -247,7 +252,7 @@ class BotEngine:
 
     def qq_allowed(self) -> bool:
         return (self.allowed() and self.settings.ready and self.settings.qq_enabled
-                and self.qq is not None and self.activity_installed("qq"))
+                and self.qq is not None and self.activity_active("qq"))
 
     def _qq_send_allowed(self) -> bool:
         if not self.qq_allowed() or self._qq_attention or not getattr(self.qq, "connected", True):
@@ -299,9 +304,9 @@ class BotEngine:
                          < self.settings.inactive_after_seconds else "sleeping"),
                 "last_heartbeat": self._last_heartbeat,
                 "qq_mode": ("uninstalled" if not self.activity_installed("qq")
-                            else "paused" if not self.settings.qq_enabled
+                            else "paused" if not self.settings.qq_enabled or not self.activity_active("qq")
                             else "night_pause" if not self.schedule_allowed() else "available"),
-                "qq_connected": bool(self.qq and self.qq.connected and self.activity_installed("qq")), "qq_error": self._qq_error,
+                "qq_connected": bool(self.qq and self.qq.connected and self.activity_active("qq")), "qq_error": self._qq_error,
                 "model_state": getattr(self.models, "status", "unchecked"),
                 "embedding": emb,
                 "embedding_loaded": bool(emb["loaded"]),
@@ -312,7 +317,7 @@ class BotEngine:
     def learning_allowed(self) -> bool:
         now = self.clock().timestamp()
         return (self.allowed() and self.settings.learning_enabled
-                and {'video_read','video_discover'} <= self.tools.handlers.keys()
+                and self.tools.capabilities.resolve('learning.read') is not None
                 and now - self.store.get_state("last_spoke", 0) >= self.settings.inactive_after_seconds
                 and getattr(self.models, "status", "available") not in {"unavailable", "needs_attention"}
                 and not self._foreground_busy(now))
@@ -365,7 +370,7 @@ class BotEngine:
 
     def _can_reuse_qq(self, settings):
         if not (self.qq and settings.ready and settings.runtime_enabled and settings.qq_enabled
-                and self.activity_installed('qq')):
+                and self.activity_active('qq')):
             return False
         connection_fields = ('qq_provider', 'qq_url', 'qq_ws_url', 'qq_token', 'qq_ws_token',
                              'snowluma_auto_connect', 'snowluma_directory', 'snowluma_password')
@@ -431,7 +436,7 @@ class BotEngine:
         self.channels.bind("web", self.web)
         self.coordinator.channels = self.channels
         if (not reuse_qq and settings.qq_enabled and "qq" in self.channels.names
-                and self.activity_installed("qq")):
+                and self.activity_active("qq")):
             self.qq = self.channels.activate("qq", settings)
         elif hasattr(self.qq, 'settings'):
             self.qq.settings = self.settings
@@ -2167,7 +2172,7 @@ class BotEngine:
             payload['tool_call_started'] = True
             self.queue.payload(job['id'],payload)
             result = await self._tool_phase(
-                self.tools.invoke(payload["tool_name"], arguments,
+                self.tools.invoke(payload["tool_name"], arguments, destination=key,
                                   request_id=request_id, operation_id=payload.get("operation_id", "")),
                 key,
                 pausable=self.tools.is_interruptible(payload["tool_name"]),

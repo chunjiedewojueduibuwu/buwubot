@@ -27,6 +27,7 @@ from .memory_dynamics import DynamicsPolicy
 from .memory_maintenance import MaintenancePlan, MemoryMaintenance
 from .memory_migration import MemoryMigration
 from .models import ModelClient, ModelUnavailable
+from .plugin_catalog import DependencyConflict
 from .sticker_classification import classify
 from .store import Conflict
 from .web_chat import chat_history
@@ -224,10 +225,12 @@ def register_admin(app: FastAPI):
     async def skill_change(state,operation):
         try:
             return await state.coordinator.commit(operation)
+        except DependencyConflict:
+            raise
         except Conflict:
             raise HTTPException(409,'插件已安装或设置已更新，请刷新后核对') from None
         except KeyError:
-            raise HTTPException(404,'技能插件不存在') from None
+            raise HTTPException(404,'插件不存在') from None
         except (ValueError,zipfile.BadZipFile):
             raise HTTPException(422,'插件包或设置无效，请核对清单、文件和参数') from None
         except OSError:
@@ -259,7 +262,7 @@ def register_admin(app: FastAPI):
             raise HTTPException(409, str(exc)) from None
 
     @app.get('/api/skill-plugins')
-    def skill_plugins(request: Request):
+    async def skill_plugins(request: Request):
         return {'items':request.app.state.skill_plugins.list()}
 
     @app.post('/api/skill-plugins/install')
@@ -291,7 +294,7 @@ def register_admin(app: FastAPI):
         return {'removed':True}
 
     @app.get('/api/activity-plugins')
-    def activity_plugins(request: Request):
+    async def activity_plugins(request: Request):
         state = request.app.state
         cfg, _ = state.store.settings()
         registry = (state.bot or state.coordinator).channels
@@ -317,20 +320,19 @@ def register_admin(app: FastAPI):
     @app.patch('/api/activity-plugins/{pid}/enabled')
     async def activity_enabled(pid: str, body: SkillEnabled, request: Request):
         state = request.app.state
-        registry = (state.bot or state.coordinator).channels
-        installed = state.activity_plugins.installed_map()
-        if pid not in registry.names or pid not in installed:
-            raise HTTPException(404, '活动插件未安装')
-        if installed[pid]['revision'] != body.revision:
-            raise HTTPException(409, '插件状态已更新，请刷新后重试')
-        setting_key = registry.enabled_setting(pid)
-        if not setting_key:
-            raise HTTPException(422, '此活动插件不支持开关')
-        _, cfg_rev = state.store.settings()
-        await patch_config(request, ConfigPatch(revision=cfg_rev, changes={setting_key: body.enabled}))
-        cfg, _ = state.store.settings()
-        item = next(p for p in registry.manifests(cfg, installed=state.activity_plugins.installed_map()) if p['id'] == pid)
-        return item
+
+        def toggle():
+            item = state.activity_plugins.set_enabled(pid, body.enabled, expected_revision=body.revision)
+            cfg, _ = state.store.settings()
+            state.memory.settings = state.stickers.settings = state.coordinator.settings = cfg
+            registry = (state.bot or state.coordinator).channels
+            return next(p for p in registry.manifests(cfg, installed=state.activity_plugins.installed_map())
+                        if p['installed'] and p['id'] == item['id'])
+
+        result = await skill_change(state, toggle)
+        if state.bot:
+            state.bot.configuration_changed.set()
+        return result
 
     @app.delete('/api/activity-plugins/{pid}')
     async def uninstall_activity(pid: str, request: Request, revision: int = Query(ge=1)):
@@ -341,18 +343,19 @@ def register_admin(app: FastAPI):
         return {'removed': True}
 
     @app.get("/api/plugins")
-    def plugins(request: Request):
+    async def plugins(request: Request):
         state = request.app.state
         cfg, _ = state.store.settings()
         registry = (state.bot or state.coordinator).channels
         installed = state.activity_plugins.installed_map() if getattr(state, 'activity_plugins', None) else None
-        return {"items": registry.manifests(cfg, installed=installed),
+        return {"items": [*registry.manifests(cfg, installed=installed), *state.skill_plugins.list()],
                 "available_tools": state.tools.definitions()}
 
     @app.patch("/api/plugins/{plugin_id}/settings")
     async def plugin_settings(plugin_id: str, request: Request, body: ConfigPatch):
         state = request.app.state
         registry = (state.bot or state.coordinator).channels
+        plugin_id = state.activity_plugins.resolve_channel(plugin_id)
         if plugin_id not in registry.names:
             raise HTTPException(404, "活动范围插件不存在")
         if not set(body.changes) <= registry.configuration_fields(plugin_id):
@@ -392,7 +395,8 @@ def register_admin(app: FastAPI):
 
     @app.exception_handler(Conflict)
     async def conflict_handler(request, exc):
-        return JSONResponse({"detail": str(exc)}, status_code=409)
+        return JSONResponse({"detail": exc.detail if isinstance(exc, DependencyConflict) else str(exc)},
+                            status_code=409)
 
     @app.get("/api/config")
     def config(request: Request):
@@ -463,6 +467,7 @@ def register_admin(app: FastAPI):
                     raise HTTPException(409, detail={"eviction_count": len(evictions),
                         "eviction_preview": preview, "message": "收藏淘汰清单需确认；若已变化请重新保存确认"})
                 revision = state.store.save_settings(updated, body.revision)
+                state.plugin_catalog.apply_settings(db, updated, body.changes)
                 if current.memory_policies!=updated.memory_policies:
                     state.memory.lifecycle.reconfigure(updated.memory_policies,now=time.time())
                     state.memory.feelings.reconfigure(updated.memory_policies.feeling,now=time.time())
@@ -475,6 +480,7 @@ def register_admin(app: FastAPI):
                                "AND (last_error LIKE 'gateway HTTP %' OR last_error IN (?,?,?))",
                                ('模型认证或配置需要修复', '审核模型未配置', 'no independent reviewer configured'))
                 state.store.event("config", "管理页面更新配置", {"fields": list(body.changes)})
+            state.plugin_catalog.refresh()
             state.memory.settings = updated
             state.stickers.settings = updated
             state.coordinator.settings = updated

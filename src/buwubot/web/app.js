@@ -351,11 +351,65 @@ async function saveConfig(changes, revision = config.revision, confirmEvictions 
   return config;
 }
 
-function channelNotice() {
-  if (status.preview_mode) return document.createDocumentFragment();
+function channelNotice(plugin) {
+  if (status.preview_mode || plugin.active === false) return document.createDocumentFragment();
   if (!status.qq_connected && config.settings.qq_enabled) return h("div",{class:"connection-notice"},h("strong",{},"QQ 未连接"),"请检查 QQ 接入程序的登录状态和连接设置。");
   return document.createDocumentFragment();
 }
+function pluginStatus(item) {
+  if (item.error) return "载入异常";
+  if (!item.enabled) return "已停用";
+  return item.active === false ? "已启用，等待依赖" : "已启用";
+}
+
+function pluginCard(item) {
+  const activity = item.kind === "activity";
+  const label = activity ? "活动插件" : "技能插件";
+  const path = item.kind + "-plugins/" + encodeURIComponent(item.id);
+  const reason = {missing:"未安装", incompatible:"版本不兼容", disabled:"已停用",
+    broken:"载入异常", blocked:"依赖未就绪", cycle:"循环依赖"};
+  const blockers = (item.blocked_by || []).map(b => b.key + "（" + (reason[b.reason] || b.reason) + "）");
+  const toggleReason = item.enabled
+    ? (item.can_disable === false ? "请先停用依赖方：" + item.enabled_dependents.join("、") : "")
+    : (item.can_enable === false ? "无法启用：" + blockers.join("、") : "");
+  const removeReason = item.can_uninstall === false ? "请先移除依赖方：" + item.required_by.join("、") : "";
+  const toggle = button(item.enabled ? "停用" : "启用", async () => {
+    await api(path + "/enabled", "PATCH", {revision:item.revision, enabled:!item.enabled});
+    await refresh();
+    notify(label + (item.enabled ? "已停用。" : "已启用。"));
+  });
+  const remove = button("移除", () => showEditor("移除" + label, [
+    h("p", {}, "确定移除“" + item.name + "”？",
+      activity ? "将隐藏对应的活动范围界面并断开连接，历史记录和记忆仍会保留。" : "")],
+    async () => {
+      await api(path + "?revision=" + item.revision, "DELETE", {});
+      await loadActivityNavigation(true);
+    }, "确认移除"), "danger");
+  toggle.disabled = Boolean(toggleReason);
+  toggle.title = toggleReason;
+  remove.disabled = Boolean(removeReason);
+  remove.title = removeReason;
+  const line = (title, values) => values?.length ? h("p", {class:"hint"}, title + "：" + values.join("、")) : null;
+  const cap = c => c.name + " v" + c.version;
+  const ref = r => r.key + (r.version ? " " + r.version : "") + (r.available ? "（可用）" : "（不可用）");
+  return panel(
+    h("div", {class:"panel-heading"}, h("h2", {}, item.name), h("span", {class:"badge"}, pluginStatus(item))),
+    h("p", {class:"hint"}, item.key + " · 版本 " + item.version + (item.commands?.length ? " · 支持直通指令" : "")),
+    item.description ? h("p", {class:"hint"}, item.description) : null,
+    line("必需依赖", item.requires?.map(ref)),
+    line("提供能力", item.provides?.map(cap)),
+    line("可选插件", item.optional_requires?.map(ref)),
+    line("可选能力", item.optional_capabilities?.map(c =>
+      cap(c) + (c.available ? "（可用 · " + c.providers.join("、") + "）" : "（不可用）"))),
+    line("依赖此插件", item.required_by),
+    item.enabled && line("阻塞原因", blockers),
+    [item.error, toggleReason, removeReason].filter(Boolean).map(message => h("p", {class:"hint"}, message)),
+    h("div", {class:"item-actions"}, toggle,
+      activity ? button("活动范围", () => { location.hash = "#activity-" + item.page_id; }) :
+        item.settings?.length ? button("设置", () => skillSettingsEditor(item)) : null,
+      remove));
+}
+
 async function renderPlugins(seq) {
   const [skills, activities] = await Promise.all([api("skill-plugins"), api("activity-plugins")]);
   if (seq !== navSeq) return;
@@ -371,27 +425,12 @@ async function renderPlugins(seq) {
       const response = await fetch("/api/skill-plugins/install", {method:"POST", credentials:"same-origin",
         headers:{"Content-Type":"application/zip"}, body:selected});
       const result = await response.json();
-      if (!response.ok) throw new Error(typeof result.detail === "string" ? result.detail : "技能插件包安装失败，请核对文件。");
+      if (!response.ok) throw new Error(typeof result.detail === "string" ? result.detail : result.detail?.message || "技能插件包安装失败，请核对文件。");
       await loadPlugins(); notify("技能插件已安装，默认停用。确认设置后可启用。");
     }, event.submitter);
   }}, h("label", {class:"field"}, "选择技能插件包", skillFile), h("button", {type:"submit"}, "安装"));
 
-  const skillCards = installedSkills.map(item => panel(
-    h("div", {class:"panel-heading"},
-      h("h2", {}, item.name),
-      h("span", {class:"badge"}, item.error ? "载入异常" : item.enabled ? "已启用" : "已停用")),
-    h("p", {class:"hint"}, `版本 ${item.version}${item.commands?.length ? " · 支持直通指令" : ""}`),
-    item.description ? h("p", {class:"hint"}, item.description) : null,
-    item.error ? h("p", {class:"hint"}, formatError(item.error)) : null,
-    h("div", {class:"item-actions"},
-      button(item.enabled ? "停用" : "启用", async () => {
-        await api(`skill-plugins/${encodeURIComponent(item.id)}/enabled`, "PATCH", {revision:item.revision, enabled:!item.enabled});
-        await loadPlugins(); notify(item.enabled ? "技能插件已停用。" : "技能插件已启用。");
-      }),
-      item.settings.length ? button("设置", () => skillSettingsEditor(item)) : null,
-      button("移除", () => showEditor("移除技能插件", [
-        h("p", {}, `确定移除“${item.name}”？`)],
-        () => api(`skill-plugins/${encodeURIComponent(item.id)}?revision=${item.revision}`, "DELETE", {}), "确认移除"), "danger"))));
+  const skillCards = installedSkills.map(pluginCard);
 
   const activityFile = h("input", {type:"file", name:"package", accept:".zip,application/zip", required:true});
   const activityUpload = h("form", {class:"filter-bar", onSubmit:event => {
@@ -402,33 +441,14 @@ async function renderPlugins(seq) {
       const response = await fetch("/api/activity-plugins/install", {method:"POST", credentials:"same-origin",
         headers:{"Content-Type":"application/zip"}, body:selected});
       const result = await response.json();
-      if (!response.ok) throw new Error(typeof result.detail === "string" ? result.detail : "活动插件包安装失败，请核对文件。");
+      if (!response.ok) throw new Error(typeof result.detail === "string" ? result.detail : result.detail?.message || "活动插件包安装失败，请核对文件。");
       await loadActivityNavigation(true);
       await loadPlugins();
       notify("活动插件已安装，左侧「活动范围」已更新。");
     }, event.submitter);
   }}, h("label", {class:"field"}, "选择活动插件包", activityFile), h("button", {type:"submit"}, "安装"));
 
-  const activityCards = installedActivities.map(item => panel(
-    h("div", {class:"panel-heading"},
-      h("h2", {}, item.name),
-      h("span", {class:"badge"}, item.enabled ? "已启用" : "已停用")),
-    h("p", {class:"hint"}, `版本 ${item.version || "1.0.0"}`),
-    item.description ? h("p", {class:"hint"}, item.description) : null,
-    h("div", {class:"item-actions"},
-      button(item.enabled ? "停用" : "启用", async () => {
-        await api(`activity-plugins/${encodeURIComponent(item.id)}/enabled`, "PATCH", {revision:item.revision, enabled:!item.enabled});
-        await loadActivityNavigation(true);
-        await refresh();
-        notify(item.enabled ? "活动插件已停用。" : "活动插件已启用。");
-      }),
-      button("活动范围", () => { location.hash = "#activity-" + item.page_id; }),
-      button("移除", () => showEditor("移除活动插件", [
-        h("p", {}, `确定移除“${item.name}”？移除后会隐藏对应的活动范围界面并断开连接，历史记录和记忆仍会保留。`)],
-        async () => {
-          await api(`activity-plugins/${encodeURIComponent(item.id)}?revision=${item.revision}`, "DELETE", {});
-          await loadActivityNavigation(true);
-        }, "确认移除"), "danger"))));
+  const activityCards = installedActivities.map(pluginCard);
 
   const tabs = h("div", {class:"record-tabs"}, [
     ["skills", `技能插件 (${installedSkills.length})`],
@@ -474,15 +494,18 @@ function setHeaderActions(...nodes) {
 function activitySettingsForm(plugin) {
   if(!plugin.settings_sections?.length)return empty("此活动范围没有可在此处修改的设置。");
   setHeaderActions(h("button", {type:"submit", form:"page-form", class:"primary"}, "保存设置"));
-  const form=configForm((changes,revision)=>saveActivityConfig(plugin,changes,revision));
+  const initial = plugin.enabled_setting ? {[plugin.enabled_setting]:plugin.enabled} : {};
+  const form=configForm((changes,revision)=>saveActivityConfig(plugin,changes,revision), initial);
   for(const section of plugin.settings_sections) form.append(configSection(section.title,section.description,
     section.fields.map(item=>field(item.key,item.label,item.type || "text",item.hint || "",item.options || null))));
+  const toggle = form.elements[plugin.enabled_setting];
+  if (toggle) toggle.checked = plugin.enabled;
   return form;
 }
 async function loadActivity() {
   const plugin=activityPlugins[page];
   if(!plugin) {$("#content").replaceChildren(empty("此活动范围尚未安装或已移除。"));return;}
-  if(plugin.id==="qq")return loadChannels(plugin);
+  if((plugin.channel_id || plugin.id)==="qq")return loadChannels(plugin);
   $("#content").replaceChildren(activitySettingsForm(plugin));
 }
 async function loadActivityNavigation(force = false, seq = navSeq) {
@@ -550,17 +573,17 @@ async function loadChannels(plugin) {
     }, qqTab === key ? "active" : "", qqTab === key)));
   const summary = h("section", {class:"channel-summary"},
     h("div", {class:"channel-identity"}, icon("connect"), h("strong", {}, "QQ 聊天"),
-      h("span", {}, cfg.qq_enabled ? "已启用" : "已停用"),
+      h("span", {}, pluginStatus(plugin)),
       h("span", {}, status.qq_mode === "night_pause" ? "夜间暂停" : status.qq_connected ? "已连接" : "未连接")),
     tabs);
   const body = qqTab === "settings"
     ? [form]
     : [
-        !cfg.qq_enabled ? h("p", {class:"connection-notice"}, "QQ 聊天已停用，以下授权重新启用后生效。") : document.createDocumentFragment(),
+        !plugin.enabled ? h("p", {class:"connection-notice"}, "QQ 聊天已停用，以下授权重新启用后生效。") : document.createDocumentFragment(),
         table(["类型","会话","状态","操作"], rows, "尚未授权任何会话"),
         add,
       ];
-  $("#content").replaceChildren(channelNotice(), summary, ...body);
+  $("#content").replaceChildren(channelNotice(plugin), summary, ...body);
 }
 
 async function loadOverview(seq) {
@@ -606,7 +629,7 @@ async function loadOverview(seq) {
   const activities = Object.entries(activityPlugins).map(([key, item]) => panel(
     h("div", {class:"panel-heading"}, h("h2", {}, item.name),
       h("a", {href:"#"+key}, "管理 →")),
-    kvStrip([["通道状态", item.enabled ? "已启用" : "已停用"],
+    kvStrip([["通道状态", pluginStatus(item)],
              ["连接状态", item.connected ? "已连接" : "未连接"]])));
   nodes.push(h("div", {class:"overview-grid"}, heartbeat, retrieval, tasks, chat, ...activities));
   $("#content").replaceChildren(...nodes);
@@ -644,8 +667,9 @@ function configSection(title, description, fields, badgeText = "") {
     h("div", {class:"panel-heading"}, h("h2", {}, title), badgeText ? h("span", {class:"badge"}, badgeText) : null),
     description ? h("p", {class:"hint"}, description) : null, h("div", {class:"form-grid"}, fields));
 }
-function configForm(saver=saveConfig) {
+function configForm(saver=saveConfig, overrides={}) {
   const initial = structuredClone(config);
+  Object.assign(initial.settings, overrides);
   const form = h("form", {id:"page-form", onInput:()=>{dirty=true;}, onSubmit:event=>{
     event.preventDefault(); run(async()=>{
       const changes = {};
@@ -1328,7 +1352,7 @@ async function navigate() {
     if (seq !== navSeq) return;
   }
   if (location.hash === "#channels") {
-    const legacy = Object.keys(activityPlugins).find(key => activityPlugins[key].id === "qq");
+    const legacy = Object.keys(activityPlugins).find(key => activityPlugins[key].page_id === "qq");
     history.replaceState(null, "", legacy ? "#" + legacy : "#plugins");
   }
   const next = Object.hasOwn(pages, location.hash.slice(1)) ? location.hash.slice(1) : "overview";
