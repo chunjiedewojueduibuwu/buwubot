@@ -1,5 +1,6 @@
 """Exercise real view loaders with controllable responses and a small DOM stand-in."""
 
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -18,6 +19,10 @@ const nodes = new Map();
 class Node {
   children = [];
   dataset = {};
+  isConnected = true;
+  prepend(...values) { this.children.unshift(...values); }
+  scrollTo(options) { this.lastScroll = options; }
+  requestSubmit() { this.submit({preventDefault(){}}); }
   append(...values) {
     for (const child of values) if (child instanceof Node) child.parent = this;
     this.children.push(...values);
@@ -40,7 +45,12 @@ class Node {
     if (selector === '[type="submit"]') return [...this.descendants()].find(node => node.type === "submit");
     return [...this.descendants()].find(node => node.className?.split(" ").includes(selector.slice(1)));
   }
-  replaceChildren(...values) { this.children = values; }
+  replaceChildren(...values) { this.children = []; this.append(...values); }
+  replaceWith(node) {
+    node.parent = this.parent;
+    this.parent.children[this.parent.children.indexOf(this)] = node;
+  }
+  removeAttribute(key) { delete this[key]; }
   setAttribute(key, value) { this[key] = value; }
   getAttribute(key) { return this[key]; }
   addEventListener(key, handler) { this[key === "close" ? "onclose" : key] = handler; }
@@ -69,10 +79,12 @@ const document = {
   createDocumentFragment: () => new Node(),
 };
 const window = new Node();
+window.matchMedia = () => new Node();
+window.setInterval = handler => { window.poll = handler; };
 const location = {hash:"#records"};
 const history = {replaceState: (_, __, hash) => { location.hash = hash; }};
 const response = data => ({ok:true, json:async () => data});
-const settings = {group_ids:[]};
+const settings = {group_ids:[], aliases:[], persona_name:"助手", active_poll_seconds:60};
 let fetch = async url => response(url === "/api/config" ?
   {settings, memory_schema_version:2, revision:1} : {items:[], total:0});
 """
@@ -81,8 +93,22 @@ let fetch = async url => response(url === "/api/config" ?
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(page, "records");
   const initialFetch = fetch;
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  const nodesInView = () => [...$("#content").descendants()];
+  const control = text => nodesInView().find(node => node.children.includes(text));
+  narrow.matches = true;
+  $("#open-nav").click();
+  assert.ok($("#main").inert && !$("#sidebar").inert && $("#close-nav").focused);
+  window.keydown({key:"Escape"});
+  assert.ok(!$("#main").inert && $("#sidebar").inert && $("#open-nav").focused);
+  narrow.matches = false;
+  narrow.change();
+  $("#collapse").click();
+  assert.equal($("#collapse")["aria-expanded"], "false");
+  $("#collapse").click();
+  assert.equal($("#collapse")["aria-expanded"], "true");
   const activity = {id:"qq", page_id:"qq", name:"QQ 聊天", kind:"activity", installed:false};
-  fetch = async url => response({items:url === "/api/plugins" ? [activity] : []});
+  fetch = async url => response({items:["/api/plugins","/api/activity-plugins"].includes(url) ? [activity] : []});
   await loadActivityNavigation(true);
   assert.equal($("#activity-nav").children.length, 0);
   assert.ok(!Object.hasOwn(pages, "activity-qq"));
@@ -92,34 +118,80 @@ let fetch = async url => response(url === "/api/config" ?
   assert.ok(!overview.some(node => node.href === "#activity-qq" || node.children.includes("QQ 聊天")));
   const visibleLabels = () => [...$("#content").descendants()].flatMap(node =>
     node.children.filter(value => typeof value === "string"));
-  for (const [view, expected] of [["config", "模型连接"], ["memory-settings", "保存分层策略"],
-                                  ["plugins", "暂无已安装的技能插件。"]]) {
+  assert.ok(overview.some(n => n.href === "#config"));
+  status.configured = true;
+  status.mode = "active";
+  await loadOverview(navSeq);
+  assert.ok(control("开始聊天") && control("运行心跳") && control("记忆检索"));
+  for (const [view, expected] of [["config", "模型连接"], ["persona", "当前人格"],
+      ["runtime", "每日作息"], ["memory-settings", "关联检索与保留"], ["retrieval","语义检索"],
+      ["plugins", "暂无技能插件，本地聊天可独立使用。"], ["activities", "暂无活动插件，安装后可在侧栏管理会话。"]]) {
     page = view;
     await refresh({viewOnly:true});
-    assert.ok(visibleLabels().includes(expected));
+    assert.ok(visibleLabels().includes(expected), view);
     assert.ok(!visibleLabels().some(label => label.includes("QQ")));
+    assert.ok(!$("#content").elements.some(n => /^(qq_|owner_|group_|private_|snowluma_|learning_)/.test(n.name)));
+    if (!["plugins","activities"].includes(view)) {
+      assert.ok($("#header-extra").children.at(-1).children.includes("保存"));
+    }
+    if (view === "runtime") assert.equal($("#content").elements.bedtime.type, "time");
   }
-  pluginTab = "activities";
-  await loadPlugins();
-  assert.ok(visibleLabels().includes("暂无已安装的活动插件。"));
-  pluginTab = "skills";
+  assert.ok($("#live-status").children.includes("运行中"));
+  for (const [view, resource] of [["activities","activity-plugins"],["plugins","skill-plugins"]]) {
+    page = view;
+    const uploads = [];
+    fetch = async (url, options) => {
+      if (options?.method === "POST") uploads.push([url,options.headers["Content-Type"],options.body.name]);
+      return initialFetch(url);
+    };
+    await refresh({viewOnly:true});
+    const install = $("#content").querySelector(".install");
+    const upload = install.elements.package;
+    const submitter = install.querySelector('[type="submit"]');
+    upload.files = [{name:"oversize.zip", size:8*1024*1024+1}];
+    install.submit({preventDefault(){},submitter});
+    await tick();
+    assert.equal(uploads.length, 0);
+    assert.ok(!$("#notice").hidden);
+    upload.files = [{name:"example.zip", size:500}];
+    install.submit({preventDefault(){},submitter});
+    await tick();
+    assert.deepEqual(uploads, [["/api/"+resource+"/install","application/zip","example.zip"]]);
+  }
 
   const blocked = pluginCard({...activity, installed:true, enabled:false, key:"activity:qq",
     requires:[{key:"skill:base", version:">=1", available:false}],
     optional_requires:[{key:"skill:extra", available:true}],
+    provides:[{name:"example.reply", version:2}],
     optional_capabilities:[{name:"audio.synthesize", version:1, available:true, providers:["skill:voice"]}],
     can_enable:false, blocked_by:[{key:"skill:base", reason:"disabled"}],
     required_by:["skill:client"], can_uninstall:false});
   const controls = [...blocked.descendants()];
   const messages = controls.flatMap(n => n.children).filter(s => typeof s === "string").join(" ");
-  assert.match(messages, /skill:base >=1（不可用）/);
-  assert.match(messages, /skill:extra（可用）/);
-  assert.match(messages, /audio.synthesize v1（可用 · skill:voice）/);
+  assert.match(messages, /skill:base >=1 · 不可用/);
+  assert.match(messages, /skill:extra · 可用/);
+  assert.match(messages, /audio.synthesize v1 · 可用 · skill:voice/);
+  assert.match(messages, /example.reply v2/);
+  assert.match(messages, /受阻/);
+  assert.match(messages, /请先卸载 skill:client/);
+  assert.ok(controls.some(n => n.href === "#activity-qq"));
   assert.ok(controls.some(n => n.disabled && n.title.includes("skill:base")));
   assert.ok(controls.some(n => n.disabled && n.title.includes("skill:client")));
   const provider = pluginCard({...activity, installed:true, enabled:true, active:true,
     enabled_dependents:["skill:child"], can_disable:false});
   assert.ok([...provider.descendants()].some(n => n.disabled && n.title.includes("skill:child")));
+  assert.equal(pluginStatus({active:true, enabled:true}), "运行中");
+  assert.equal(pluginStatus({active:false, enabled:true}), "已启用");
+  assert.equal(pluginStatus({enabled:false}), "已停用");
+  const skill = {id:"demo", kind:"skill", enabled:false, installed:true, revision:4};
+  const writes = [];
+  fetch = async (url, options) => {
+    if (options?.method === "PATCH") writes.push([url, JSON.parse(options.body)]);
+    return initialFetch(url);
+  };
+  const enable = [...pluginCard(skill).descendants()].find(n => n.children.includes("启用"));
+  await enable.click({currentTarget:enable});
+  assert.deepEqual(writes, [["/api/skill-plugins/demo/enabled", {revision:4, enabled:true}]]);
 
   page = "chat";
   const transcript = [];
@@ -135,31 +207,92 @@ let fetch = async url => response(url === "/api/config" ?
   };
   await refresh({viewOnly:true});
   const compose = $("#content").querySelector(".chat-compose");
-  const [draft, send] = compose.children;
+  const draft = compose.children[0];
+  const send = compose.querySelector('[type="submit"]');
   assert.equal(send.disabled, false);
   draft.value = " <hello> ";
   draft.input({target:draft});
-  compose.submit({preventDefault(){}});
+  for (const modifier of [{shiftKey:true}, {isComposing:true}, {keyCode:229}]) {
+    draft.keydown({key:"Enter", ...modifier, preventDefault(){assert.fail("unexpected submit");}});
+  }
+  assert.equal(transcript.length, 0);
+  draft.keydown({key:"Enter", preventDefault(){}});
+  assert.ok(send.disabled && draft.readOnly);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(draft.value, "");
-  assert.deepEqual($("#content").querySelector(".chat-log").children.map(
-    node => node.children[1].children[0]), ["<hello>", "收到"]);
+  const log = $("#content").querySelector(".chat-log");
+  assert.deepEqual(log.children.map(node => node.querySelector(".bubble").children[0]), ["<hello>", "收到"]);
+  assert.equal(log.lastScroll.behavior, "smooth");
   assert.equal($("#content").querySelector(".chat-sticker").src, "/api/media/" + "a".repeat(64));
   assert.equal(chatDraft, "");
+  const thumb = $("#content").querySelector(".thumbnail");
+  thumb.click();
+  const lightbox = document.body.children.at(-1);
+  assert.ok(lightbox.open);
+  assert.equal(lightbox.children[0].src, "/api/media/" + "a".repeat(64));
+  lightbox.close();
+  await tick();
+  const firstBubble = log.children[0];
+  const next = [...transcript, {role:"user", status:"running", text:"等待"}];
+  next[1] = {...next[1], text:"已收到"};
+  fetch = async (_, options) => options.method === "POST"
+    ? response({status:"pending"}) : response({items:next, can_send:true});
+  draft.value = "等待";
+  draft.input({target:draft});
+  compose.requestSubmit();
+  await tick();
+  assert.equal(log.children[0], firstBubble);
+  assert.equal(log.children[1].querySelector(".bubble").children[0], "已收到");
+  assert.equal(log.children.length, 3);
+  assert.ok($("#content").querySelector(".typing"));
+  fetch = async (_, options) => options.method === "POST"
+    ? {ok:false, status:409, json:async () => ({detail:"暂停发送"})}
+    : response({items:next, can_send:true});
+  draft.value = "保留草稿";
+  draft.input({target:draft});
+  compose.requestSubmit();
+  await tick();
+  assert.equal(chatDraft, "保留草稿");
+  assert.equal($("#notice").textContent, "暂停发送");
   fetch = async () => response({items:transcript, can_send:false});
   await refresh({viewOnly:true});
-  assert.equal($("#content").querySelector(".chat-compose").children[1].disabled, true);
+  assert.equal($("#content").querySelector(".chat-compose").children[0].value, "保留草稿");
+  assert.equal($("#content").querySelector(".chat-compose").querySelector('[type="submit"]').disabled, true);
 
   const generic = {...activity, id:"demo", page_id:"demo", installed:true, name:"Demo",
-    settings_sections:[{title:"Settings", fields:[{key:"active_poll_seconds", type:"number", label:"间隔"}]}]};
-  fetch = async () => response({items:[generic]});
+    enabled_setting:"demo_enabled", enabled:false, can_enable:false,
+    blocked_by:[{key:"skill:base",reason:"missing"}],
+    settings_sections:[{title:"Settings", fields:[
+      {key:"demo_enabled",type:"checkbox",label:"启用插件"},
+      {key:"demo_interval", type:"number", label:"间隔"}
+    ]}]};
+  const changes = [];
+  fetch = async (url, options) => {
+    if (url === "/api/plugins") return response({items:[generic]});
+    if (options?.method === "PATCH") {
+      changes.push([url,JSON.parse(options.body)]);
+      return response(config);
+    }
+    return initialFetch(url);
+  };
   await loadActivityNavigation(true);
   page = "activity-demo";
   await refresh({viewOnly:true});
   const save = $("#header-extra").children[0];
   assert.equal(save.type, "submit");
   assert.equal(save.form, "page-form");
-  assert.equal($("#content").children[0].id, save.form);
+  const activityForm = nodesInView().find(n => n.id === save.form);
+  assert.ok(activityForm.elements.demo_enabled.disabled);
+  assert.ok(visibleLabels().some(label => label.includes("skill:base")));
+  assert.equal($("#activity-nav").children.length, 1);
+  activityForm.elements.demo_interval.value = "45";
+  activityForm.input();
+  activityForm.submit({preventDefault(){}, submitter:save});
+  await tick();
+  assert.deepEqual(changes, [["/api/plugins/demo/settings", {
+    revision:1, changes:{demo_interval:45}, confirm_evictions:false, eviction_preview:null
+  }]]);
+  assert.equal(dirty, false);
   fetch = initialFetch;
   await loadActivityNavigation(true);
   assert.ok(!Object.hasOwn(pages, "activity-demo"));
@@ -180,6 +313,20 @@ let fetch = async url => response(url === "/api/config" ?
   showMood = true;
   await loadMemories();
   assert.deepEqual(urls, ["/api/mood"]);
+  showMood = false;
+  urls.length = 0;
+  await loadMemories();
+  const search = $("#content").querySelector(".filter-bar");
+  search.elements.query.value = "测试";
+  search.elements.tier.value = "core";
+  search.submit({preventDefault(){}});
+  await tick();
+  const query = new URL(urls.at(-1), "http://localhost").searchParams;
+  assert.equal(query.get("tier"), "core");
+  assert.equal(query.get("query"), "测试");
+  assert.equal(query.get("conversation_id"), "knowledge:public");
+  assert.ok(control("新增"));
+  memoryQuery = memoryTier = "";
 
   page = "records";
   let release;
@@ -187,7 +334,7 @@ let fetch = async url => response(url === "/api/config" ?
   fetch = () => new Promise(resolve => { release = resolve; });
   const slow = refresh({viewOnly:true, nextOffset:50});
   fetch = fast;
-  recordType = "members";
+  page = "members";
   await loadRecords();
   assert.ok(visibleLabels().includes("用户标识"));
   assert.ok(!visibleLabels().some(label => label.includes("QQ")));
@@ -202,7 +349,7 @@ let fetch = async url => response(url === "/api/config" ?
   assert.equal($("#content").getAttribute("aria-busy"), "false");
 
   page = "stickers";
-  const importControl = () => [...$("#content").descendants()].find(n => n.children.includes("导入精选"));
+  const importControl = () => control("导入");
   const uploaded = [];
   fetch = async (url, options) => {
     if (options.method === "POST") {
@@ -241,6 +388,10 @@ let fetch = async url => response(url === "/api/config" ?
   assert.equal(importControl().disabled, true);
   assert.equal(importControl().title, "尚未确认 QQ 账号，请登录后重试");
   assert.ok([...$("#content").descendants()].some(n => n.children.includes(importControl().title)));
+  const guarded = nodesInView().find(n => n.type === "file");
+  guarded.files = picker.files;
+  await guarded.change();
+  assert.equal(requests.length, 0);
   stickerCategory = "kept";
   await refresh({viewOnly:true, nextOffset:100});
   assert.deepEqual(requests, [["kept", 100], ["kept", 50]]);
@@ -268,7 +419,7 @@ let fetch = async url => response(url === "/api/config" ?
     const submit = dialog.querySelector('[type="submit"]');
     assert.equal(dialog.children[0].method, "dialog");
     assert.ok(!submit.disabled);
-    if (confirm) dialog.close(submit.value);
+    if (confirm) dialog.children[0].submit({preventDefault(){}, submitter:submit});
     else submit.parent.children[0].click();
     await saving;
     assert.equal(editor.open, !confirm);
@@ -288,8 +439,8 @@ let fetch = async url => response(url === "/api/config" ?
     jobs: [],
   };
   for (const resource of ["memories", "jobs", "members"]) {
-    page = resource === "memories" ? "memories" : "records";
-    recordType = resource;
+    page = resource === "jobs" ? "records" : resource;
+    if (page === "records") recordType = resource;
     const starts = [];
     fetch = async url => {
       if (url === "/api/jobs/summary") return response({items:[{category:"timeout", retrying:1, stopped:0}]});
@@ -348,6 +499,35 @@ let fetch = async url => response(url === "/api/config" ?
   assert.equal(config.revision, 1);
   assert.equal($("#content").getAttribute("aria-busy"), "false");
 
+  const retries = [];
+  fetch = async (url, options) => {
+    if (url.startsWith("/api/events?")) return response({total:1,
+      items:[{kind:"runtime", time:1, summary:"检查完成", details:{count:2, job_id:"hidden"}}]});
+    if (url.startsWith("/api/messages?")) {
+      assert.match(url, /conversation_id=web%3Aprivate%3Alocal/);
+      return response({total:1, items:[{user_id:"user", recalled:true, time:1,
+        message:{display_name:"本地", text:"历史消息"}}]});
+    }
+    if (options.method === "POST") retries.push([url, JSON.parse(options.body)]);
+    if (url.startsWith("/api/jobs?")) return response({total:1,
+      items:[{kind:"reply", id:"one", state:"retry_wait", attempts:1, failed_rounds:1}]});
+    return response({items:[]});
+  };
+  recordType = "events";
+  await loadRecords();
+  assert.ok(control("检查完成") && control("数量：2"));
+  assert.ok(!visibleLabels().some(label => label.includes("hidden")));
+  scopes.records = "web:private:local";
+  const historyTab = control("聊天记录");
+  await historyTab.click({currentTarget:historyTab});
+  assert.ok(control("历史消息") && control("已撤回"));
+  assert.equal(scopes.members, "all");
+  const jobsTab = control("后台任务");
+  await jobsTab.click({currentTarget:jobsTab});
+  const retry = control("重试");
+  await retry.click({currentTarget:retry});
+  assert.deepEqual(retries, [["/api/jobs/one/retry", {}]]);
+
   dirty = true;
   location.hash = "#main";
   await navigate();
@@ -397,7 +577,14 @@ def test_static_navigation_only_exposes_core_pages():
     web = Path(__file__).parents[1] / "src/buwubot/web"
     html = (web / "index.html").read_text(encoding="utf-8")
     script = (web / "app.js").read_text(encoding="utf-8")
+    assert re.findall(r'data-page="([^"]+)"', html) == [
+        "overview", "chat", "memories", "stickers", "members", "records",
+        "plugins", "activities", "config", "memory-settings",
+    ]
+    for group in ("工作台", "核心", "扩展", "系统"):
+        assert f"<h2>{group}</h2>" in html
     assert 'href="#chat" data-page="chat"' in html
+    assert not re.search(r'<(?:link|script|img) [^>]*(?:src|href)="(?:https?:)?//', html)
     assert '<div id="activity-nav"></div>' in html
     assert "#activity-qq" not in html + script
     assert "learningPanel" not in script
@@ -405,6 +592,10 @@ def test_static_navigation_only_exposes_core_pages():
 
 def test_tablet_and_mobile_job_summary_stays_in_flow():
     css = (Path(__file__).parents[1] / "src/buwubot/web/app.css").read_text(encoding="utf-8")
+    assert "transition: all" not in css and "@import" not in css
+    assert "prefers-reduced-motion: reduce" in css and ":focus-visible" in css
+    assert "@media (hover: hover) and (pointer: fine)" in css
+    assert "transform: scale(0.97)" in css
     narrow = css.split("@media (max-width: 1024px) {", 1)[1].split("@media", 1)[0]
     assert ".popover-details[open]" in narrow
     panel = narrow.split(".popover-panel {", 1)[1].split("}", 1)[0]

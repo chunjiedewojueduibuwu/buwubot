@@ -17,23 +17,25 @@ async function loadSiteConfig() {
         footer.hidden = !footer.textContent;
         const brand = $("#brand-name");
         if (brand && siteConfig.brand_name) brand.textContent = siteConfig.brand_name;
-        if (pages[page]) document.title = pages[page][0] + " · " + (siteConfig.site_title || "BuwuBot");
+        if (pages[page]) document.title = pages[page] + " · " + (siteConfig.site_title || "BuwuBot");
       }
     }
   } catch {}
 }
 const pages = {
-  overview: ["运行概览", ""],
-  persona: ["人格", ""],
-  config: ["设置", ""],
-  memories: ["记忆", ""],
-  "memory-settings": ["记忆设置", ""],
-  stickers: ["表情包", ""],
-  plugins: ["插件", ""],
-  chat: ["本地聊天", ""],
-  retrieval: ["记忆检索", ""],
-  records: ["运行记录", ""],
+  overview: "总览", chat: "本地聊天", memories: "记忆", stickers: "表情包",
+  members: "成员", records: "运行记录", plugins: "技能插件", activities: "活动插件",
+  config: "基础设置", persona: "基础设置", runtime: "基础设置",
+  "memory-settings": "记忆设置", retrieval: "记忆设置",
 };
+const parentPage = {persona:"config", runtime:"config", retrieval:"memory-settings"};
+const generalTabs = [["config","模型连接"], ["persona","人格"], ["runtime","运行与作息"]];
+const memoryTabs = [["memory-settings","分层策略"], ["retrieval","语义检索"]];
+function settingsTabs(view) {
+  const tabs = memoryTabs.some(([id]) => id === view) ? memoryTabs : generalTabs;
+  return h("nav", {class:"record-tabs", "aria-label":pages[view]}, tabs.map(([id, title]) =>
+    h("a", {href:"#"+id, ...(id === view ? {"aria-current":"page"} : {})}, title)));
+}
 const labels = {setup:"等待配置", paused:"人工暂停", active:"活跃中", sleeping:"低频查看", night_pause:"夜间暂停", not_started:"尚未启动",
   unchecked:"待检查", available:"可用", unavailable:"等待恢复", needs_attention:"需要检查", disabled:"关闭",
   loading:"正在加载", ready:"已就绪", error:"需要检查", pending:"待处理", running:"处理中", retry_wait:"等待重试",
@@ -123,9 +125,9 @@ function formatEventDetails(details) {
   if (!lines.length) return null;
   return h("details", {}, h("summary", {}, "查看详情"), h("ul", {}, lines));
 }
-let page = "overview", config = null, status = null, offset = 0, recordType = "events", qqTab = "sessions", pluginTab = "skills", dirty = false;
-const scopes = {memories:"all", stickers:"all", records:"all"};
-const scopePages = {memories:"memories", stickers:"stickers", "sticker-categories":"stickers", members:"records", messages:"records"};
+let page = "overview", config = null, status = null, offset = 0, recordType = "events", qqTab = "sessions", dirty = false;
+const scopes = {memories:"all", stickers:"all", members:"all", records:"all"};
+const scopePages = {memories:"memories", stickers:"stickers", "sticker-categories":"stickers", members:"members", messages:"records"};
 let activityPlugins = {};
 let activityNavLoaded = false, coreLoadedAt = 0, navSeq = 0;
 let memoryQuery = "", memoryTier = "", showMood = false, stickerCollection = "curated", stickerCategory = "", jobState = "";
@@ -133,7 +135,7 @@ const textLabel = (value) => labels[value] || value || "—";
 const date = (timestamp) => timestamp ? new Date(timestamp * 1000).toLocaleString("zh-CN", {hour12:false}) : "—";
 function conversationChoices(includePublic = false) {
   const cfg = config.settings;
-  const groups = [...new Set([cfg.group_id, ...cfg.group_ids].filter(Boolean))];
+  const groups = [...new Set([cfg.group_id, ...(cfg.group_ids || [])].filter(Boolean))];
   const choices = [["all", "全部会话"], ["web:private:local", "本地聊天"],
     ...groups.map(id => ["group:" + id, "群 " + id])];
   if (cfg.owner_private_enabled && cfg.owner_id) choices.push(["private:" + cfg.owner_id, "主号私聊 " + cfg.owner_id]);
@@ -173,17 +175,20 @@ function formatTag(tag) {
   if (/^[a-z0-9_]+:[a-z0-9_:-]+$/i.test(tag)) return "";
   return tag;
 }
-function kvStrip(items) {
-  return h("div", {class:"kv-strip"}, items.map(([label, value]) =>
-    h("div", {class:"kv-item"}, h("small", {}, label), h("strong", {}, value))));
-}
 function statusDot(tone) {
   return h("span", {class:"status-dot" + (tone ? " " + tone : ""), "aria-hidden":"true"});
 }
 
 function icon(name) {
   const paths = {
-    home:["M3 10 12 3l9 7v11h-6v-7H9v7H3Z"], file:["M14 3H5v18h14V8Z","M14 3v5h5M8 12h8M8 16h6"],
+    home:["M3 3h7v8H3zM14 3h7v5h-7zM3 15h7v6H3zM14 12h7v9h-7z"],
+    file:["M14 3H5v18h14V8Z","M14 3v5h5M8 12h8M8 16h6"],
+    menu:["M3 6h18M3 12h18M3 18h18"], close:["m6 6 12 12M6 18 18 6"],
+    sidebar:["M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2Z","M9 4v16"],
+    members:["M14 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0ZM3 21v-1a7 5 0 0 1 14 0v1M17 4a4 4 0 0 1 0 8M20 16q2 1 2 4"],
+    settings:["M3 7h4m6 0h8M3 17h9m6 0h3M13 7a3 3 0 1 1-6 0 3 3 0 0 1 6 0Zm5 10a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z"],
+    layers:["m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"],
+    arrow:["M4 12h16m-7-7 7 7-7 7"], send:["M12 20V4m-7 7 7-7 7 7"], down:["M12 4v16m-7-7 7 7 7-7"],
     chat:["M21 14a4 4 0 0 1-4 4H9l-6 4V6a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4Z","M8 8h8M8 12h5"],
     memory:["M4 6c0-4 16-4 16 0s-16 4-16 0Z","M4 6v6c0 4 16 4 16 0V6M4 12v6c0 4 16 4 16 0v-6"],
     smile:["M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z","M8 14c2 3 6 3 8 0M8 9h.01M16 9h.01"],
@@ -212,13 +217,19 @@ function h(tag, attrs = {}, ...children) {
   }
   return node;
 }
-let toastTimer;
+let toastTimer, toastExit;
 function notify(message, error = false) {
   clearTimeout(toastTimer);
+  clearTimeout(toastExit);
   $("#notice").hidden = !error;
   $("#notice").textContent = error ? message : "";
-  $("#toast").textContent = error ? "" : message;
-  if (!error) toastTimer = setTimeout(() => { $("#toast").textContent = ""; }, 3600);
+  const toast = $("#toast");
+  toast.dataset.state = "open";
+  toast.textContent = error ? "" : message;
+  if (!error && message) toastTimer = setTimeout(() => {
+    toast.dataset.state = "closing";
+    toastExit = setTimeout(() => { toast.textContent = ""; }, 160);
+  }, 3200);
 }
 async function api(path, method = "GET", body) {
   const scopePage = scopePages[path.split(/[?/]/)[0]];
@@ -303,32 +314,37 @@ function pager(total, currentOffset) {
     h("span", {}, `第 ${Math.floor(currentOffset / 50) + 1} 页`),
     h("button", {type:"button", disabled:currentOffset+50>=total, onClick:()=>turn(50)}, "下一页"));
 }
-function switchControl(name, checked, onChange, enabledText = "已开启", disabledText = "关闭") {
-  const stateText = h("span", {}, checked ? enabledText : disabledText);
-  const input = h("input", {type:"checkbox", checked, "aria-label":name, onChange: async(event) => {
-    input.disabled = true;
-    try { await onChange(input.checked); stateText.textContent = input.checked ? enabledText : disabledText; }
-    catch (error) { input.checked = !input.checked; notify(error.message, true); }
-    finally { input.disabled = false; }
-  }});
-  return h("label", {class:"switch"}, input, h("span", {class:"switch-track", "aria-hidden":"true"}), stateText);
+async function dismiss(dialog, value = "") {
+  if (dialog.dataset.state === "closing") return;
+  dialog.dataset.state = "closing";
+  await new Promise(resolve => setTimeout(resolve, 160));
+  dialog.close(value);
+  delete dialog.dataset.state;
+}
+function openDialog(dialog) {
+  dialog.oncancel = event => {
+    event.preventDefault();
+    dismiss(dialog);
+  };
+  dialog.showModal();
 }
 function confirmDialog(title, message, confirmLabel = "确认") {
-  return new Promise((resolve) => {
-    // Keep the editor and its pending submit independent of this dialog's close event.
-    const cancel = () => dialog.close();
+  return new Promise(resolve => {
+    const cancel = () => dismiss(dialog);
     const dialog = h("dialog", {"aria-label":title, onClose:() => {
       dialog.remove();
       resolve(dialog.returnValue === "confirm");
-    }}, h("form", {method:"dialog"},
-      h("div", {class:"dialog-heading"}, h("h2", {}, title),
-        h("button", {type:"button", class:"text-button", "aria-label":"关闭确认窗口", onClick:cancel}, "×")),
+    }}, h("form", {method:"dialog", onSubmit:event => {
+      event.preventDefault();
+      dismiss(dialog, "confirm");
+    }}, h("div", {class:"dialog-heading"}, h("h2", {}, title),
+        h("button", {type:"button", class:"icon-button", "aria-label":"关闭确认窗口", onClick:cancel}, icon("close"))),
       h("p", {}, message),
       h("div", {class:"form-actions"},
         h("button", {type:"button", onClick:cancel}, "取消"),
         h("button", {type:"submit", class:"primary", value:"confirm"}, confirmLabel))));
     document.body.append(dialog);
-    dialog.showModal();
+    openDialog(dialog);
   });
 }
 async function saveConfig(changes, revision = config.revision, confirmEvictions = false, evictionPreview = null, path = "config") {
@@ -357,112 +373,105 @@ function channelNotice(plugin) {
   return document.createDocumentFragment();
 }
 function pluginStatus(item) {
-  if (item.error) return "载入异常";
-  if (!item.enabled) return "已停用";
-  return item.active === false ? "已启用，等待依赖" : "已启用";
+  if (item.error || item.blocked_by?.length || (!item.enabled && item.can_enable === false)) return "受阻";
+  return item.enabled ? (item.active ? "运行中" : "已启用") : "已停用";
 }
-
+function pluginGuards(item) {
+  const reasons = {missing:"未安装", incompatible:"版本不兼容", disabled:"已停用",
+    broken:"载入异常", blocked:"依赖未就绪", cycle:"循环依赖"};
+  const blocked = (item.blocked_by || []).map(b => b.key + " · " + (reasons[b.reason] || b.reason));
+  const dependents = item.enabled_dependents || [];
+  const required = item.required_by || [];
+  const toggle = item.enabled
+    ? item.can_disable === false && ("请先停用 " + (dependents.join("、") || "依赖此插件的扩展"))
+    : item.can_enable === false && ("无法启用 · " + (blocked.join("，") || "请检查插件依赖"));
+  const remove = item.can_uninstall === false && ("请先卸载 " + (required.join("、") || "依赖此插件的扩展"));
+  return {blocked, toggle:toggle || "", remove:remove || ""};
+}
+function pluginBadge(item) {
+  const label = pluginStatus(item);
+  const tone = {"运行中":"ok", "已启用":"ok", "受阻":"warn"}[label] || "";
+  return h("span", {class:"badge"}, statusDot(tone), label);
+}
+async function refreshPluginList() {
+  // An installation may finish after the user has started editing another view.
+  if (["plugins", "activities"].includes(page)) await refresh();
+  else await loadActivityNavigation(true);
+}
 function pluginCard(item) {
   const activity = item.kind === "activity";
-  const label = activity ? "活动插件" : "技能插件";
   const path = item.kind + "-plugins/" + encodeURIComponent(item.id);
-  const reason = {missing:"未安装", incompatible:"版本不兼容", disabled:"已停用",
-    broken:"载入异常", blocked:"依赖未就绪", cycle:"循环依赖"};
-  const blockers = (item.blocked_by || []).map(b => b.key + "（" + (reason[b.reason] || b.reason) + "）");
-  const toggleReason = item.enabled
-    ? (item.can_disable === false ? "请先停用依赖方：" + item.enabled_dependents.join("、") : "")
-    : (item.can_enable === false ? "无法启用：" + blockers.join("、") : "");
-  const removeReason = item.can_uninstall === false ? "请先移除依赖方：" + item.required_by.join("、") : "";
+  const guard = pluginGuards(item);
   const toggle = button(item.enabled ? "停用" : "启用", async () => {
     await api(path + "/enabled", "PATCH", {revision:item.revision, enabled:!item.enabled});
-    await refresh();
-    notify(label + (item.enabled ? "已停用。" : "已启用。"));
+    await refreshPluginList();
+    notify(item.enabled ? "插件已停用" : "插件已启用");
   });
-  const remove = button("移除", () => showEditor("移除" + label, [
-    h("p", {}, "确定移除“" + item.name + "”？",
-      activity ? "将隐藏对应的活动范围界面并断开连接，历史记录和记忆仍会保留。" : "")],
-    async () => {
-      await api(path + "?revision=" + item.revision, "DELETE", {});
-      await loadActivityNavigation(true);
-    }, "确认移除"), "danger");
-  toggle.disabled = Boolean(toggleReason);
-  toggle.title = toggleReason;
-  remove.disabled = Boolean(removeReason);
-  remove.title = removeReason;
-  const line = (title, values) => values?.length ? h("p", {class:"hint"}, title + "：" + values.join("、")) : null;
+  const remove = button("卸载", async () => {
+    const note = activity ? "连接将断开，历史记录和记忆会保留。" : "";
+    if (!await confirmDialog("卸载插件", "确定卸载「" + item.name + "」？" + note, "卸载")) return;
+    await api(path + "?revision=" + item.revision, "DELETE", {});
+    await refreshPluginList();
+    notify("插件已卸载");
+  }, "danger");
+  for (const [control, reason] of [[toggle, guard.toggle], [remove, guard.remove]]) {
+    control.disabled = Boolean(reason);
+    control.title = reason;
+  }
+  const line = (title, values) => values?.length ? h("div", {class:"dependency"},
+    h("dt", {}, title), h("dd", {}, values.map(value => h("span", {class:"tag"}, value)))) : null;
   const cap = c => c.name + " v" + c.version;
-  const ref = r => r.key + (r.version ? " " + r.version : "") + (r.available ? "（可用）" : "（不可用）");
-  return panel(
-    h("div", {class:"panel-heading"}, h("h2", {}, item.name), h("span", {class:"badge"}, pluginStatus(item))),
-    h("p", {class:"hint"}, item.key + " · 版本 " + item.version + (item.commands?.length ? " · 支持直通指令" : "")),
-    item.description ? h("p", {class:"hint"}, item.description) : null,
+  const ref = r => r.key + (r.version ? " " + r.version : "") + (r.available ? " · 可用" : " · 不可用");
+  const details = [
     line("必需依赖", item.requires?.map(ref)),
     line("提供能力", item.provides?.map(cap)),
     line("可选插件", item.optional_requires?.map(ref)),
     line("可选能力", item.optional_capabilities?.map(c =>
-      cap(c) + (c.available ? "（可用 · " + c.providers.join("、") + "）" : "（不可用）"))),
-    line("依赖此插件", item.required_by),
-    item.enabled && line("阻塞原因", blockers),
-    [item.error, toggleReason, removeReason].filter(Boolean).map(message => h("p", {class:"hint"}, message)),
-    h("div", {class:"item-actions"}, toggle,
-      activity ? button("活动范围", () => { location.hash = "#activity-" + item.page_id; }) :
-        item.settings?.length ? button("设置", () => skillSettingsEditor(item)) : null,
-      remove));
+      [cap(c), c.available ? "可用" : "不可用", ...(c.providers || [])].join(" · "))),
+    line("依赖方", item.required_by),
+    !guard.toggle && line("受阻原因", guard.blocked),
+  ].filter(Boolean);
+  const settings = activity ? h("a", {class:"action", href:"#activity-" + item.page_id}, "设置")
+    : item.settings?.length ? button("设置", () => skillSettingsEditor(item)) : null;
+  return h("article", {class:"panel plugin"},
+    h("div", {class:"panel-heading"}, h("h2", {}, icon(activity ? "connect" : "cube"), item.name), pluginBadge(item)),
+    h("small", {}, [item.key, item.version && "v" + item.version, item.commands?.length ? "支持直通指令" : ""].filter(Boolean).join(" · ")),
+    item.description && h("p", {}, item.description),
+    details.length ? h("dl", {}, details) : null,
+    [item.error, guard.toggle, guard.remove].filter(Boolean).map(message => h("p", {class:"warning"}, message)),
+    h("div", {class:"item-actions"}, toggle, settings, remove));
 }
 
 async function renderPlugins(seq) {
-  const [skills, activities] = await Promise.all([api("skill-plugins"), api("activity-plugins")]);
+  const activity = page === "activities";
+  const resource = activity ? "activity-plugins" : "skill-plugins";
+  const data = await api(resource);
   if (seq !== navSeq) return;
-  const installedSkills = skills.items;
-  const installedActivities = activities.items;
-
-  const skillFile = h("input", {type:"file", name:"package", accept:".zip,application/zip", required:true});
-  const skillUpload = h("form", {class:"filter-bar", onSubmit:event => {
-    event.preventDefault(); run(async () => {
-      const selected = skillFile.files[0];
-      if (!selected) throw new Error("请先选择技能插件包。");
-      if (selected.size > 8 * 1024 * 1024) throw new Error("插件包大小不能超过 8 兆。");
-      const response = await fetch("/api/skill-plugins/install", {method:"POST", credentials:"same-origin",
+  const items = data.items.filter(item => item.installed);
+  const filename = h("span", {class:"hint", role:"status"}, "ZIP · 最大 8 MiB");
+  const file = h("input", {type:"file", name:"package", accept:".zip,application/zip", hidden:true,
+    onChange:() => { filename.textContent = file.files[0]?.name || "ZIP · 最大 8 MiB"; }});
+  const upload = h("form", {class:"panel install", onSubmit:event => {
+    event.preventDefault();
+    run(async () => {
+      const selected = file.files[0];
+      if (!selected) throw new Error("请先选择插件包。");
+      if (selected.size > 8 * 1024 * 1024) throw new Error("插件包不能超过 8 MiB。");
+      const response = await fetch("/api/" + resource + "/install", {method:"POST", credentials:"same-origin",
         headers:{"Content-Type":"application/zip"}, body:selected});
       const result = await response.json();
-      if (!response.ok) throw new Error(typeof result.detail === "string" ? result.detail : result.detail?.message || "技能插件包安装失败，请核对文件。");
-      await loadPlugins(); notify("技能插件已安装，默认停用。确认设置后可启用。");
+      if (!response.ok) throw new Error(typeof result.detail === "string" ? result.detail : result.detail?.message || "请检查插件包。");
+      await refreshPluginList();
+      notify("插件已安装，可在设置后启用。");
     }, event.submitter);
-  }}, h("label", {class:"field"}, "选择技能插件包", skillFile), h("button", {type:"submit"}, "安装"));
-
-  const skillCards = installedSkills.map(pluginCard);
-
-  const activityFile = h("input", {type:"file", name:"package", accept:".zip,application/zip", required:true});
-  const activityUpload = h("form", {class:"filter-bar", onSubmit:event => {
-    event.preventDefault(); run(async () => {
-      const selected = activityFile.files[0];
-      if (!selected) throw new Error("请先选择活动插件包。");
-      if (selected.size > 8 * 1024 * 1024) throw new Error("插件包大小不能超过 8 兆。");
-      const response = await fetch("/api/activity-plugins/install", {method:"POST", credentials:"same-origin",
-        headers:{"Content-Type":"application/zip"}, body:selected});
-      const result = await response.json();
-      if (!response.ok) throw new Error(typeof result.detail === "string" ? result.detail : result.detail?.message || "活动插件包安装失败，请核对文件。");
-      await loadActivityNavigation(true);
-      await loadPlugins();
-      notify("活动插件已安装，左侧「活动范围」已更新。");
-    }, event.submitter);
-  }}, h("label", {class:"field"}, "选择活动插件包", activityFile), h("button", {type:"submit"}, "安装"));
-
-  const activityCards = installedActivities.map(pluginCard);
-
-  const tabs = h("div", {class:"record-tabs"}, [
-    ["skills", `技能插件 (${installedSkills.length})`],
-    ["activities", `活动插件 (${installedActivities.length})`],
-  ].map(([key, title]) => button(title, () => {
-    pluginTab = key;
-    return loadPlugins();
-  }, pluginTab === key ? "active" : "", pluginTab === key)));
-
-  const body = pluginTab === "activities"
-    ? [panel(activityUpload), ...(activityCards.length ? activityCards : [empty("暂无已安装的活动插件。")])]
-    : [panel(skillUpload), ...(skillCards.length ? skillCards : [empty("暂无已安装的技能插件。")])];
-
-  $("#content").replaceChildren(tabs, ...body);
+  }}, file, h("div", {class:"package-info"}, h("h2", {}, "本地插件包"), filename),
+    h("div", {class:"header-actions"},
+      h("button", {type:"button", onClick:() => file.click()}, "选择文件"),
+      h("button", {type:"submit", class:"primary"}, "安装")));
+  $("#content").replaceChildren(upload,
+    h("div", {class:"panel-heading"}, h("h2", {}, "已安装", h("span", {class:"badge"}, items.length))),
+    items.length ? h("div", {class:"plugin-list"}, items.map(pluginCard)) :
+      empty(activity ? "暂无活动插件，安装后可在侧栏管理会话。" : "暂无技能插件，本地聊天可独立使用。"));
 }
 function skillSettingsEditor(item) {
   const configured=new Set(item.secret_fields_set);
@@ -491,22 +500,34 @@ function saveActivityConfig(plugin, changes, revision=config.revision) {
 function setHeaderActions(...nodes) {
   $("#header-extra")?.replaceChildren(...nodes.filter(Boolean));
 }
+function saveButton() {
+  return h("button", {type:"submit", form:"page-form", class:"primary"}, "保存");
+}
 function activitySettingsForm(plugin) {
-  if(!plugin.settings_sections?.length)return empty("此活动范围没有可在此处修改的设置。");
-  setHeaderActions(h("button", {type:"submit", form:"page-form", class:"primary"}, "保存设置"));
+  if (!plugin.settings_sections?.length) return empty("此插件没有可修改的设置。");
+  setHeaderActions(saveButton());
   const initial = plugin.enabled_setting ? {[plugin.enabled_setting]:plugin.enabled} : {};
   const form=configForm((changes,revision)=>saveActivityConfig(plugin,changes,revision), initial);
   for(const section of plugin.settings_sections) form.append(configSection(section.title,section.description,
     section.fields.map(item=>field(item.key,item.label,item.type || "text",item.hint || "",item.options || null))));
   const toggle = form.elements[plugin.enabled_setting];
-  if (toggle) toggle.checked = plugin.enabled;
+  if (toggle) {
+    const reason = pluginGuards(plugin).toggle;
+    toggle.checked = plugin.enabled;
+    toggle.disabled = Boolean(reason);
+    if (reason) toggle.closest(".field").append(h("small", {class:"warning"}, reason));
+  }
   return form;
 }
 async function loadActivity() {
   const plugin=activityPlugins[page];
   if(!plugin) {$("#content").replaceChildren(empty("此活动范围尚未安装或已移除。"));return;}
   if((plugin.channel_id || plugin.id)==="qq")return loadChannels(plugin);
-  $("#content").replaceChildren(activitySettingsForm(plugin));
+  $("#content").replaceChildren(
+    h("div", {class:"channel-summary"}, pluginBadge(plugin),
+      h("span", {class:"hint"}, plugin.connected ? "已连接" : "未连接"),
+      h("a", {href:"#activities"}, "活动插件")),
+    activitySettingsForm(plugin));
 }
 async function loadActivityNavigation(force = false, seq = navSeq) {
   if (!force && activityNavLoaded) return;
@@ -517,11 +538,11 @@ async function loadActivityNavigation(force = false, seq = navSeq) {
   activityPlugins=Object.fromEntries(items.map(item=>["activity-"+item.page_id,item]));
   activityNavLoaded = true;
   const nav = $("#activity-nav");
-  if (!items.length) { nav.replaceChildren(); return; }
-  nav.replaceChildren(h("p",{class:"nav-heading"},"活动范围"),...items.map(item=>{
-    const key="activity-"+item.page_id;
-    pages[key]=[item.name,item.description || `管理「${item.name}」的连接和授权。`];
-    return h("a",{href:"#"+key,"data-page":key,...(page === key ? {"aria-current":"page"} : {})},h("span",{"aria-hidden":"true"},icon("connect")),item.name);
+  nav.replaceChildren(...items.map(item => {
+    const key = "activity-" + item.page_id;
+    pages[key] = item.name;
+    return h("a", {href:"#"+key, "data-page":key, title:item.name, "aria-label":item.name,
+      ...(page === key ? {"aria-current":"page"} : {})}, icon("connect"), h("span", {}, item.name));
   }));
 }
 async function loadChannels(plugin) {
@@ -538,7 +559,7 @@ async function loadChannels(plugin) {
     },"danger")]);
   if(cfg.owner_id) rows.push(["QQ 私聊",h("div",{},h("strong",{},cfg.owner_id),h("small",{class:"row-note"},"主号")),h("span",{class:cfg.owner_private_enabled?"badge":"muted"},cfg.owner_private_enabled?"已授权":"未授权"),
     button(cfg.owner_private_enabled?"关闭":"允许",async()=>{if(dirty)throw new Error("请先保存 QQ 设置，再修改会话授权。");await save({owner_private_enabled:!cfg.owner_private_enabled});await refresh();})]);
-  for(const id of cfg.private_ids.filter(x=>x!==cfg.owner_id)) rows.push(["QQ 私聊",id,h("span",{class:"badge"},"已授权"),button("移除",async()=>{
+  for(const id of (cfg.private_ids || []).filter(x=>x!==cfg.owner_id)) rows.push(["QQ 私聊",id,h("span",{class:"badge"},"已授权"),button("移除",async()=>{
     if(dirty)throw new Error("请先保存 QQ 设置，再修改会话授权。");
     if(!await confirmDialog("移除私聊授权", `移除与 ${id} 私聊的授权？`, "确认移除"))return;
     await save({private_ids:cfg.private_ids.filter(x=>x!==id)});await refresh();notify("已移除私聊授权。");
@@ -562,7 +583,7 @@ async function loadChannels(plugin) {
       }
       await save(changes);await refresh();notify("会话授权已添加。");
     },event.submitter);
-  }},h("label",{class:"field"},"类型",type),h("label",{class:"field"},targetLabel,target),h("button",{type:"submit",class:"primary"},"添加会话"));
+  }},h("label",{class:"field"},"类型",type),h("label",{class:"field"},targetLabel,target),h("button",{type:"submit",class:"primary"},"新增"));
   const tabs = h("div", {class:"record-tabs"}, [["sessions", "会话授权"], ["settings", "内部设置"]].map(([key, title]) =>
     button(title, async () => {
       if (qqTab === key) return;
@@ -573,7 +594,7 @@ async function loadChannels(plugin) {
     }, qqTab === key ? "active" : "", qqTab === key)));
   const summary = h("section", {class:"channel-summary"},
     h("div", {class:"channel-identity"}, icon("connect"), h("strong", {}, "QQ 聊天"),
-      h("span", {}, pluginStatus(plugin)),
+      pluginBadge(plugin),
       h("span", {}, status.qq_mode === "night_pause" ? "夜间暂停" : status.qq_connected ? "已连接" : "未连接")),
     tabs);
   const body = qqTab === "settings"
@@ -586,53 +607,66 @@ async function loadChannels(plugin) {
   $("#content").replaceChildren(channelNotice(plugin), summary, ...body);
 }
 
+// Decorative contour lines, independent of runtime measurements.
+function contourArt() {
+  const ns = "http://www.w3.org/2000/svg";
+  const art = document.createElementNS(ns, "svg");
+  art.setAttribute("viewBox", "0 0 480 240");
+  art.setAttribute("aria-hidden", "true");
+  art.setAttribute("class", "contours");
+  for (let i = 0; i < 34; i++) {
+    const line = document.createElementNS(ns, "path");
+    const y = 42 + i * 5;
+    line.setAttribute("d", `M-12 ${y} C96 ${y+16} 102 ${250-i*4} 214 ${155-i*2}
+      S334 ${-68+i*10} 500 ${118+i*3}`);
+    line.setAttribute("opacity", String(0.18 + 0.55 * Math.sin(Math.PI * i / 34)));
+    art.append(line);
+  }
+  return art;
+}
+function updateStatus(snapshot) {
+  const mode = snapshot.mode || "setup";
+  const tone = mode === "active" ? "ok" : mode === "setup" ? "warn" : "";
+  const label = {active:"运行中", paused:"已暂停", setup:"待配置", sleeping:"低频运行"}[mode] || textLabel(mode);
+  $("#live-status").replaceChildren(statusDot(tone), label);
+}
 async function loadOverview(seq) {
   const cfg = config.settings;
   const jobs = await api("jobs?limit=6&pending_only=true");
   if (seq !== navSeq) return;
-  const nodes = [];
-  if (!status.configured) nodes.push(h("section", {class:"setup-banner"}, h("span", {class:"symbol", "aria-hidden":"true"}, "ⓘ"),
-    h("div", {}, h("h3", {}, "尚未完成配置"), h("p", {}, "请设置人格和模型连接，启用运行后即可在本地聊天。")), h("a", {href:"#config"}, "前往配置 →")));
-  const statusItem = (name, title, value, dotTone = "") => h("div", {class:"status-item"}, h("span", {class:"status-icon", "aria-hidden":"true"}, icon(name)),
-    h("div", {}, h("small", {}, title), h("strong", {}, dotTone ? statusDot(dotTone) : null, value)));
-  const modelTone = status.model_state === "available" ? "ok" : status.model_state === "unavailable" || status.model_state === "needs_attention" ? "err" : "warn";
-  const modeTone = status.mode === "active" ? "ok" : status.mode === "sleeping" ? "warn" : "";
-  nodes.push(h("section", {class:"status-strip", "aria-label":"本体运行状态"},
-    statusItem("file", "当前角色", cfg.persona_name),
-    statusItem("cube", "模型服务", textLabel(status.model_state || "unchecked"), modelTone),
-    statusItem("pulse", "运行状态", textLabel(status.mode), modeTone)));
-  const heartbeat = panel(
-    h("div", {class:"panel-heading"},
-      h("h2", {}, "本体心跳"),
-      h("div", {class:"mood-summary-pills"}, h("span", {class:"badge"}, textLabel(status.mode)), h("a", {href:"#config"}, "设置 →"))),
-    kvStrip([
-      ["活跃间隔", `${cfg.active_poll_seconds} 秒`],
-      ["空闲间隔", `${cfg.sleeping_poll_seconds} 秒`],
-      ["最近心跳", status.last_heartbeat ? new Date(status.last_heartbeat * 1000).toLocaleTimeString("zh-CN", {hour12:false}) : "等待中"],
-    ]));
-  const embState = cfg.embedding_provider === "none" ? "关闭" : textLabel(status.embedding?.state);
-  const retrieval = panel(
-    h("div", {class:"panel-heading"},
-      h("h2", {}, "记忆检索"),
-      h("div", {class:"mood-summary-pills"}, h("span", {class:"badge"}, embState), h("a", {href:"#retrieval"}, "设置 →"))),
-    kvStrip([
-      ["检索策略", "本地关键词与规则检索"],
-      ["向量来源", cfg.embedding_provider === "none" ? "未启用" : cfg.embedding_provider === "local" ? "本地向量模型" : "外部向量服务"],
-      ["索引状态", status.embedding?.error ? formatEmbeddingError(status.embedding.error) : embState],
-    ]));
+  const ready = status.configured;
+  const modelTone = {available:"ok", unavailable:"err", needs_attention:"err"}[status.model_state] || "warn";
+  const hero = h("section", {class:"hero"}, contourArt(),
+    h("div", {class:"hero-copy"}, h("small", {}, "当前人格"),
+      h("h2", {}, cfg.persona_name || "本地助手"),
+      h("p", {class:"model-line"}, statusDot(modelTone), cfg.primary_model || "模型服务", " · ",
+        textLabel(status.model_state || "unchecked")),
+      !ready ? h("p", {class:"hint"}, "设置人格和模型，启用运行后即可对话。") : null,
+      h("div", {class:"item-actions"},
+        h("a", {class:"action primary", href:ready ? "#chat" : "#config"},
+          ready ? "开始聊天" : "前往设置", icon("arrow")),
+        h("a", {class:"action", href:ready ? "#persona" : "#chat"}, ready ? "编辑人格" : "本地聊天"))));
+  const detail = (name, title, href, rows) => panel(
+    h("div", {class:"panel-heading"}, h("h2", {}, icon(name), title),
+      h("a", {href, "aria-label":title + "设置"}, "设置", icon("arrow"))),
+    h("dl", {class:"readings"}, rows.map(([label,value]) =>
+      h("div", {}, h("dt", {}, label), h("dd", {}, value)))));
+  const seconds = value => value == null ? "—" : value + " 秒";
+  const heartbeat = detail("pulse", "运行心跳", "#runtime", [
+    ["最近心跳", status.last_heartbeat ? new Date(status.last_heartbeat * 1000).toLocaleTimeString("zh-CN", {hour12:false}) : "等待中"],
+    ["活跃间隔", seconds(cfg.active_poll_seconds)], ["空闲间隔", seconds(cfg.sleeping_poll_seconds)]]);
+  const retrieval = detail("layers", "记忆检索", "#retrieval", [
+    ["检索策略", "本地关键词与规则"],
+    ["向量来源", {local:"本地模型", api:"外部服务"}[cfg.embedding_provider] || "未启用"],
+    ["索引状态", status.embedding?.error ? formatEmbeddingError(status.embedding.error) :
+      cfg.embedding_provider === "none" ? "已关闭" : textLabel(status.embedding?.state)]]);
   const pending = jobs.items.filter(item=>["pending","running","retry_wait","needs_attention"].includes(item.state));
-  const tasks = panel(h("div", {class:"panel-heading"}, h("h2", {}, "待处理任务"), h("a", {href:"#records"}, `查看全部 · ${status.pending_jobs} →`)),
-    table(["类型", "状态", "时间"], pending.map(job=>[textLabel(job.kind),textLabel(job.state),date(job.created_at)]), "暂无待处理任务"));
-  const chat = panel(h("div", {class:"panel-heading"}, h("h2", {}, "本地聊天"),
-    h("a", {href:"#chat"}, "打开聊天 →")),
-    h("p", {}, "与当前人格直接对话，聊天记录保存在本机。"));
-  const activities = Object.entries(activityPlugins).map(([key, item]) => panel(
-    h("div", {class:"panel-heading"}, h("h2", {}, item.name),
-      h("a", {href:"#"+key}, "管理 →")),
-    kvStrip([["通道状态", pluginStatus(item)],
-             ["连接状态", item.connected ? "已连接" : "未连接"]])));
-  nodes.push(h("div", {class:"overview-grid"}, heartbeat, retrieval, tasks, chat, ...activities));
-  $("#content").replaceChildren(...nodes);
+  const tasks = panel(h("div", {class:"panel-heading"},
+    h("h2", {}, icon("file"), "待处理任务", h("span", {class:"badge"}, status.pending_jobs ?? pending.length)),
+    h("a", {href:"#records", onClick:() => { recordType = "jobs"; jobState = ""; }}, "查看全部", icon("arrow"))),
+    pending.length ? table(["类型", "状态", "时间"], pending.map(job=>[textLabel(job.kind),textLabel(job.state),date(job.created_at)]))
+      : empty("暂无待处理任务"));
+  $("#content").replaceChildren(hero, h("div", {class:"overview-grid"}, heartbeat, retrieval), tasks);
 }
 
 const integerBounds = {
@@ -648,7 +682,7 @@ function field(name, title, type = "text", hint = "", options = null) {
   if (options) input = h("select", {name}, options.map(([value,label])=>h("option", {value, selected:String(config.settings[name])===value}, label)));
   else if (type === "textarea") input = h("textarea", {name, value:Array.isArray(config.settings[name]) ? config.settings[name].join("\n") : config.settings[name] || "", rows:name === "persona" ? 18 : 3});
   else if (type === "checkbox") return h("div", {class:"field"}, h("label", {class:"check-field"}, h("input", {name, type, checked:config.settings[name], "aria-label":title}), title), hint && h("small",{},hint));
-  else input = h("input", {name, type, value:type==="password" ? "" : name === "aliases" ? config.settings.aliases.join("，") : config.settings[name] ?? "",
+  else input = h("input", {name, type, value:type==="password" ? "" : name === "aliases" ? (config.settings.aliases || []).join("，") : config.settings[name] ?? "",
     autocomplete:type === "password" ? "new-password" : "off", placeholder:type==="password" ?
       (config.settings[name+"_set"] ? "已保存，留空保留" : "尚未设置") : ""});
   if (name === "mood_half_life_minutes") Object.assign(input, {min:1,max:10080,step:"any"});
@@ -690,7 +724,8 @@ function configForm(saver=saveConfig, overrides={}) {
   return form;
 }
 async function loadConfig(mode, seq) {
-  const form=configForm();
+  const form = configForm();
+  form.append(settingsTabs(mode));
   if (mode === "persona") {
     const profiles = await api("personas");
     if (seq !== navSeq) return;
@@ -698,19 +733,20 @@ async function loadConfig(mode, seq) {
     const topBar = h("section", {class:"channel-summary"},
       h("div", {class:"header-actions"},
         h("div", {class:"scope-inline"}, select),
-        button("切换人格",async()=>{
+        button("切换",async()=>{
           if(dirty && !await confirmDialog("放弃未保存的配置", "有未保存的配置，切换将放弃这些修改。是否继续？", "确认继续"))return;
           const profile=profiles.items.find(p=>p.id===select.value);
           if(!await confirmDialog("切换人格", `将所有会话的当前角色切换为「${profile.name}」？`, "确认切换"))return;
           await api(`personas/${encodeURIComponent(profile.id)}/switch`,"POST",{revision:config.revision,persona_revision:profile.revision});
           dirty=false;await refresh();notify("当前人格已切换。");
         }),
-        button("新建人格",()=>showEditor("新建人格",[
+        button("新增",()=>showEditor("新建人格",[
           editorField("id","档案标识",""),editorField("name","角色名称",""),
           editorField("persona","核心人设","","textarea"),editorField("aliases","唤醒称呼","")
         ],async data=>{await api("personas","POST",{id:data.get("id"),name:data.get("name"),persona:data.get("persona"),
           aliases:data.get("aliases").split(/[,，\n]/).map(x=>x.trim()).filter(Boolean)});}))),
-      h("button", {type:"submit", class:"primary"}, "保存人格"));
+      h("span", {class:"hint"}, "切换人格会影响全部会话"));
+    setHeaderActions(saveButton());
     form.append(topBar, configSection("当前人格", "", [
       field("persona_name","角色名称"),field("aliases","机器人称呼","text"),
       field("persona","固定核心人设","textarea")]));
@@ -718,29 +754,33 @@ async function loadConfig(mode, seq) {
     return;
   }
   if (mode === "config") {
-    setHeaderActions(h("button", {type:"submit", form:"page-form", class:"primary"}, "保存配置"));
+    setHeaderActions(saveButton());
     form.append(
-      configSection("模型连接", "", [
-        field("workbuddy_url","模型服务地址","url"),field("workbuddy_key","模型服务密钥","password"),
-        field("primary_model","默认主模型","text"),
-        field("chat_gateway_model","聊天模型（逗号分隔，按顺序回退）","text"),
-        field("auxiliary_model","后台辅助模型"),
-        field("reviewer_model","独立复核模型"),
-        field("model_timeout_seconds","模型单次超时（秒）","number")]),
-      configSection("本体运行与心跳", "", [
-        field("runtime_enabled","允许运行","checkbox"),
-        field("active_poll_seconds","活跃时查看间隔（秒）","number"),field("inactive_after_seconds","转为空闲状态的等待时间（秒）","number"),
-        field("sleeping_poll_seconds","空闲时查看间隔（秒）","number"),field("background_concurrency","后台并发任务数","number"),
-        field("retention_days","原始聊天保留（天）","number")]) );
+      configSection("模型连接", "密钥保存在本机，留空保留原值。", [
+        field("workbuddy_url","模型服务地址","url"), field("workbuddy_key","模型服务密钥","password"),
+        field("primary_model","默认主模型"), field("model_timeout_seconds","请求超时（秒）","number")]),
+      configSection("任务分配", "", [
+        field("chat_gateway_model","聊天模型","text","多个模型用逗号分隔，按顺序回退。"),
+        field("auxiliary_model","后台辅助模型"), field("reviewer_model","独立复核模型")]));
+  } else if (mode === "runtime") {
+    setHeaderActions(saveButton());
+    form.append(
+      configSection("运行心跳", "", [
+        field("runtime_enabled","允许运行","checkbox"), field("background_concurrency","后台并发任务数","number"),
+        field("active_poll_seconds","活跃间隔（秒）","number"), field("sleeping_poll_seconds","空闲间隔（秒）","number"),
+        field("inactive_after_seconds","转为空闲前等待（秒）","number"), field("retention_days","原始聊天保留（天）","number")]),
+      configSection("每日作息", "重启后的唤醒时间应早于或等于持续运行时的唤醒时间。", [
+        field("routine_enabled","启用作息","checkbox"), field("bedtime","休息时间","time"),
+        field("reboot_wakeup","重启后唤醒","time"), field("continuous_wakeup","持续运行时唤醒","time")]));
   } else {
     const embBadge = config.settings.embedding_provider === "none" ? "关闭" : textLabel(status.embedding?.state || "disabled");
-    const sync = button("重新同步索引", async()=>{
+    const sync = button("同步索引", async()=>{
       if(!await confirmDialog("重新同步索引", "确定要重新同步全部记忆的向量索引？记忆较多时会占用数分钟，使用外部向量服务将重新计费。", "确认同步")) return;
       await api("embedding/reindex","POST",{});notify("已安排重新同步索引。");
     });
     const reason = h("small", {id:"sync-reason", class:"hint", "aria-live":"polite"});
     sync.setAttribute("aria-describedby", "sync-reason");
-    setHeaderActions(sync, h("button", {type:"submit", form:"page-form", class:"primary"}, "保存配置"));
+    setHeaderActions(sync, saveButton());
     form.append(
       configSection("语义检索", status.embedding?.error ? formatEmbeddingError(status.embedding.error) : "", [
         field("embedding_provider","语义检索方式","text","",[["none","关闭"],["local","本地轻量化模型"],["api","外部向量服务"]]),
@@ -769,20 +809,43 @@ async function loadConfig(mode, seq) {
   $("#content").replaceChildren(form);
 }
 
+function mediaPreview(id, alt, className) {
+  const src = "/api/media/" + encodeURIComponent(id);
+  const image = h("img", {class:className, src, alt, loading:"lazy"});
+  return h("button", {type:"button", class:"thumbnail", "aria-label":"预览" + alt, onClick:() => {
+    const dialog = h("dialog", {class:"lightbox", "aria-label":alt, onClose:() => dialog.remove()},
+      h("img", {src, alt}),
+      h("button", {type:"button", class:"icon-button", "aria-label":"关闭预览",
+        onClick:() => dismiss(dialog)}, icon("close")));
+    document.body.append(dialog);
+    openDialog(dialog);
+  }}, image);
+}
+
 let chatDraft = "", chatTimer;
 async function loadChat(seq) {
+  const persona = config.settings.persona_name || "本地助手";
   const log = h("div", {class:"chat-log", role:"log", "aria-label":"聊天记录", tabIndex:0});
+  const jump = button("最新消息", () => scrollToEnd(true), "jump");
+  jump.hidden = true;
+  log.addEventListener("scroll", () => {
+    jump.hidden = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
+  });
+  function scrollToEnd(smooth) {
+    log.scrollTo({top:log.scrollHeight, behavior:smooth && !reducedMotion.matches ? "smooth" : "instant"});
+    jump.hidden = true;
+  }
   const input = h("textarea", {rows:2, maxLength:6000, required:true, value:chatDraft,
-    placeholder:"输入消息，Enter 发送，Shift + Enter 换行", "aria-label":"消息",
-    onInput: event => { chatDraft = event.target.value; },
-    onKeydown: event => {
-      if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    placeholder:"输入消息…", "aria-label":"消息",
+    onInput:event => { chatDraft = event.target.value; },
+    onKeydown:event => {
+      if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
         event.preventDefault();
         if (!send.disabled) form.requestSubmit();
       }
     }});
-  const send = h("button", {type:"submit", class:"primary"}, "发送");
-  const note = h("div", {class:"chat-note hint", role:"status"});
+  const send = h("button", {type:"submit", class:"primary", disabled:true}, "发送", icon("send"));
+  const note = h("div", {class:"chat-note", role:"status"});
   const form = h("form", {class:"chat-compose", onSubmit:event => {
     event.preventDefault();
     const text = input.value.trim();
@@ -792,54 +855,92 @@ async function loadChat(seq) {
       input.readOnly = true;
       clearTimeout(chatTimer);
       ++request;
+      note.dataset.state = "sending";
+      note.replaceChildren("正在发送…");
       try {
         await api("chat/messages", "POST", {text});
         if (chatDraft === input.value) chatDraft = "";
         if (seq !== navSeq) return;
         input.value = "";
         input.focus();
+        jump.hidden = true;
+        $("#notice").hidden = true;
       } finally {
         input.readOnly = false;
-        send.disabled = false;
         if (seq === navSeq) await update();
       }
     });
-  }}, input, send);
-  let request = 0, previous = "";
+  }}, input, h("div", {class:"composer-actions"},
+    h("small", {}, "Enter 发送 · Shift + Enter 换行"), send));
+  const states = {pending:"等待回复", running:"正在回复", retry_wait:"等待重试",
+    needs_attention:"需要检查", failed_review:"回复失败", held:"等待发送"};
+  function message(item) {
+    const mine = item.role === "user";
+    const state = states[item.status] || (item.status?.startsWith("skipped_") ? "未回复" : "");
+    const time = item.time && new Date(item.time * 1000).toLocaleTimeString("zh-CN",
+      {hour:"2-digit", minute:"2-digit", hour12:false});
+    return h("article", {class:"chat-message" + (mine ? " mine" : "")},
+      h("small", {title:date(item.time)}, mine ? "我" : persona, h("time", {}, time), state || null),
+      h("div", {class:"bubble"}, item.sticker_id && item.text === "[图片]" ? null : item.text,
+        item.sticker_id ? mediaPreview(item.sticker_id, "表情包", "chat-sticker") : null));
+  }
+  let request = 0, previous = null;
+  function renderStream(items) {
+    // Preserve existing bubbles and announce only changed rows when polling.
+    const follow = jump.hidden;
+    const top = log.scrollTop;
+    const keys = items.map(item => JSON.stringify(item));
+    if (previous && keys.length === previous.length && keys.every((key, i) => key === previous[i])) return;
+    if (!items.length) {
+      log.replaceChildren(h("div", {class:"chat-welcome"}, icon("chat"), h("h2", {}, persona),
+        h("p", {}, "发一条消息开始对话。聊天记录保存在本机。")));
+    } else {
+      if (!previous?.length || previous.length > items.length) log.replaceChildren();
+      items.forEach((item, i) => {
+        const row = log.children[i];
+        if (!row) log.append(message(item));
+        else if (previous[i] !== keys[i]) row.replaceWith(message(item));
+      });
+    }
+    if (follow) scrollToEnd(Boolean(previous));
+    else log.scrollTop = top;
+    previous = keys;
+  }
+  function updateNote(canSend, waiting) {
+    const state = status.preview_mode ? "preview" : canSend ? (waiting ? "waiting" : "ready")
+      : !status.configured ? "setup" : !config.settings.runtime_enabled ? "paused" : "quiet";
+    if (note.dataset.state === state) return;
+    note.dataset.state = state;
+    if (state === "preview") note.replaceChildren("预览模式下只能查看历史记录。");
+    else if (state === "setup") note.replaceChildren("请先设置", h("a",{href:"#persona"},"人格"), "和", h("a",{href:"#config"},"模型连接"));
+    else if (state === "paused") note.replaceChildren("运行已暂停", h("a",{href:"#runtime"},"前往设置"));
+    else if (state === "quiet") note.replaceChildren("暂时无法收发，请检查作息或稍后重试。");
+    else if (state === "waiting") note.replaceChildren(h("span", {class:"typing", "aria-hidden":"true"}), "等待回复…");
+    else note.replaceChildren();
+  }
   async function update() {
     const current = ++request;
-    const data = await api("chat/messages");
-    if (seq !== navSeq || current !== request) return;
-    send.disabled = !data.can_send;
-    const states = {pending:"等待回复", running:"正在回复", retry_wait:"等待重试",
-      needs_attention:"需要检查", failed_review:"回复失败", held:"等待发送"};
-    const signature = JSON.stringify(data.items);
-    if (signature !== previous) {
-      const follow = !previous || log.scrollHeight - log.scrollTop - log.clientHeight < 60;
-      previous = signature;
-      log.replaceChildren(...(data.items.length ? data.items.map(item => {
-        const mine = item.role === "user";
-        const state = states[item.status] || (item.status.startsWith("skipped_") ? "未回复" : "");
-        return h("article", {class:"chat-message" + (mine ? " mine" : "")},
-          h("small", {}, [mine ? "我" : config.settings.persona_name, date(item.time), state].filter(Boolean).join(" · ")),
-          h("div", {}, item.sticker_id && item.text === "[图片]" ? null : item.text,
-            item.sticker_id ? h("img", {class:"chat-sticker", src:"/api/media/" + item.sticker_id, alt:"表情包"}) : null));
-      }) : [empty("还没有聊天记录，发一条消息开始吧。")]));
-      if (follow) log.scrollTop = log.scrollHeight;
+    let data;
+    try { data = await api("chat/messages"); }
+    catch (error) {
+      if (seq !== navSeq || current !== request) return;
+      note.dataset.state = "error";
+      note.replaceChildren("聊天记录加载失败", button("重试", update));
+      throw error;
     }
-    if (data.can_send) note.replaceChildren();
-    else if (status.preview_mode) note.replaceChildren("预览模式下只能查看历史记录。");
-    else if (!status.configured) note.replaceChildren("请先设置 ", h("a",{href:"#persona"},"人格"), " 和 ", h("a",{href:"#config"},"模型连接"), "。");
-    else if (!config.settings.runtime_enabled) note.replaceChildren("本体已暂停。", h("a",{href:"#config"},"前往设置启用运行"));
-    else note.replaceChildren("当前暂停收发，请检查作息或稍后重试。");
+    if (seq !== navSeq || current !== request) return;
+    if (note.dataset.state === "error") $("#notice").hidden = true;
+    send.disabled = !data.can_send || Boolean(status.preview_mode);
     const waiting = data.items.some(item => ["pending","running","retry_wait","held"].includes(item.status));
+    updateNote(data.can_send, waiting);
+    renderStream(data.items);
     if (!status.preview_mode && (waiting || (!data.can_send && status.configured && config.settings.runtime_enabled))) {
       chatTimer = setTimeout(() => { if (seq === navSeq) run(update); }, waiting ? 1500 : 5000);
     }
   }
-  $("#content").replaceChildren(panel(h("div", {class:"panel-heading"},
-    h("h2", {}, config.settings.persona_name), h("span", {class:"hint"}, "最近 80 条消息")), log, note, form));
-  send.disabled = true;
+  $("#content").replaceChildren(h("section", {class:"studio"},
+    h("div", {class:"studio-heading"}, h("h2", {}, icon("chat"), persona), h("small", {}, "最近 80 条消息")),
+    h("div", {class:"stream"}, log, jump), note, form));
   await update();
 }
 
@@ -849,11 +950,18 @@ function showEditor(title, fields, save, submitLabel="保存") {
   $("#edit-fields").replaceChildren(...fields);
   $("#edit-form").onsubmit = async(event)=>{
     event.preventDefault(); event.submitter.disabled = true;
-    try { await save(new FormData(event.currentTarget)); $("#editor").close(); await refresh(); notify("修改已保存。"); }
-    catch(error) { $("#edit-error").textContent = error.message; }
+    try {
+      await save(new FormData(event.currentTarget));
+      await dismiss($("#editor"));
+      await refresh();
+      notify("修改已保存。");
+    } catch (error) {
+      if ($("#editor").open) $("#edit-error").textContent = error.message;
+      else notify(error.message, true);
+    }
     finally { event.submitter.disabled=false; }
   };
-  $("#editor").showModal();
+  openDialog($("#editor"));
 }
 const editorField = (name,title,value,type="text") => h("label", {class:"field"}, title,
   h(type==="textarea" ? "textarea" : "input",{name,value,required:name!=="tags",...(type==="textarea"?{rows:5}:{type})}));
@@ -868,7 +976,7 @@ function dynamicsBounds(key) {
 function renderMemorySettings(v2, factualLayers) {
   const policies = config.settings.memory_policies || {};
   const visiblePolicyLayers = Object.entries(policies);
-  const policyForm = h("form",{onInput:()=>{dirty=true;},onSubmit:event=>{event.preventDefault();run(async()=>{
+  const policyForm = h("form",{id:"page-form",class:"policies",onInput:()=>{dirty=true;},onSubmit:event=>{event.preventDefault();run(async()=>{
     const next=structuredClone(policies);
     for(const [layer] of visiblePolicyLayers){
       if(!["core","context"].includes(layer)){
@@ -926,13 +1034,13 @@ function renderMemorySettings(v2, factualLayers) {
             recall_weight:"检索巩固权重",interference_weight:"检索干扰权重",recall_bias:"检索门槛偏移",recall_threshold:"检索触发门槛"}).map(([key,label])=>
               h("label",{class:"field"},label,h("input",{type:"number",step:"any",required:true,
                 ...dynamicsBounds(key),"data-dynamics-layer":layer,"data-key":key,value:value.dynamics?.[key]??config.memory_dynamics_defaults[key]}))))))]:[]),
-    h("label",{class:"field"},"删除后正文保留天数",h("input",{name:"deleted_retention",type:"number",min:1,max:365,required:true,value:config.settings.memory_deleted_retention_days??7})),
-    h("fieldset",{class:"panel"},h("legend",{},"关系与图谱检索"),
+    configSection("关联检索与保留", "", [
       h("label",{class:"check-field"},h("input",{name:"memory_relation_expansion",type:"checkbox",checked:config.settings.memory_relation_expansion}),"启用关系与图谱召回"),
-      h("label",{class:"field"},"最大关联跳数",h("select",{name:"memory_relation_depth"},[1,2,3].map(value=>h("option",{value,selected:value===config.settings.memory_relation_depth},`${value} 跳`))))),
-    h("div",{class:"form-actions"},h("button",{type:"submit",class:"primary"},"保存分层策略")));
-  $("#content").replaceChildren(h("p",{},h("a",{href:"#memories"},"← 返回记忆")),
-      panel(h("h2",{},"分层记忆策略"),policyForm));
+      h("label",{class:"field"},"最大关联跳数",h("select",{name:"memory_relation_depth"},[1,2,3].map(value=>h("option",{value,selected:value===config.settings.memory_relation_depth},`${value} 跳`)))),
+      h("label",{class:"field"},"删除后正文保留天数",h("input",{name:"deleted_retention",type:"number",min:1,max:365,required:true,value:config.settings.memory_deleted_retention_days??7})),
+    ]));
+  setHeaderActions(saveButton());
+  $("#content").replaceChildren(settingsTabs("memory-settings"), policyForm);
 }
 
 function moodPanel(mood, fractionField) {
@@ -962,7 +1070,7 @@ function moodPanel(mood, fractionField) {
         h("div",{},h("p",{class:"item-text"},`${change.kind==="explicit_recall"?"主动回想：":change.kind==="chat"?"聊天互动：":""}${change.reason}`),
           h("p",{class:"hint"},`${date(change.time)}${change.memory_id?` · 关联记忆 · 版本 ${change.memory_revision}`:""}`))):[h("p",{class:"hint"},"暂无近期变化依据")])),
       h("div",{class:"item-actions"},
-        button("调整当前心情",()=>showEditor("调整当前心情",[fractionField("valence","方向（-1至1）",mood.valence,-1,1),fractionField("intensity","强度（0至1）",mood.intensity),...profileFields(mood.emotions,mood.arousal)],
+        button("调整",()=>showEditor("调整当前心情",[fractionField("valence","方向（-1至1）",mood.valence,-1,1),fractionField("intensity","强度（0至1）",mood.intensity),...profileFields(mood.emotions,mood.arousal)],
           form=>api("mood","POST",{revision:config.revision,operation_id:crypto.randomUUID(),valence:Number(form.get("valence")),intensity:Number(form.get("intensity")),...readProfile(form)}))),
         button("恢复平静",async()=>{if(!await confirmDialog("恢复平静", "确定重置当前心情并恢复平静？", "确认重置"))return;await api("mood","POST",{revision:config.revision,operation_id:crypto.randomUUID(),reset:true});await loadMemories();})));
 }
@@ -984,15 +1092,23 @@ async function renderMemories(seq, requestedOffset) {
     ? {data:await api("mood"), nextOffset:requestedOffset}
     : await fetchPage("memories", filters, requestedOffset, seq);
   if (seq !== navSeq) return;
-  const search = h("form", {class:"filter-bar", onSubmit:event=>{event.preventDefault();showMood=false;memoryQuery=search.elements.query.value;memoryTier=search.elements.tier.value;offset=0;run(loadMemories);}},
-    h("label",{class:"field"},"检索内容",h("input",{name:"query",value:memoryQuery,placeholder:"关键词或人物记忆"})),
-    h("label",{class:"field"},"记忆层级",h("select",{name:"tier"}, [["","全部层级"],...layerOptions.map(value=>[value,textLabel(value)])].map(([value,label])=>h("option",{value,selected:value===memoryTier},label)))),
+  const search = h("form", {class:"filter-bar", onSubmit:event => {
+    event.preventDefault();
+    memoryQuery = search.elements.query.value;
+    memoryTier = search.elements.tier.value;
+    offset = 0;
+    run(loadMemories);
+  }}, h("input", {name:"query", type:"search", value:memoryQuery, placeholder:"搜索内容或人物", "aria-label":"检索内容"}),
+    h("select", {name:"tier", "aria-label":"记忆层级"}, [["","全部层级"],...layerOptions.map(value=>[value,textLabel(value)])]
+      .map(([value,label])=>h("option",{value,selected:value===memoryTier},label))),
     h("button",{type:"submit"},"筛选"));
-  const toolbar = h("div",{class:"bar-split"},h("div",{class:"memory-toolbar"},search,
-      button("记忆设置",()=>{location.hash="#memory-settings";}),
-      button(!showMood && memoryTier==="core"?"查看全部记忆":"核心记忆",()=>{showMood=false;memoryTier=!moodOnly && memoryTier==="core"?"":"core";offset=0;return loadMemories();},"",!moodOnly && memoryTier==="core"),
-      ...(v2?[button("当前心情",()=>{showMood=!moodOnly;return loadMemories();},moodOnly?"primary":"",moodOnly)]:[])),
-      moodOnly ? null : pager(data.total, nextOffset));
+  const toolbar = h("div", {class:"bar-split"},
+    h("div", {class:"record-tabs"},
+      button("全部记忆", () => { showMood=false; memoryTier=""; offset=0; return loadMemories(); }, "", !moodOnly && memoryTier!=="core"),
+      button("核心记忆", () => { showMood=false; memoryTier="core"; offset=0; return loadMemories(); }, "", !moodOnly && memoryTier==="core"),
+      v2 ? button("当前心情", () => { showMood=true; return loadMemories(); }, "", moodOnly) : null),
+    moodOnly ? null : scopeSelect(true, loadMemories),
+    h("a", {href:"#memory-settings"}, "记忆设置"));
   if (moodOnly) {
     $("#content").replaceChildren(toolbar, moodPanel(data, fractionField));
     return nextOffset;
@@ -1058,9 +1174,9 @@ async function renderMemories(seq, requestedOffset) {
       })),
       button("删除",async()=>{if(await confirmDialog("删除记忆", "删除这条记忆？已删除内容不会被旧的后台结果恢复。", "确认删除")){await api(`memories/${item.id}?revision=${item.revision}`,"DELETE");await loadMemories();}},"danger"))));
   $("#content").replaceChildren(
-    toolbar,
+    toolbar, search,
       ...(memoryTier==="core"?[panel(h("div",{class:"panel-heading"},h("h2",{},"核心记忆"),
-        button("新增核心记忆",()=>showEditor("新增核心记忆",[editorField("content","记忆内容","","textarea")],
+        button("新增",()=>showEditor("新增核心记忆",[editorField("content","记忆内容","","textarea")],
           form=>api("memories","POST",{config_revision:config.revision,content:form.get("content"),tier:"core"})))),
         h("a",{href:"#persona"},"修改固定核心人设 →"))]:[]),
       h("div",{class:"memory-list"},items.length?items:empty("尚无符合条件的记忆")),
@@ -1124,8 +1240,7 @@ async function renderStickers(seq, nextOffset) {
   }
   const counts = result.counts || {curated: 0, auto: 0};
   const tabs = h("div", {class:"record-tabs"}, [
-    ["curated", `精选库（${counts.curated}）`],
-    ["auto", `自动收集（${counts.auto}）`],
+    ["curated", "精选库"], ["auto", "自动收集"],
   ].map(([key, title]) => button(title, async () => {
     if (stickerCollection === key) return;
     stickerCollection = key;
@@ -1143,11 +1258,11 @@ async function renderStickers(seq, nextOffset) {
     hidden: true,
     onChange: async () => {
       const files = fileInput.files;
-      if (files && files.length) await run(() => importCuratedStickers(files), importButton);
+      if (!importButton.disabled && files && files.length) await run(() => importCuratedStickers(files), importButton);
       fileInput.value = "";
     },
   });
-  const importButton = button("导入精选", () => fileInput.click(), "primary");
+  const importButton = h("button", {type:"button", class:"primary", onClick:() => fileInput.click()}, "导入");
   importButton.disabled = result.can_import === false;
   importButton.title = result.import_reason || "";
   const limitsButton = button("容量设置", () => showEditor("自动收集容量设置", [
@@ -1172,7 +1287,7 @@ async function renderStickers(seq, nextOffset) {
           await loadStickers();
         });
     return h("article", {class:"panel sticker"},
-      h("img", {src:"/api/media/" + item.id, alt:item.meaning, loading:"lazy"}),
+      mediaPreview(item.id, item.meaning || item.category, "sticker-image"),
       h("h3", {}, item.category),
       h("p", {}, item.meaning),
       h("p", {}, date(item.collected_at)),
@@ -1197,15 +1312,13 @@ async function renderStickers(seq, nextOffset) {
   });
   $("#content").replaceChildren(
     fileInput,
-    h("div", {class:"bar-split"},
-      h("div", {class:"filter-bar"},
-        tabs,
-        h("label", {class:"field"}, "类别", select),
-        stickerCollection === "curated" ? importButton : limitsButton),
-      pager(result.total, nextOffset)),
-    ...(stickerCollection === "curated" && importButton.disabled ? [h("p", {class:"hint"}, importButton.title)] : []),
-    items.length ? h("div", {class:"sticker-grid"}, items) : panel(empty(stickerCollection === "curated"
-      ? (importButton.disabled ? "精选库为空" : "精选库为空，点击「导入精选」添加") : "自动收集库为空")),
+    h("div", {class:"bar-split"}, tabs,
+      h("small", {}, `精选 ${counts.curated} · 自动 ${counts.auto}`),
+      h("div", {class:"filter-bar"}, scopeSelect(false, loadStickers), select,
+        stickerCollection === "curated" ? importButton : limitsButton)),
+    stickerCollection === "curated" && importButton.disabled ? h("p", {class:"warning"}, importButton.title) : null,
+    items.length ? h("div", {class:"sticker-grid"}, items) : empty(stickerCollection === "curated"
+      ? (importButton.disabled ? "精选库为空" : "精选库为空，可导入本地图片。") : "自动收集库为空"),
     pager(result.total, nextOffset));
   return nextOffset;
 }
@@ -1233,24 +1346,26 @@ function memberNameEditor(item, allScopes, seq, nameInputs) {
   }}, input, save);
 }
 async function renderRecords(seq, requestedOffset) {
-  const filters = recordType === "jobs" && jobState ? {state:jobState} : {};
+  const resource = page === "members" ? "members" : recordType;
+  const filters = resource === "jobs" && jobState ? {state:jobState} : {};
   const [{data:result, nextOffset}, summary] = await Promise.all([
-    fetchPage(recordType, filters, requestedOffset, seq),
-    recordType==="jobs" ? api("jobs/summary") : null]);
+    fetchPage(resource, filters, requestedOffset, seq),
+    resource==="jobs" ? api("jobs/summary") : null]);
   if (seq !== navSeq) return;
-  const tabs = h("div",{class:"record-tabs"},[["events","决定与操作"],["jobs","后台任务"],["messages","聊天记录"],["members","成员资料"]].map(([key,title])=>
-    button(title,async()=>{recordType=key;offset=0;await loadRecords();},recordType===key?"active":"",recordType===key)));
+  const tabs = resource === "members" ? h("small", {}, "留空保存可清除常用称呼。") :
+    h("div",{class:"record-tabs"},[["events","运行事件"],["jobs","后台任务"],["messages","聊天记录"]].map(([key,title])=>
+    button(title,async()=>{recordType=key;offset=0;await loadRecords();},resource===key?"active":"",resource===key)));
   let headings, rows;
-  if (recordType==="events") {
+  if (resource==="events") {
     headings=["时间","类型","简短说明","详情"];
     rows=result.items.map(item=>[date(item.time),textLabel(item.kind),formatError(item.summary || item.reason || item.message),
       formatEventDetails(item.details) || "—"]);
-  } else if(recordType==="messages") {
+  } else if(resource==="messages") {
     headings=["时间","发送者","内容"];
     rows=result.items.map(item=>[date(item.time),`${item.message.display_name || item.user_id} · ${item.user_id}`,
       h("div",{},h("p",{class:"item-text"},item.message.text || "[图片或其他消息]"), item.recalled ? h("span",{class:"badge"},"已撤回") : null)]);
-  } else if(recordType==="members") {
-    const allScopes = scopes.records === "all";
+  } else if(resource==="members") {
+    const allScopes = scopes.members === "all";
     const nameInputs = new Map();
     headings=["用户标识","当前昵称",allScopes ? "常用称呼（同一用户 全部会话）" : "常用称呼（本会话）","昵称历史"];
     rows=result.items.map(item=>[
@@ -1266,7 +1381,7 @@ async function renderRecords(seq, requestedOffset) {
           h("ul",{},item.failure_history.map(note=>h("li",{},`${date(note.time)} · ${textLabel(note.stage)} · ${formatError(note.reason)}`)))) : null),
       ["needs_attention","retry_wait"].includes(item.state)?button("重试",async()=>{await api(`jobs/${item.id}/retry`,"POST",{});await loadRecords();}):"—"]);
   }
-  const jobControls = recordType==="jobs" ? [
+  const jobControls = resource==="jobs" ? [
     h("div",{class:"scope-inline"},h("select",{"aria-label":"任务状态",onChange:event=>{jobState=event.target.value;offset=0;run(loadRecords);}},["","pending","running","retry_wait","succeeded","stopped"].map(value=>
       h("option",{value,selected:value===jobState},value?textLabel(value):"全部状态")))),
     button("全部重试",async()=>{
@@ -1281,18 +1396,16 @@ async function renderRecords(seq, requestedOffset) {
     h("div",{class:"popover-panel"},table(["故障原因","等待重试","已停止"],
       summary.items.map(item=>[item.category,item.retrying,item.stopped])))) : null;
   const totalCount = result.total ?? result.items.length;
-  const topPager = pager(totalCount, nextOffset);
-  const recordScope = ["messages", "members"].includes(recordType) ? h("div", {class:"scope-inline"}, scopeSelect(false, loadRecords)) : null;
-  const topBar = h("div", {class:"bar-split bar-center"}, tabs, h("div", {class:"header-actions"}, recordScope, counts, ...jobControls, topPager));
+  const recordScope = ["messages", "members"].includes(resource) ? h("div", {class:"scope-inline"}, scopeSelect(false, loadRecords)) : null;
+  const topBar = h("div", {class:"bar-split bar-center"}, tabs, h("div", {class:"header-actions"}, recordScope, counts, ...jobControls));
   $("#content").replaceChildren(topBar, table(headings, rows), pager(totalCount, nextOffset));
   return nextOffset;
 }
-const instantPages = new Set(["config", "retrieval", "memory-settings"]);
+const instantPages = new Set(["config", "runtime", "retrieval", "memory-settings"]);
 // All filter changes and page turns share the same generation as navigation.
 const loadMemories = () => ["memories","memory-settings"].includes(page) && refresh({viewOnly:true});
 const loadStickers = () => page === "stickers" && refresh({viewOnly:true});
-const loadRecords = () => page === "records" && refresh({viewOnly:true});
-const loadPlugins = () => page === "plugins" && refresh({viewOnly:true});
+const loadRecords = () => ["members","records"].includes(page) && refresh({viewOnly:true});
 
 async function refresh({force = true, viewOnly = false, nextOffset = offset} = {}) {
   const seq = ++navSeq;
@@ -1313,19 +1426,23 @@ async function refresh({force = true, viewOnly = false, nextOffset = offset} = {
       coreLoadedAt = Date.now();
     }
     if (seq !== navSeq) return;
-    if (!viewOnly && ["memories","records"].includes(page)) conversationChoices(page === "memories");
-    const environment=$("#environment"); environment.hidden=!status.preview_mode;
-    environment.textContent=status.preview_mode?"独立预览：使用测试配置，不连接外部通道，也不会发送消息。":"";
-    const controls=$("#scope-controls");
-    controls.hidden=true;
-    controls.replaceChildren();
+    if (page.startsWith("activity-") && !activityPlugins[page]) {
+      history.replaceState(null, "", "#activities");
+      return navigate();
+    }
+    if (["memories","records","members","stickers"].includes(page)) conversationChoices(page === "memories");
+    const environment = $("#environment");
+    environment.hidden = !status.preview_mode;
+    environment.textContent = status.preview_mode ? "预览模式 · 使用测试配置，外部通道和消息发送已关闭。" : "";
+    document.body.dataset.page = page;
+    updateStatus(status);
     setHeaderActions();
     if (page === "overview") await loadOverview(seq);
     else if (page === "chat") await loadChat(seq);
-    else if (["config","persona","retrieval"].includes(page)) await loadConfig(page, seq);
+    else if (["config","persona","runtime","retrieval"].includes(page)) await loadConfig(page, seq);
     else if (["memories","memory-settings"].includes(page)) nextOffset = await renderMemories(seq, nextOffset);
     else if (page === "stickers") nextOffset = await renderStickers(seq, nextOffset);
-    else if (page === "plugins") await renderPlugins(seq);
+    else if (["plugins","activities"].includes(page)) await renderPlugins(seq);
     else if (page.startsWith("activity-")) await loadActivity();
     else nextOffset = await renderRecords(seq, nextOffset);
     if (seq !== navSeq) return;
@@ -1358,7 +1475,7 @@ async function navigate() {
   }
   if (location.hash === "#channels") {
     const legacy = Object.keys(activityPlugins).find(key => activityPlugins[key].page_id === "qq");
-    history.replaceState(null, "", legacy ? "#" + legacy : "#plugins");
+    history.replaceState(null, "", legacy ? "#" + legacy : "#activities");
   }
   const next = Object.hasOwn(pages, location.hash.slice(1)) ? location.hash.slice(1) : "overview";
   if (dirty && next === page) return;
@@ -1367,12 +1484,18 @@ async function navigate() {
     if (seq !== navSeq) return;
     if (!leave) { history.replaceState(null,"","#"+page); return; }
   }
-  $("#toast").textContent = "";
-  dirty=false;page=next;offset=0;$("#notice").hidden=true;
-  $("#page-title").textContent=pages[page][0];
-  $("#main").focus();
-  document.title=pages[page][0]+" · "+(siteConfig.site_title || "BuwuBot");
-  for(const link of document.querySelectorAll("nav a")){if(link.dataset.page===(page==="memory-settings"?"memories":page))link.setAttribute("aria-current","page");else link.removeAttribute("aria-current");}
+  notify("");
+  dirty = false;
+  page = next;
+  offset = 0;
+  $("#page-title").textContent = pages[page];
+  $("#main").focus({preventScroll:true});
+  window.scrollTo(0, 0);
+  document.title = pages[page] + " · " + (siteConfig.site_title || "BuwuBot");
+  for (const link of document.querySelectorAll("#sidebar nav a")) {
+    if (link.dataset.page === (parentPage[page] || page)) link.setAttribute("aria-current","page");
+    else link.removeAttribute("aria-current");
+  }
   const canInstant = config && status && (instantPages.has(page) || page.startsWith("activity-"));
   if (!canInstant || Date.now() - coreLoadedAt >= 8000) {
     setHeaderActions();
@@ -1391,12 +1514,62 @@ $("#refresh").addEventListener("click",event=>run(async()=>{
   $("#refresh").setAttribute("aria-busy","true");
   try { await refresh(); } finally { $("#refresh").removeAttribute("aria-busy"); }
 },event.currentTarget));
-$("#close-editor").addEventListener("click",()=>$("#editor").close());
-$("#cancel-editor").addEventListener("click",()=>$("#editor").close());
+$("#close-editor").addEventListener("click", () => dismiss($("#editor")));
+$("#cancel-editor").addEventListener("click", () => dismiss($("#editor")));
 window.addEventListener("hashchange",()=>run(navigate));
 window.addEventListener("beforeunload",event=>{if(dirty){event.preventDefault();event.returnValue="";}});
-run(navigate);
-for(const [key,name]of Object.entries({overview:"home",chat:"chat",persona:"smile",config:"tool",memories:"memory",stickers:"image",plugins:"cube",retrieval:"memory",records:"file"})) {
-  document.querySelector(`a[data-page="${key}"] span`)?.replaceChildren(icon(name));
+
+const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+const narrow = window.matchMedia("(max-width: 800px)");
+function setDrawer(open, restoreFocus = false) {
+  document.body.dataset.drawer = open ? "open" : "closed";
+  $("#open-nav").setAttribute("aria-expanded", String(open));
+  $("#main").inert = open;
+  $(".skip").inert = open;
+  $("#sidebar").inert = narrow.matches && !open;
+  if (open) $("#close-nav").focus();
+  else if (restoreFocus) $("#open-nav").focus();
 }
-$("#refresh span").replaceChildren(icon("refresh"));
+$("#open-nav").addEventListener("click", () => setDrawer(true));
+for (const id of ["#scrim","#close-nav"]) $(id).addEventListener("click", () => setDrawer(false, true));
+$("#sidebar").addEventListener("click", event => {
+  if (narrow.matches && event.target.closest("a")) setDrawer(false, true);
+});
+window.addEventListener("keydown", event => {
+  if (event.key === "Escape" && document.body.dataset.drawer === "open") setDrawer(false, true);
+});
+narrow.addEventListener("change", () => setDrawer(false));
+setDrawer(false);
+$("#collapse").addEventListener("click", () => {
+  const compact = document.body.dataset.compact !== "true";
+  document.body.dataset.compact = String(compact);
+  $("#collapse").setAttribute("aria-expanded", String(!compact));
+  $("#collapse").setAttribute("aria-label", compact ? "展开侧栏" : "收起侧栏");
+});
+const navIcons = {overview:"home", chat:"chat", config:"settings", memories:"memory", stickers:"image",
+  members:"members", plugins:"cube", activities:"connect", "memory-settings":"layers", records:"file"};
+for (const link of document.querySelectorAll("#sidebar [data-page]")) {
+  const title = link.textContent;
+  link.title = title;
+  link.setAttribute("aria-label", title);
+  link.replaceChildren(icon(navIcons[link.dataset.page]), h("span", {}, title));
+}
+for (const [id, name] of Object.entries({"#close-editor":"close", "#close-nav":"close",
+    "#open-nav":"menu", "#collapse":"sidebar"})) $(id).append(icon(name));
+$("#refresh").prepend(icon("refresh"));
+
+// Keep the status visible without replacing an active editor or its revision.
+window.setInterval(async () => {
+  if (document.hidden || !status || $("#content").getAttribute("aria-busy") === "true") return;
+  const seq = navSeq;
+  try {
+    const snapshot = await api("status");
+    if (seq === navSeq) {
+      status = snapshot;
+      updateStatus(status);
+    }
+  } catch {
+    if (seq === navSeq) $("#live-status").replaceChildren(statusDot("err"), "离线");
+  }
+}, 30000);
+run(navigate);
