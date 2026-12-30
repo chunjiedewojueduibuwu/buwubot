@@ -177,7 +177,7 @@ def test_sql_sticker_and_member_pages(tmp_path):
             ]:
                 db.execute("INSERT INTO media VALUES(?,?,'image/png',1,1,NULL)", (digest, digest))
                 db.execute("INSERT INTO stickers VALUES(?,?,?,'meaning','[]',1,1,?,?)",
-                           (digest, cfg.group_id, category, cfg.self_id, collection))
+                           (digest, cfg.group_id, category, state.stickers.account_id, collection))
             db.execute("INSERT INTO stickers VALUES('a',?,'other','meaning','[]',1,1,?,'auto')",
                        (cfg.group_id, cfg.self_id + "9"))
             db.executemany("INSERT INTO members(group_id,user_id,display_name,aliases,updated_at) "
@@ -188,7 +188,7 @@ def test_sql_sticker_and_member_pages(tmp_path):
         page = client.get("/api/stickers?category=one&collection=auto&offset=1&limit=1").json()
         assert page == {"items": [state.stickers.get("b")], "total": 2,
                         "counts": {"curated": 1, "auto": 2},
-                        "can_import": False, "import_reason": "尚未确认 QQ 账号，请登录后重试"}
+                        "can_import": True, "import_reason": ""}
         assert client.get("/api/sticker-categories?collection=auto").json() == {
             "items": [{"name": "one", "count": 2}]}
         assert client.get("/api/stickers?offset=30").json()["items"] == []

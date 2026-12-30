@@ -194,11 +194,9 @@ def test_capacity_confirmation_tracks_global_eviction_set_and_rolls_back_on_fail
 
     from PIL import Image
 
-    from buwubot.config import Settings
     from buwubot.stickers import StickerCandidate
     with TestClient(create_app(tmp_path,run_bot=False),base_url="http://127.0.0.1:8765") as client:
         state=client.app.state
-        state.stickers.settings=Settings(runtime_enabled=True, qq_enabled=True, owner_private_enabled=True, owner_id='10001', persona_name='助手', aliases=['助手'], group_id="123")
         def collect(color,when):
             buffer=BytesIO();Image.new("RGB",(16,16),color).save(buffer,format="PNG")
             asset=state.media.save(buffer.getvalue())
@@ -314,7 +312,10 @@ def test_sticker_import_checks_account_before_media_and_again_at_commit(tmp_path
 
     with TestClient(create_app(tmp_path, run_bot=False), base_url="http://127.0.0.1:8765") as client:
         state = client.app.state
-        state.bot = SimpleNamespace(settings=Settings(), models=object(), close=AsyncMock())
+        cfg = Settings(qq_enabled=True)
+        state.store.save_settings(cfg, state.store.settings()[1])
+        monkeypatch.setattr(state.activity_plugins, "is_enabled", lambda name: name == "qq")
+        state.bot = SimpleNamespace(settings=cfg, models=object(), close=AsyncMock())
         save = Mock(return_value={"hash": "a" * 64})
         monkeypatch.setattr(state.media, "save", save)
 
@@ -325,8 +326,11 @@ def test_sticker_import_checks_account_before_media_and_again_at_commit(tmp_path
         classify = AsyncMock(side_effect=switch_account)
         monkeypatch.setattr("buwubot.admin.classify", classify)
         body = {"content_base64": "Y2F0"}
+        page = client.get("/api/stickers").json()
+        assert not page["can_import"] and "QQ" in page["import_reason"]
         missing = client.post("/api/stickers/import", json=body)
         assert missing.status_code == 409
+        assert missing.json()["detail"] == page["import_reason"]
         save.assert_not_called()
         classify.assert_not_called()
 
@@ -336,3 +340,36 @@ def test_sticker_import_checks_account_before_media_and_again_at_commit(tmp_path
         save.assert_called_once_with(b"cat")
         classify.assert_awaited_once()
         assert not state.store.rows("SELECT id FROM stickers")
+
+
+def test_core_pages_and_local_member_memory_without_plugins(tmp_path):
+    from buwubot.config import WEB_CHAT
+    from buwubot.web_chat import LocalWebChannel
+
+    with TestClient(create_app(tmp_path, run_bot=False), base_url="http://127.0.0.1") as client:
+        for endpoint in ("status", "config", "personas", "chat/messages", "memories?conversation_id=all",
+                         "stickers", "sticker-categories", "events", "jobs", "jobs/summary", "members",
+                         "messages", "plugins", "skill-plugins", "activity-plugins"):
+            assert client.get("/api/" + endpoint).status_code == 200, endpoint
+        cfg = client.get("/api/config").json()
+        saved = client.patch("/api/config", json={"revision": cfg["revision"],
+                             "changes": {"mood_half_life_minutes": 120, "sticker_total": 42}})
+        assert saved.status_code == 200
+        state = client.app.state
+        message = LocalWebChannel.incoming("hello", 1)
+        state.memory.archive.accept(message, state.store.settings()[0])
+        assert client.get("/api/messages").json()["items"][0]["user_id"] == message.user_id
+        member = client.get("/api/members").json()["items"][0]
+        assert member["user_id"] == message.user_id and member["group_id"] == WEB_CHAT
+        assert client.patch("/api/members/" + message.user_id, json={
+            "group_id": WEB_CHAT, "preferred_name": "朋友"}).status_code == 200
+        body = {"config_revision": saved.json()["revision"], "tier": "recent",
+                "subject_id": message.user_id, "content": "喜欢猫"}
+        result = client.post("/api/memories", json=body)
+        assert result.status_code == 200
+        item = result.json()
+        assert item["group_id"] == WEB_CHAT and item["subject_id"] == "web:local"
+        assert client.patch("/api/memories/" + item["id"], json={
+            "revision": item["revision"], "content": "喜欢小猫"}).status_code == 200
+        invalid = client.post("/api/memories", json=body | {"subject_id": "web:unknown"})
+        assert invalid.status_code == 422 and "QQ" not in invalid.text

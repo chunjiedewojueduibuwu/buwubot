@@ -23,6 +23,8 @@ from .coordinator import require_coordinator
 from .models import INPUT_POLICY_VERSION
 from .store import Conflict, Store
 
+LOCAL_STICKER_ACCOUNT = "local"
+
 
 class StickerCandidate(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -275,8 +277,10 @@ def _sticker_relevance(item: dict, query_lower: str, words: set[str], bigrams: s
 
 
 class StickerService:
-    def __init__(self, store: Store, settings: Settings, media: MediaStore):
-        self.store, self.settings, self.media = store, settings, media
+    def __init__(self, store: Store, settings: Settings, media: MediaStore, *,
+                 qq_plugin_enabled: bool = True):
+        self.store, self.media = store, media
+        self.configure(settings, qq_plugin_enabled=qq_plugin_enabled)
         schema = ("CREATE TABLE IF NOT EXISTS stickers("
             "id TEXT NOT NULL REFERENCES media(hash), group_id TEXT NOT NULL,"
             "category TEXT NOT NULL, meaning TEXT NOT NULL, tags TEXT NOT NULL,"
@@ -292,7 +296,8 @@ class StickerService:
                 # Retain the first accepted meaning/source and original FIFO age.
                 db.execute("INSERT OR IGNORE INTO stickers "
                     "SELECT id,group_id,category,meaning,tags,collected_at,revision,?,'auto' "
-                    "FROM stickers_legacy ORDER BY collected_at,group_id", (settings.self_id,))
+                    "FROM stickers_legacy ORDER BY collected_at,group_id",
+                    (settings.self_id or LOCAL_STICKER_ACCOUNT,))
                 db.execute("DROP TABLE stickers_legacy")
             else:
                 db.execute(schema)
@@ -300,9 +305,22 @@ class StickerService:
                 if not any(row["name"] == "collection" for row in columns):
                     db.execute("ALTER TABLE stickers ADD COLUMN collection TEXT NOT NULL DEFAULT 'auto'")
 
+    def configure(self, settings: Settings, *, qq_plugin_enabled: bool, discovered_id: str = ""):
+        # Keep the library separate from conversation identities such as web:assistant.
+        self.settings = settings
+        self._qq_plugin_enabled = qq_plugin_enabled
+        self._discovered_id = discovered_id
+
+    @property
+    def account_id(self) -> str | None:
+        if not self._qq_plugin_enabled or not self.settings.qq_enabled:
+            return LOCAL_STICKER_ACCOUNT
+        # A pending login must neither expose nor modify rows with an empty bot_id.
+        return self.settings.self_id or self._discovered_id or None
+
     def get(self, digest: str) -> dict | None:
         rows = self.store.rows("SELECT * FROM stickers WHERE bot_id=? AND id=?",
-                               (self.settings.self_id, digest))
+                               (self.account_id, digest))
         return self._decode(rows[0]) if rows else None
 
     @staticmethod
@@ -311,7 +329,7 @@ class StickerService:
 
     def _filters(self, category, collection):
         clauses = ["bot_id=?"]
-        args: list = [self.settings.self_id]
+        args: list = [self.account_id]
         if collection is not None:
             if collection not in STICKER_COLLECTIONS:
                 raise ValueError("invalid sticker collection")
@@ -347,14 +365,14 @@ class StickerService:
                 SELECT category, row_number() OVER (ORDER BY collected_at DESC,id) AS position
                 FROM stickers WHERE bot_id=?
             ) GROUP BY category ORDER BY min(position)
-        """, (self.settings.self_id,))
+        """, (self.account_id,))
         return [row[0] for row in rows]
 
     def counts(self) -> dict[str, int]:
         result = {"curated": 0, "auto": 0}
         for row in self.store.rows(
             "SELECT collection, COUNT(*) AS cnt FROM stickers WHERE bot_id=? GROUP BY collection",
-            (self.settings.self_id,),
+            (self.account_id,),
         ):
             if row["collection"] in result:
                 result[row["collection"]] = int(row["cnt"])
@@ -362,12 +380,12 @@ class StickerService:
 
     def commit(self, candidate: StickerCandidate, *, now: float | None = None) -> str | None:
         require_coordinator()
-        if not candidate.collectible:
+        if not self.account_id or not candidate.collectible:
             return None
         self.media.path(candidate.asset_hash)
         with self.store.transaction() as db:
             earliest = db.execute("SELECT MIN(collected_at) FROM stickers WHERE id=? AND bot_id=?",
-                                  (candidate.asset_hash, self.settings.self_id)).fetchone()[0]
+                                  (candidate.asset_hash, self.account_id)).fetchone()[0]
             collected_at = (earliest if earliest is not None else
                             now if now is not None else time.time())
             db.execute(
@@ -376,7 +394,7 @@ class StickerService:
                 ") VALUES(?,?,?,?,?,?,1,?,'auto')",
                 (candidate.asset_hash, self.settings.group_id, candidate.category.strip(),
                  candidate.meaning, json.dumps(candidate.tags, ensure_ascii=False),
-                 collected_at, self.settings.self_id),
+                 collected_at, self.account_id),
             )
             self._evict(db)
         return candidate.asset_hash
@@ -384,6 +402,8 @@ class StickerService:
     def import_curated(self, digest: str, *, category: str, meaning: str,
                        tags: list[str] | None = None, now: float | None = None) -> dict:
         require_coordinator()
+        if not self.account_id:
+            raise Conflict("sticker account is not confirmed")
         self.media.path(digest)
         clean_tags = [str(t).strip() for t in (tags or []) if str(t).strip()][:20]
         value = StickerCandidate.model_validate({
@@ -398,14 +418,14 @@ class StickerService:
         with self.store.transaction() as db:
             current = db.execute(
                 "SELECT revision FROM stickers WHERE bot_id=? AND id=?",
-                (self.settings.self_id, digest),
+                (self.account_id, digest),
             ).fetchone()
             if current is not None:
                 db.execute(
                     "UPDATE stickers SET category=?,meaning=?,tags=?,collection='curated',"
                     "revision=revision+1 WHERE bot_id=? AND id=?",
                     (value.category, value.meaning, json.dumps(value.tags, ensure_ascii=False),
-                     self.settings.self_id, digest),
+                     self.account_id, digest),
                 )
             else:
                 db.execute(
@@ -413,12 +433,12 @@ class StickerService:
                     "id,group_id,category,meaning,tags,collected_at,revision,bot_id,collection"
                     ") VALUES(?,?,?,?,?,?,1,?,'curated')",
                     (digest, self.settings.group_id, value.category, value.meaning,
-                     json.dumps(value.tags, ensure_ascii=False), ts, self.settings.self_id),
+                     json.dumps(value.tags, ensure_ascii=False), ts, self.account_id),
                 )
-            self.store.set_state(f"sticker_manual:{self.settings.self_id}:{digest}", time.time())
+            self.store.set_state(f"sticker_manual:{self.account_id}:{digest}", time.time())
             row = db.execute(
                 "SELECT * FROM stickers WHERE bot_id=? AND id=?",
-                (self.settings.self_id, digest),
+                (self.account_id, digest),
             ).fetchone()
         return dict(row) | {"tags": json.loads(row["tags"])}
 
@@ -430,16 +450,16 @@ class StickerService:
             changed = db.execute(
                 "UPDATE stickers SET collection=?,revision=revision+1 "
                 "WHERE id=? AND bot_id=? AND revision=?",
-                (collection, digest, self.settings.self_id, expected_revision),
+                (collection, digest, self.account_id, expected_revision),
             )
             if not changed.rowcount:
                 raise Conflict("sticker changed; reload first")
-            self.store.set_state(f"sticker_manual:{self.settings.self_id}:{digest}", time.time())
+            self.store.set_state(f"sticker_manual:{self.account_id}:{digest}", time.time())
             if collection == "auto":
                 self._evict(db)
             row = db.execute(
                 "SELECT * FROM stickers WHERE bot_id=? AND id=?",
-                (self.settings.self_id, digest),
+                (self.account_id, digest),
             ).fetchone()
         return (dict(row) | {"tags": json.loads(row["tags"])}) if row else None
 
@@ -447,6 +467,8 @@ class StickerService:
                              expected_revision: int | None, started_at: float, operation_id: str,
                              policy_version: str = '') -> dict:
         require_coordinator()
+        if not self.account_id:
+            raise Conflict("sticker account is not confirmed")
         if action not in {'collect','keep','remove','skip'}:
             raise ValueError('invalid sticker action')
         if action in {'keep','remove'} and expected_revision is None:
@@ -455,7 +477,7 @@ class StickerService:
             raise ValueError('unconfirmed reaction cannot enter the sticker catalog')
         if action == 'remove' and candidate.confidence < .85:
             raise ValueError('uncertain classification cannot remove an existing sticker')
-        stamp=hashlib.sha256(json.dumps([self.settings.self_id,candidate.model_dump(),action,
+        stamp=hashlib.sha256(json.dumps([self.account_id,candidate.model_dump(),action,
             expected_revision,started_at,policy_version],sort_keys=True,ensure_ascii=False).encode()).hexdigest()
         key='sticker_effect:'+operation_id
         with self.store.transaction() as db:
@@ -465,8 +487,8 @@ class StickerService:
                     raise Conflict('sticker operation changed after applying')
                 return receipt
             current=db.execute('SELECT revision,collection FROM stickers WHERE bot_id=? AND id=?',
-                (self.settings.self_id,candidate.asset_hash)).fetchone()
-            manual=self.store.get_state(f'sticker_manual:{self.settings.self_id}:{candidate.asset_hash}',0)
+                (self.account_id,candidate.asset_hash)).fetchone()
+            manual=self.store.get_state(f'sticker_manual:{self.account_id}:{candidate.asset_hash}',0)
             outcome='ignored'
             if (
                 (current is not None and current["collection"] == "curated")
@@ -483,20 +505,20 @@ class StickerService:
             elif action == 'keep':
                 db.execute('UPDATE stickers SET category=?,meaning=?,tags=?,revision=revision+1 '
                     'WHERE bot_id=? AND id=? AND revision=?',(candidate.category,candidate.meaning,
-                    json.dumps(candidate.tags,ensure_ascii=False),self.settings.self_id,candidate.asset_hash,expected_revision))
+                    json.dumps(candidate.tags,ensure_ascii=False),self.account_id,candidate.asset_hash,expected_revision))
                 self._evict(db)
                 outcome='updated'
             elif action == 'remove':
                 db.execute('DELETE FROM stickers WHERE bot_id=? AND id=? AND revision=?',
-                    (self.settings.self_id,candidate.asset_hash,expected_revision))
+                    (self.account_id,candidate.asset_hash,expected_revision))
                 outcome='removed'
             receipt={'stamp':stamp,'outcome':outcome}
             self.store.set_state(key,receipt)
             if policy_version and (outcome in {'collected','updated','removed'}
                     or (action == 'skip' and expected_revision is not None and outcome != 'superseded')):
                 row=db.execute('SELECT revision FROM stickers WHERE bot_id=? AND id=?',
-                    (self.settings.self_id,candidate.asset_hash)).fetchone()
-                self.store.set_state(f'sticker_policy:{self.settings.self_id}:{candidate.asset_hash}',
+                    (self.account_id,candidate.asset_hash)).fetchone()
+                self.store.set_state(f'sticker_policy:{self.account_id}:{candidate.asset_hash}',
                     {'version':policy_version,'revision':row['revision'] if row else None})
             return receipt
 
@@ -507,7 +529,7 @@ class StickerService:
         files = {}
         for row in self.store.rows(
             "SELECT id,category,collected_at FROM stickers WHERE bot_id=? AND collection='auto'",
-            (self.settings.self_id,),
+            (self.account_id,),
         ):
             item = files.setdefault(row["id"], {"id": row["id"], "time": row["collected_at"],
                                                "categories": set()})
@@ -604,7 +626,7 @@ class StickerService:
     def _evict(self,db):
         remove = self.eviction_ids()
         db.executemany("DELETE FROM stickers WHERE id=? AND bot_id=?",
-                       [(mid, self.settings.self_id) for mid in remove])
+                       [(mid, self.account_id) for mid in remove])
         return remove
 
     def edit(self, digest: str, changes: dict, expected_revision: int):
@@ -618,19 +640,19 @@ class StickerService:
             db.execute("UPDATE stickers SET category=?,meaning=?,tags=?,revision=revision+1 "
                        "WHERE id=? AND bot_id=? AND revision=?",
                        (value.category, value.meaning, json.dumps(value.tags, ensure_ascii=False),
-                        digest, self.settings.self_id, expected_revision))
+                        digest, self.account_id, expected_revision))
             if current.get("collection", "auto") == "auto":
                 self._evict(db)
-            self.store.set_state(f'sticker_manual:{self.settings.self_id}:{digest}',time.time())
+            self.store.set_state(f'sticker_manual:{self.account_id}:{digest}',time.time())
 
     def delete(self, digest: str, expected_revision: int):
         require_coordinator()
         with self.store.transaction() as db:
             changed = db.execute("DELETE FROM stickers WHERE id=? AND bot_id=? AND revision=?",
-                                 (digest, self.settings.self_id, expected_revision))
+                                 (digest, self.account_id, expected_revision))
             if not changed.rowcount:
                 raise Conflict("sticker changed; reload first")
-            self.store.set_state(f'sticker_manual:{self.settings.self_id}:{digest}',time.time())
+            self.store.set_state(f'sticker_manual:{self.account_id}:{digest}',time.time())
 
 
 VISION_PROMPT = """理解图片的可见文字、画面及表达意图，结合提供的群聊语境但不要编造梗来源。

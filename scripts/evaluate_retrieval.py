@@ -24,7 +24,7 @@ class SharedExpansion:
 
     async def call(self, role, payload, **kwargs):
         content = payload[-1]["content"]
-        expansion = payload[0]["content"].startswith("为QQ群记忆检索")
+        expansion = payload[0]["content"].startswith("为会话记忆检索")
         if expansion and content in self.expansions:
             return Completion("", self.client.settings.primary_model, self.expansions[content])
         if not expansion:

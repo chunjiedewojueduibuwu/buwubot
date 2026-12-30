@@ -1,7 +1,7 @@
 """Validate complete model-selected chat batches before the first native send."""
 
 
-def reply_batches(data, stickers, media, *, allow_empty=False):
+def reply_batches(data, stickers, media, *, allow_empty=False, local=False):
     if 'messages' in data:
         if data.get('text') or data.get('sticker_id'):
             raise ValueError('ambiguous legacy and multipart reply')
@@ -27,7 +27,9 @@ def reply_batches(data, stickers, media, *, allow_empty=False):
         if sticker:
             if not isinstance(sticker,str) or sticker not in known:
                 raise ValueError('model selected an unknown sticker')
-            parts.append({'type':'image','data':{'file':media.path(sticker).as_uri()}})
+            path = media.path(sticker)
+            image = {'sticker_id': sticker} if local else {'file': path.as_uri()}
+            parts.append({'type': 'image', 'data': image})
         if not parts:
             raise ValueError('empty reply is not a completed task')
         batches.append(parts)

@@ -166,7 +166,7 @@ async def test_retrieval_reranker_receives_speaker_identity_for_first_person_que
     mid = await coordinator.commit(lambda:service.commit(proposal()))
     class Model:
         async def call(self, role, payload, **kwargs):
-            if payload[0]["content"].startswith("为QQ群记忆检索"):
+            if payload[0]["content"].startswith("为会话记忆检索"):
                 return Completion("", "ds", {"terms":["茶"]})
             data = json.loads(payload[-1]["content"])
             assert data["speaker_ids"] == ["22"]

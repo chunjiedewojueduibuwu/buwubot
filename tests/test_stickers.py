@@ -2,15 +2,19 @@ import asyncio
 import base64
 import hashlib
 from io import BytesIO
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from zipfile import ZipFile
 
 import pytest
+from fastapi.testclient import TestClient
 from PIL import Image
 
+from buwubot.app import create_app
 from buwubot.config import Settings
 from buwubot.coordinator import Coordinator
-from buwubot.stickers import MediaStore, StickerCandidate, StickerService
+from buwubot.stickers import LOCAL_STICKER_ACCOUNT, MediaStore, StickerCandidate, StickerService
 from buwubot.store import Store
 
 
@@ -77,7 +81,6 @@ def image_bytes(color):
 @pytest.mark.parametrize("video", [False, True])
 def test_cleanup_cannot_unlink_during_media_refresh(tmp_path, monkeypatch, video):
     from concurrent.futures import ThreadPoolExecutor
-    from pathlib import Path
     from threading import Event
 
     store = Store(tmp_path / "bot.db")
@@ -310,7 +313,7 @@ async def test_account_stickers_are_shared_across_groups_with_original_source(tm
         store.connection.execute("CREATE TABLE stickers(id TEXT PRIMARY KEY REFERENCES media(hash),"
             "group_id TEXT NOT NULL,category TEXT NOT NULL,meaning TEXT NOT NULL,tags TEXT NOT NULL,"
             "collected_at REAL NOT NULL,revision INTEGER NOT NULL DEFAULT 1)")
-    cfg = Settings(group_id="123", self_id="11")
+    cfg = Settings(group_id="123", self_id="11", qq_enabled=True)
     service = StickerService(store, cfg, media)
     coordinator = Coordinator(store, None, cfg)
     asset = media.save(image_bytes("blue"))["hash"]
@@ -392,7 +395,7 @@ async def test_existing_group_collections_migrate_once_preserving_first_meaning(
         "collected_at REAL NOT NULL,revision INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(group_id,id))")
     store.connection.executemany("INSERT INTO stickers VALUES(?,?,?,?,?,?,?)", [
         (asset,"456","开心","later","[]",2,1), (asset,"123","开心","first","[]",1,3)])
-    cfg = Settings(group_id="456", self_id="11")
+    cfg = Settings(group_id="456", self_id="11", qq_enabled=True)
     service = StickerService(store, cfg, media)
     assert len(service.list()) == 1
     assert service.list()[0]["meaning"] == "first"
@@ -493,12 +496,6 @@ async def test_select_for_reply_ranks_by_relevance_diversity_and_curated_weight(
 
 
 async def test_admin_curated_sticker_import_and_collection_endpoints(tmp_path):
-    import base64
-    from types import SimpleNamespace
-
-    from fastapi.testclient import TestClient
-
-    from buwubot.app import create_app
     from buwubot.models import Completion
 
     class VisionStub:
@@ -521,10 +518,12 @@ async def test_admin_curated_sticker_import_and_collection_endpoints(tmp_path):
         return None
 
     with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        enable_qq(client)
         for scope in ("all", "web:private:local"):
             unavailable = client.get("/api/stickers", params={"conversation_id": scope}).json()
             assert not unavailable["can_import"] and unavailable["import_reason"]
-        app.state.bot = SimpleNamespace(models=VisionStub(), close=_noop, settings=Settings(self_id="11"))
+        app.state.bot = SimpleNamespace(models=VisionStub(), close=_noop,
+                                        settings=Settings(qq_enabled=True, self_id="11"))
         resp = client.post("/api/stickers/import", json={
             "filename": "cat.png", "content_base64": raw_b64,
         }, headers=headers)
@@ -553,15 +552,9 @@ async def test_admin_curated_sticker_import_and_collection_endpoints(tmp_path):
 
 
 @pytest.mark.parametrize(("initial", "current", "status"), [
-    ("11", "11", 200), ("", "11", 409), ("", "", 409), ("11", "22", 409),
+    ("11", "11", 200), ("", "11", 409), ("", "", 409), ("11", "22", 409), ("11", "", 409),
 ])
 def test_sticker_import_rechecks_account_at_commit(tmp_path, monkeypatch, initial, current, status):
-    from types import SimpleNamespace
-
-    from fastapi.testclient import TestClient
-
-    from buwubot.app import create_app
-
     async def classify(*args, **kwargs):
         return SimpleNamespace(category="happy", meaning="cat", tags=[])
 
@@ -570,8 +563,10 @@ def test_sticker_import_rechecks_account_at_commit(tmp_path, monkeypatch, initia
 
     monkeypatch.setattr("buwubot.admin.classify", classify)
     with TestClient(create_app(tmp_path, run_bot=False), base_url="http://127.0.0.1:8765") as client:
+        enable_qq(client)
         state = client.app.state
-        state.bot = SimpleNamespace(settings=Settings(self_id=initial), models=object(), close=close)
+        state.bot = SimpleNamespace(settings=Settings(qq_enabled=True, self_id=initial),
+                                    models=object(), close=close)
         commit = state.coordinator.commit
 
         async def login_then_commit(operation):
@@ -587,3 +582,100 @@ def test_sticker_import_rechecks_account_at_commit(tmp_path, monkeypatch, initia
             assert response.json()["item"]["bot_id"] == current
         else:
             assert not state.store.rows("SELECT id FROM stickers")
+
+
+def enable_qq(client):
+    package = BytesIO()
+    with ZipFile(package, "w") as archive:
+        archive.write(Path(__file__).parents[1] / "plugins/activities/qq/plugin.json", "plugin.json")
+    result = client.post("/api/activity-plugins/install", content=package.getvalue(),
+                         headers={"Content-Type": "application/zip"})
+    assert result.status_code == 200
+    enabled = client.patch("/api/activity-plugins/qq/enabled",
+                           json={"revision": result.json()["revision"], "enabled": True})
+    assert enabled.status_code == 200
+    return enabled.json()["revision"]
+
+
+def test_local_sticker_library_without_plugins_or_models(tmp_path):
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
+        state = client.app.state
+        assert client.get("/api/activity-plugins").json()["items"] == []
+        for scope in ("all", "web:private:local"):
+            page = client.get("/api/stickers", params={"conversation_id": scope}).json()
+            assert page["can_import"] is True and page["import_reason"] == ""
+        raw = image_bytes("red")
+        result = client.post("/api/stickers/import", json={
+            "filename": "cat.png", "content_base64": base64.b64encode(raw).decode()})
+        assert result.status_code == 200
+        item = result.json()["item"]
+        assert item["bot_id"] == LOCAL_STICKER_ACCOUNT == "local"
+        assert item["category"] == "精选" and item["meaning"] == "cat"
+        assert not state.bot.settings.self_id and not state.store.settings()[0].self_id
+        url = "/api/stickers/" + item["id"]
+        assert client.get("/api/media/" + item["id"]).content == raw
+        assert client.get("/api/stickers?collection=curated").json()["items"] == [item]
+        edited = client.patch(url, json={"revision": item["revision"], "category": "开心",
+                                         "meaning": "笑", "tags": ["猫"]})
+        assert edited.status_code == 200
+        assert client.get("/api/sticker-categories").json()["items"] == [{"name": "开心", "count": 1}]
+        current = client.get("/api/stickers?category=开心").json()["items"][0]
+        assert current["tags"] == ["猫"] and current["meaning"] == "笑"
+        moved = client.post(url + "/collection", json={"revision": current["revision"], "collection": "auto"})
+        assert moved.status_code == 200
+        assert client.get("/api/stickers?collection=auto").json()["items"] == [moved.json()["item"]]
+        _, library = state.bot.services_for("web:private:local")
+        assert library.select_for_reply(query_text="开心")[0]["id"] == item["id"]
+        deleted = client.request("DELETE", url, params={"revision": moved.json()["item"]["revision"]}, json={})
+        assert deleted.status_code == 200
+        assert client.get("/api/stickers").json()["total"] == 0
+        assert not state.store.rows("SELECT id FROM stickers")
+
+
+def test_qq_library_isolated_across_enable_disable_and_uninstall(tmp_path, monkeypatch):
+    classify = AsyncMock(return_value=SimpleNamespace(category="开心", meaning="QQ", tags=[]))
+    monkeypatch.setattr("buwubot.admin.classify", classify)
+    body = {"filename": "cat.png", "content_base64": base64.b64encode(image_bytes("red")).decode()}
+    with TestClient(create_app(tmp_path, run_bot=False), base_url="http://127.0.0.1") as client:
+        cfg = client.get("/api/config").json()
+        assert client.patch("/api/config", json={"revision": cfg["revision"],
+                            "changes": {"self_id": "11", "qq_enabled": True}}).status_code == 200
+        local = client.post("/api/stickers/import", json=body).json()["item"]
+        assert local["bot_id"] == LOCAL_STICKER_ACCOUNT
+        revision = enable_qq(client)
+        page = client.get("/api/stickers").json()
+        assert page["can_import"] and not page["items"]
+        qq = client.post("/api/stickers/import", json=body).json()["item"]
+        assert qq["id"] == local["id"] and qq["bot_id"] == "11"
+        assert client.app.state.stickers.select_for_reply(query_text="开心")[0]["meaning"] == "QQ"
+        for enabled, expected in ((False, local), (True, qq)):
+            toggle = client.patch("/api/activity-plugins/qq/enabled",
+                                  json={"revision": revision, "enabled": enabled})
+            revision = toggle.json()["revision"]
+            page = client.get("/api/stickers").json()
+            assert page["can_import"] and page["items"] == [expected]
+        assert client.request("DELETE", "/api/activity-plugins/qq",
+                              params={"revision": revision}, json={}).status_code == 200
+        assert client.get("/api/stickers").json()["items"] == [local]
+        classify.assert_awaited_once()
+
+
+def test_disabling_qq_during_classification_does_not_write_to_local(tmp_path, monkeypatch):
+    with TestClient(create_app(tmp_path, run_bot=False), base_url="http://127.0.0.1") as client:
+        state = client.app.state
+        revision = enable_qq(client)
+        cfg = client.get("/api/config").json()
+        assert client.patch("/api/config", json={
+            "revision": cfg["revision"], "changes": {"self_id": "11"}}).status_code == 200
+
+        async def disable_qq(*args, **kwargs):
+            await state.coordinator.commit(lambda: state.activity_plugins.set_enabled(
+                "qq", False, expected_revision=revision))
+            return SimpleNamespace(category="开心", meaning="笑", tags=[])
+
+        monkeypatch.setattr("buwubot.admin.classify", disable_qq)
+        result = client.post("/api/stickers/import", json={
+            "content_base64": base64.b64encode(image_bytes("blue")).decode()})
+        assert result.status_code == 409 and "表情包库已变化" in result.json()["detail"]
+        assert client.get("/api/stickers").json()["can_import"]
+        assert not state.store.rows("SELECT id FROM stickers")

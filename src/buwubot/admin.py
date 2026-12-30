@@ -18,7 +18,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .affect import EMOTIONS, AffectProfile, EmotionScores
-from .config import Settings
+from .config import WEB_CHAT, Settings
 from .consolidation import MemoryConsolidation
 from .conversations import ConversationRef
 from .coordinator import WorkPaused
@@ -29,6 +29,7 @@ from .memory_migration import MemoryMigration
 from .models import ModelClient, ModelUnavailable
 from .plugin_catalog import DependencyConflict
 from .sticker_classification import classify
+from .stickers import LOCAL_STICKER_ACCOUNT, StickerService
 from .store import Conflict
 from .web_chat import chat_history
 
@@ -149,7 +150,7 @@ class MemoryCreate(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     config_revision: int = Field(ge=1)
     content: str = Field(min_length=1, max_length=6000)
-    subject_id: str = Field(default="", pattern=r"^[0-9]{0,20}$")
+    subject_id: str = Field(default="", max_length=200)
     feeling_strength: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
     feeling_valence: float | None = Field(default=None,ge=-1,le=1,allow_inf_nan=False,strict=True)
     feeling_emotions: EmotionScores | None = None
@@ -192,9 +193,7 @@ def scope_key(state, conversation_id=None, *, allow_public=False, allow_core=Fal
     cfg, _ = state.store.settings()
     if conversation_id == "all":
         conversation_id = None
-    key = conversation_id or cfg.group_id or next(iter(cfg.conversation_keys), "")
-    if not key:
-        return ""
+    key = conversation_id or next(iter(cfg.conversation_keys), WEB_CHAT)
     if allow_public and key == KNOWLEDGE_SCOPE:
         return key
     if allow_core and key == core_scope(cfg.persona_id):
@@ -208,11 +207,15 @@ def scope_key(state, conversation_id=None, *, allow_public=False, allow_core=Fal
 STICKER_ACCOUNT_REQUIRED = "尚未确认 QQ 账号，请登录后重试"
 
 
-def sticker_settings(state, cfg: Settings) -> Settings:
-    runtime = getattr(getattr(state, "bot", None), "settings", None)
-    if not cfg.self_id and (bot_id := getattr(runtime, "self_id", "")):
-        return cfg.model_copy(update={"self_id": bot_id})
-    return cfg
+def configure_stickers(state, stickers: StickerService, cfg: Settings, *, changing_qq=False):
+    # Config previews run before apply_settings updates the plugin catalog.
+    plugins = state.activity_plugins
+    enabled = plugins.is_installed("qq") if changing_qq else plugins.is_enabled("qq")
+    bot = state.bot
+    runtime = getattr(bot, "settings", None)
+    discovered = (runtime.self_id if runtime and runtime.qq_enabled
+                  and not getattr(bot, "_configured_self_id", "") else "")
+    stickers.configure(cfg, qq_plugin_enabled=enabled, discovered_id=discovered)
 
 
 def scoped_services(state, conversation_id=None, *, allow_public=False, allow_core=False):
@@ -221,7 +224,7 @@ def scoped_services(state, conversation_id=None, *, allow_public=False, allow_co
     cfg = cfg.model_copy(update={"group_id": key})
     memory, stickers = copy(state.memory), copy(state.stickers)
     memory.settings = cfg.model_copy(update={"self_id": cfg.bot_identity(key)})
-    stickers.settings = sticker_settings(state, cfg)
+    configure_stickers(state, stickers, cfg)
     return memory, stickers
 
 
@@ -328,7 +331,8 @@ def register_admin(app: FastAPI):
         def toggle():
             item = state.activity_plugins.set_enabled(pid, body.enabled, expected_revision=body.revision)
             cfg, _ = state.store.settings()
-            state.memory.settings = state.stickers.settings = state.coordinator.settings = cfg
+            state.memory.settings = state.coordinator.settings = cfg
+            configure_stickers(state, state.stickers, cfg)
             registry = (state.bot or state.coordinator).channels
             return next(p for p in registry.manifests(cfg, installed=state.activity_plugins.installed_map())
                         if p['installed'] and p['id'] == item['id'])
@@ -341,7 +345,12 @@ def register_admin(app: FastAPI):
     @app.delete('/api/activity-plugins/{pid}')
     async def uninstall_activity(pid: str, request: Request, revision: int = Query(ge=1)):
         state = request.app.state
-        await skill_change(state, lambda: state.activity_plugins.uninstall(pid, expected_revision=revision))
+
+        def uninstall():
+            state.activity_plugins.uninstall(pid, expected_revision=revision)
+            configure_stickers(state, state.stickers, state.store.settings()[0])
+
+        await skill_change(state, uninstall)
         if state.bot:
             state.bot.configuration_changed.set()
         return {'removed': True}
@@ -463,10 +472,10 @@ def register_admin(app: FastAPI):
             raise HTTPException(422, detail=exc.errors(include_input=False, include_context=False)) from None
         def save():
             selected = copy(state.stickers)
-            selected.settings = sticker_settings(state, updated)
+            configure_stickers(state, selected, updated, changing_qq="qq_enabled" in body.changes)
             with state.store.transaction() as db:
                 evictions = selected.eviction_ids()
-                preview = hashlib.sha256(json.dumps(sorted(evictions)).encode()).hexdigest()
+                preview = hashlib.sha256(json.dumps([selected.account_id, sorted(evictions)]).encode()).hexdigest()
                 if evictions and (not body.confirm_evictions or body.eviction_preview != preview):
                     raise HTTPException(409, detail={"eviction_count": len(evictions),
                         "eviction_preview": preview, "message": "收藏淘汰清单需确认；若已变化请重新保存确认"})
@@ -486,7 +495,7 @@ def register_admin(app: FastAPI):
                 state.store.event("config", "管理页面更新配置", {"fields": list(body.changes)})
             state.plugin_catalog.refresh()
             state.memory.settings = updated
-            state.stickers.settings = updated
+            configure_stickers(state, state.stickers, updated)
             state.coordinator.settings = updated
             return revision
 
@@ -532,7 +541,8 @@ def register_admin(app: FastAPI):
                 updated=cfg.model_copy(update={'persona':body.persona})
                 saved=state.store.save_settings(updated,revision)
                 state.store.event('persona','统合固定人设与可成长核心记忆',{'items':len(contents)})
-            state.memory.settings=state.stickers.settings=state.coordinator.settings=updated
+            state.memory.settings=state.coordinator.settings=updated
+            configure_stickers(state, state.stickers, updated)
             return {'revision':saved,'core_count':len(contents)}
         result=await state.coordinator.commit(apply)
         if state.bot:
@@ -557,7 +567,7 @@ def register_admin(app: FastAPI):
                 state.store.event("persona", "切换全局当前人格", {"persona_id": pid})
             state.coordinator.settings = cfg
             state.memory.settings = cfg
-            state.stickers.settings = cfg
+            configure_stickers(state, state.stickers, cfg)
             return cfg, revision
         cfg, revision = await state.coordinator.commit(switch)
         if state.bot:
@@ -844,7 +854,7 @@ def register_admin(app: FastAPI):
         except Conflict:
             raise
         except ValueError:
-            raise HTTPException(422, "记忆无法保存，请核对内容和相关人物 QQ") from None
+            raise HTTPException(422, "记忆无法保存，请核对内容和相关用户标识") from None
 
     @app.patch("/api/memories/{mid}")
     async def edit_memory(mid: str, body: MemoryPatch, request: Request):
@@ -886,7 +896,7 @@ def register_admin(app: FastAPI):
         total = selected.count(category=category, collection=collection)
         items = selected.list(category=category, collection=collection,
                               limit=limit, offset=min(offset, total))
-        can_import = bool(selected.settings.self_id)
+        can_import = bool(selected.account_id)
         return {"items": items, "total": total, "counts": selected.counts(),
                 "can_import": can_import, "import_reason": "" if can_import else STICKER_ACCOUNT_REQUIRED}
 
@@ -903,7 +913,7 @@ def register_admin(app: FastAPI):
         state = request.app.state
         cfg, _ = state.store.settings()
         _, selected = scoped_services(state, conversation_id)
-        account = selected.settings.self_id
+        account = selected.account_id
         if not account:
             raise HTTPException(409, STICKER_ACCOUNT_REQUIRED)
         raw_b64 = body.content_base64.strip()
@@ -917,39 +927,39 @@ def register_admin(app: FastAPI):
             asset = await asyncio.to_thread(state.media.save, content)
         except ValueError as exc:
             raise HTTPException(422, f"图片校验失败：{exc}") from None
-        bot = getattr(state, "bot", None)
-        owned_client = None
-        models = bot.models if bot and getattr(bot, "models", None) else None
-        if models is None:
-            owned_client = ModelClient(cfg)
-            models = owned_client
-        try:
-            assessment = await classify(
-                asset["hash"], state.media, models,
-                context="用户手动精选导入的表情包，请直接识别它适合表达的情绪或回应类别、适用含义与标签，不要输出“不收藏”。",
-                categories=selected.categories(),
-            )
-        except ModelUnavailable as exc:
-            raise HTTPException(503, f"识图模型暂不可用：{exc}") from None
-        except Exception as exc:  # noqa: BLE001 -- return readable vision failure to UI
-            raise HTTPException(502, f"识图识别失败：{exc}") from None
-        finally:
-            if owned_client is not None:
-                await owned_client.close()
-        category = assessment.category.strip()
-        if not category or category == "不收藏":
-            category = "精选"
-        stem = Path(body.filename).stem.strip()[:40] if body.filename else ""
-        meaning = assessment.meaning.strip() or stem or "手动精选表情包"
+        # A fresh local installation can curate manually before configuring a model.
+        category, tags = "精选", []
+        meaning = Path(body.filename).stem.strip()[:40] or "手动精选表情包"
+        if account != LOCAL_STICKER_ACCOUNT or cfg.workbuddy_key.get_secret_value():
+            models = getattr(state.bot, "models", None)
+            owned_client = ModelClient(cfg) if models is None else None
+            try:
+                assessment = await classify(
+                    asset["hash"], state.media, models or owned_client,
+                    context="用户手动精选导入的表情包，请直接识别它适合表达的情绪或回应类别、适用含义与标签，不要输出“不收藏”。",
+                    categories=selected.categories(),
+                )
+            except ModelUnavailable as exc:
+                raise HTTPException(503, f"识图模型暂不可用：{exc}") from None
+            except Exception as exc:  # noqa: BLE001 -- return readable vision failure to UI
+                raise HTTPException(502, f"识图识别失败：{exc}") from None
+            finally:
+                if owned_client is not None:
+                    await owned_client.close()
+            suggested = assessment.category.strip()
+            if suggested and suggested != "不收藏":
+                category = suggested
+            meaning = assessment.meaning.strip() or meaning
+            tags = assessment.tags
 
         def save():
             _, current = scoped_services(state, selected.settings.group_id)
-            if not current.settings.self_id:
+            if not current.account_id:
                 raise HTTPException(409, STICKER_ACCOUNT_REQUIRED)
-            if account != current.settings.self_id:
-                raise HTTPException(409, "QQ 账号已变化，请刷新后重试")
+            if account != current.account_id:
+                raise HTTPException(409, "表情包库已变化，请刷新后重试")
             return current.import_curated(
-                asset["hash"], category=category, meaning=meaning, tags=assessment.tags)
+                asset["hash"], category=category, meaning=meaning, tags=tags)
 
         saved = await state.coordinator.commit(save)
         return {"item": saved}

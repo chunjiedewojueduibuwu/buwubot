@@ -822,7 +822,8 @@ async function loadChat(seq) {
         const state = states[item.status] || (item.status.startsWith("skipped_") ? "未回复" : "");
         return h("article", {class:"chat-message" + (mine ? " mine" : "")},
           h("small", {}, [mine ? "我" : config.settings.persona_name, date(item.time), state].filter(Boolean).join(" · ")),
-          h("div", {}, item.text));
+          h("div", {}, item.sticker_id && item.text === "[图片]" ? null : item.text,
+            item.sticker_id ? h("img", {class:"chat-sticker", src:"/api/media/" + item.sticker_id, alt:"表情包"}) : null));
       }) : [empty("还没有聊天记录，发一条消息开始吧。")]));
       if (follow) log.scrollTop = log.scrollHeight;
     }
@@ -1082,7 +1083,7 @@ async function importCuratedStickers(files) {
   const failures = [];
   for (let i = 0; i < list.length; i++) {
     const file = list[i];
-    if (seq === navSeq) notify(`正在识别并导入第 ${i + 1}/${list.length} 张：${file.name}`);
+    if (seq === navSeq) notify(`正在导入第 ${i + 1}/${list.length} 张：${file.name}`);
     try {
       const content_base64 = await readFileAsBase64(file);
       await api("stickers/import", "POST", {filename: file.name, content_base64});
@@ -1099,7 +1100,7 @@ async function importCuratedStickers(files) {
   if (failures.length) {
     notify(`已导入 ${imported} 张，失败 ${failures.length} 张（${failures[0]}）`, true);
   } else {
-    notify(`已识别并导入 ${imported} 张精选表情包`);
+    notify(`已导入 ${imported} 张精选表情包`);
   }
 }
 async function renderStickers(seq, nextOffset) {

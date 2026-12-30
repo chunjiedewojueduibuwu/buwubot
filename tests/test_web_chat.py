@@ -2,9 +2,11 @@
 
 import asyncio
 import json
+from io import BytesIO
 
 import httpx
 import pytest
+from PIL import Image
 
 from buwubot.app import create_app
 from buwubot.channels import ChannelRegistry
@@ -24,6 +26,7 @@ async def test_local_chat_without_installed_plugins(tmp_path, monkeypatch, saved
     store.close()
 
     prompts = []
+    sticker_id = None
     started, release = asyncio.Event(), asyncio.Event()
 
     async def complete(self, role, payload, **kwargs):
@@ -32,6 +35,8 @@ async def test_local_chat_without_installed_plugins(tmp_path, monkeypatch, saved
             started.set()
             await release.wait()
             data = {"text": "你好，收到啦！"}
+            if sticker_id:
+                data["sticker_id"] = sticker_id
         elif role in {"memory", "auxiliary"}:
             data = {"memories": []}
         else:
@@ -53,6 +58,13 @@ async def test_local_chat_without_installed_plugins(tmp_path, monkeypatch, saved
         if saved_qq:
             blocked = bot.queue.enqueue("reply", {"group_id": "123", "messages": []},
                                         dedupe_key="old-qq", priority=0, source_time=1)
+            # Stale QQ settings must not route local chat to the QQ library.
+            image = BytesIO()
+            Image.new("RGB", (8, 8), "red").save(image, format="PNG")
+            sticker_id = bot.media.save(image.getvalue())["hash"]
+            sticker = await bot.coordinator.commit(lambda: bot.stickers.import_curated(
+                sticker_id, category="开心", meaning="打招呼"))
+            assert sticker["bot_id"] == "local"
         for invalid in ({"text": "   "}, {"text": "x" * 6001}, {"text": "hi", "group_id": "123"}):
             assert (await client.post(endpoint, json=invalid)).status_code == 422
         response = await client.post(endpoint, json={"text": "  你好\n<hello>  "})
@@ -70,11 +82,15 @@ async def test_local_chat_without_installed_plugins(tmp_path, monkeypatch, saved
         assert [item["role"] for item in items] == ["user", "assistant"]
         assert items[1]["text"] == "你好，收到啦！" and items[1]["reply_to"] == mid
         assert items[1]["status"] == "sent"
-        assert all(set(item) == {"id", "role", "time", "text", "status", "reply_to"} for item in items)
+        fields = {"id", "role", "time", "text", "status", "reply_to"}
+        assert set(items[0]) == fields
+        assert set(items[1]) == fields | ({"sticker_id"} if sticker_id else set())
+        assert items[1].get("sticker_id") == sticker_id
         assert (await client.get(endpoint, params={"limit": 1})).json()["items"] == items[1:]
         assert (await client.get(endpoint, params={"limit": 201})).status_code == 422
         assert len(prompts) == 1 and prompts[0]["reply_destination"] == WEB_CHAT
-        assert prompts[0]["tools"] == prompts[0]["stickers"] == []
+        assert prompts[0]["tools"] == []
+        assert [s["id"] for s in prompts[0]["stickers"]] == ([sticker_id] if sticker_id else [])
         memory, _ = bot.services_for(WEB_CHAT)
         assert memory.settings.self_id == WEB_ASSISTANT
         assert memory.archive.context(memory.settings)[-1]["user_id"] == WEB_ASSISTANT

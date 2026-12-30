@@ -862,6 +862,10 @@ class ActivityPlugins(InstalledPlugins):
     def is_installed(self, channel_id: str) -> bool:
         return channel_id in self.catalog.activities
 
+    def is_enabled(self, channel_id: str) -> bool:
+        node = self.catalog.activities.get(channel_id)
+        return node is not None and node.enabled
+
     def is_active(self, channel_id: str) -> bool:
         node = self.catalog.activities.get(channel_id)
         return node is not None and node.active

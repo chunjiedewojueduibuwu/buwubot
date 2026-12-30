@@ -177,7 +177,7 @@ async def test_elliptical_retrieval_reads_same_context_and_speaker_identity(tmp_
             assert [item['id'] for item in data['context_memory']] == [current]
             assert data['context_memory'][0]['group_id'] == '123'
             calls.append(contents[0]['content'])
-            if contents[0]['content'].startswith('为QQ群记忆检索'):
+            if contents[0]['content'].startswith('为会话记忆检索'):
                 return Completion('fixture', 'ds', {'terms':['茶']})
             return Completion('fixture', 'ds', {'ids':[mid]})
     service.models = Models()

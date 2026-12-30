@@ -55,13 +55,15 @@ def create_app(data_dir: Path | None = None, *, run_bot: bool = True, port: int 
             app.state.coordinator = Coordinator(store, None, settings, channels=channels)
             app.state.memory = MemoryService(store, settings, owner_relation_tags=owner_tags)
             app.state.media = MediaStore(store, directory / "media")
-            app.state.stickers = StickerService(store, settings, app.state.media)
             app.state.tools = ToolRegistry()
             catalog = app.state.plugin_catalog = PluginCatalog(store, app.state.coordinator.channels)
             app.state.skill_plugins = SkillPlugins(store, app.state.tools, directory / 'skills',
                                                    media=app.state.media, catalog=catalog)
             app.state.activity_plugins = ActivityPlugins(store, directory / 'activities', catalog=catalog)
             catalog.refresh()
+            app.state.stickers = StickerService(
+                store, settings, app.state.media,
+                qq_plugin_enabled=app.state.activity_plugins.is_enabled("qq"))
             try:
                 if run_bot:
                     app.state.bot = BotEngine(store, app.state.coordinator, app.state.memory,

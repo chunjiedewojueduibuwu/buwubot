@@ -68,6 +68,7 @@ from .replies import reply_batches
 from .schedule import SHANGHAI, Schedule
 from .sticker_classification import ADOPTION_PROMPT, StickerAssessment, adoption_actions, classify
 from .sticker_classification import POLICY_VERSION as STICKER_POLICY_VERSION
+from .stickers import LOCAL_STICKER_ACCOUNT
 from .store import Conflict
 from .web_chat import LocalWebChannel
 
@@ -453,7 +454,8 @@ class BotEngine:
         self.coordinator.qq = self.qq
         self.coordinator.settings = self.settings
         self.memory.settings, self.memory.models = self.settings, self.models
-        self.stickers.settings = self.settings
+        enabled = getattr(self.activity_plugins, "is_enabled", self.activity_installed)
+        self.stickers.configure(self.settings, qq_plugin_enabled=enabled("qq"))
         self._update_queued_chat_priorities()
         self._restore_gateway_stopped_memories()
         self.queue.requeue_model_corrections(self.clock().timestamp())
@@ -503,7 +505,8 @@ class BotEngine:
         self._workers.append(asyncio.create_task(self._worker(['learning', 'consolidate', 'initiative']), name='bot-learning'))
 
     def enqueue_sticker_reviews(self):
-        if not self.settings.ready or not self.settings.self_id:
+        if (not self.settings.ready or not self.settings.self_id
+                or self.stickers.account_id != self.settings.self_id):
             return
         for row in self.stickers.list(collection='auto'):
             marker=self.store.get_state(f'sticker_policy:{self.settings.self_id}:{row["id"]}',{})
@@ -605,7 +608,8 @@ class BotEngine:
             if key not in self._scope_services:
                 cfg = self.settings.scoped(key)
                 memory, stickers = copy(self.memory), copy(self.stickers)
-                memory.settings, stickers.settings = cfg, cfg
+                memory.settings = cfg
+                stickers.settings = self.settings.model_copy(update={"group_id": key})
                 self._scope_services[key] = memory, stickers
             pair = self._scope_services[key]
         pair[0].models, pair[0].index = self.models, self.index
@@ -1796,7 +1800,8 @@ class BotEngine:
             "reply_destination": group_id, "current_mood": mood, **optional,
             "owner_group_activity": owner_group_activity(self.store, self.settings, now.timestamp())
                 if group_id == 'private:' + self.settings.owner_id else None,
-            "stickers": [] if group_id == WEB_CHAT else stickers.select_for_reply(
+            "stickers": [] if group_id == WEB_CHAT and stickers.account_id != LOCAL_STICKER_ACCOUNT
+            else stickers.select_for_reply(
                 query_text=sticker_query, limit=40, curated_weight=0.6),
         }
 
@@ -2003,7 +2008,8 @@ class BotEngine:
                 response_data = {"text": "该技能尚未启用或已移除"}
             try:
                 batches = _physical_batches(reply_batches(
-                    response_data, context["stickers"], self.media, allow_empty=bool(already_sent)))
+                    response_data, context["stickers"], self.media, allow_empty=bool(already_sent),
+                    local=memory.settings.group_id == WEB_CHAT))
             except (ValueError, TypeError) as exc:
                 remember_rejection(validation_detail(exc))
                 raise
@@ -2839,7 +2845,7 @@ class BotEngine:
             payload["analysis"] = await self.media.analyze(asset["hash"], surrounding, self.models, scope_key=message.group_id)
             self.queue.payload(job["id"], payload)
         analysis = payload["analysis"]
-        if bot_id := self.settings.self_id:
+        if (bot_id := self.settings.self_id) and bot_id == stickers.account_id:
             self.queue.enqueue('sticker',{'group_id':message.group_id,'bot_id':bot_id,
                 'asset_hash':asset['hash'],'mode':'collect','expected_revision':None,
                 'started_at':min(job['created_at'],message.time),'context':surrounding[:3000],
@@ -2858,7 +2864,7 @@ class BotEngine:
 
     async def _sticker_job(self, job, stickers):
         payload=job['payload']
-        if payload['bot_id'] != self.settings.self_id:
+        if payload['bot_id'] != self.settings.self_id or payload['bot_id'] != stickers.account_id:
             raise WorkPaused('表情任务等待原机器人账号恢复')
         source=self.memory.archive.get(payload['source_id']) if payload.get('source_id') else None
         if source and (source.recalled or source.group_id != payload['group_id']):
@@ -2913,7 +2919,7 @@ class BotEngine:
             self.queue.payload(job['id'],payload)
         def apply():
             if (not self.channel_allowed(payload['group_id']) or not self.settings.allows_conversation(payload['group_id'])
-                    or payload['bot_id'] != self.settings.self_id):
+                    or payload['bot_id'] != self.settings.self_id or payload['bot_id'] != stickers.account_id):
                 raise WorkPaused('表情任务等待原账号和会话恢复')
             source=self.memory.archive.get(payload['source_id']) if payload.get('source_id') else None
             if source and (source.recalled or source.group_id != payload['group_id']):

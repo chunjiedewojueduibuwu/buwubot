@@ -54,6 +54,9 @@ class Node {
   focus() { this.focused = true; }
 }
 class FormData {}
+class FileReader {
+  readAsDataURL(file) { this.result = file.data; this.onload(); }
+}
 const document = {
   body: new Node(),
   querySelector(key) {
@@ -87,6 +90,19 @@ let fetch = async url => response(url === "/api/config" ?
   const overview = [...$("#content").descendants()];
   assert.ok(overview.some(node => node.href === "#chat"));
   assert.ok(!overview.some(node => node.href === "#activity-qq" || node.children.includes("QQ 聊天")));
+  const visibleLabels = () => [...$("#content").descendants()].flatMap(node =>
+    node.children.filter(value => typeof value === "string"));
+  for (const [view, expected] of [["config", "模型连接"], ["memory-settings", "保存分层策略"],
+                                  ["plugins", "暂无已安装的技能插件。"]]) {
+    page = view;
+    await refresh({viewOnly:true});
+    assert.ok(visibleLabels().includes(expected));
+    assert.ok(!visibleLabels().some(label => label.includes("QQ")));
+  }
+  pluginTab = "activities";
+  await loadPlugins();
+  assert.ok(visibleLabels().includes("暂无已安装的活动插件。"));
+  pluginTab = "skills";
 
   const blocked = pluginCard({...activity, installed:true, enabled:false, key:"activity:qq",
     requires:[{key:"skill:base", version:">=1", available:false}],
@@ -112,7 +128,7 @@ let fetch = async url => response(url === "/api/config" ?
     if (options.method === "POST") {
       assert.deepEqual(JSON.parse(options.body), {text:"<hello>"});
       transcript.push({role:"user", text:"<hello>", status:"received", time:1},
-                      {role:"assistant", text:"收到", status:"sent", time:2});
+                      {role:"assistant", text:"收到", sticker_id:"a".repeat(64), status:"sent", time:2});
       return response({id:"web:1", status:"pending"});
     }
     return response({items:transcript, can_send:true});
@@ -128,6 +144,7 @@ let fetch = async url => response(url === "/api/config" ?
   assert.equal(draft.value, "");
   assert.deepEqual($("#content").querySelector(".chat-log").children.map(
     node => node.children[1].children[0]), ["<hello>", "收到"]);
+  assert.equal($("#content").querySelector(".chat-sticker").src, "/api/media/" + "a".repeat(64));
   assert.equal(chatDraft, "");
   fetch = async () => response({items:transcript, can_send:false});
   await refresh({viewOnly:true});
@@ -172,6 +189,8 @@ let fetch = async url => response(url === "/api/config" ?
   fetch = fast;
   recordType = "members";
   await loadRecords();
+  assert.ok(visibleLabels().includes("用户标识"));
+  assert.ok(!visibleLabels().some(label => label.includes("QQ")));
   const rendered = $("#content").children;
   release(response({items:[],total:100}));
   await slow;
@@ -183,6 +202,24 @@ let fetch = async url => response(url === "/api/config" ?
   assert.equal($("#content").getAttribute("aria-busy"), "false");
 
   page = "stickers";
+  const importControl = () => [...$("#content").descendants()].find(n => n.children.includes("导入精选"));
+  const uploaded = [];
+  fetch = async (url, options) => {
+    if (options.method === "POST") {
+      uploaded.push([url, JSON.parse(options.body)]);
+      return response({item:{bot_id:"local"}});
+    }
+    return response({items:[], total:0, can_import:true, import_reason:""});
+  };
+  await refresh({viewOnly:true});
+  assert.equal(importControl().disabled, false);
+  assert.equal(importControl().title, "");
+  const picker = [...$("#content").descendants()].find(n => n.type === "file");
+  picker.files = [{name:"cat.png", data:"data:image/png;base64,Y2F0"}];
+  await picker.change();
+  assert.deepEqual(uploaded, [["/api/stickers/import?conversation_id=all",
+    {filename:"cat.png", content_base64:"data:image/png;base64,Y2F0"}]]);
+  assert.equal(picker.value, "");
   stickerCategory = "removed";
   const requests = [];
   fetch = async url => {
@@ -194,17 +231,16 @@ let fetch = async url => response(url === "/api/config" ?
     const total = category === "removed" ? 0 : 51;
     const items = start >= total ? [] : [{category:"kept", collection:"curated", collected_at:1}];
     const can_import = category === "kept";
-    return response({items, total, can_import, import_reason:can_import ? "" : "请先确认账号"});
+    return response({items, total, can_import, import_reason:can_import ? "" : "尚未确认 QQ 账号，请登录后重试"});
   };
   await refresh({viewOnly:true, nextOffset:50});
   assert.deepEqual(requests.splice(0), [["removed", 50], [null, 0]]);
   assert.equal(stickerCategory, "");
   assert.equal(offset, 0);
   assert.ok($("#content").querySelector(".sticker-grid"));
-  const importControl = () => [...$("#content").descendants()].find(n => n.children.includes("导入精选"));
   assert.equal(importControl().disabled, true);
-  assert.equal(importControl().title, "请先确认账号");
-  assert.ok([...$("#content").descendants()].some(n => n.children.includes("请先确认账号")));
+  assert.equal(importControl().title, "尚未确认 QQ 账号，请登录后重试");
+  assert.ok([...$("#content").descendants()].some(n => n.children.includes(importControl().title)));
   stickerCategory = "kept";
   await refresh({viewOnly:true, nextOffset:100});
   assert.deepEqual(requests, [["kept", 100], ["kept", 50]]);

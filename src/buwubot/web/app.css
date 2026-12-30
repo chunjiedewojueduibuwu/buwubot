@@ -393,6 +393,7 @@ p { margin: 6px 0 12px; }
 }
 .chat-log .empty { margin: auto; }
 .chat-message { align-self: flex-start; max-width: min(86%, 48rem); min-width: 0; }
+.chat-sticker { display: block; max-width: min(100%, 12rem); max-height: 12rem; object-fit: contain; }
 .chat-message small { display: block; margin: 0 4px 5px; font-size: 12px; color: var(--muted); }
 .chat-message > div {
   background: var(--surface-subtle);
