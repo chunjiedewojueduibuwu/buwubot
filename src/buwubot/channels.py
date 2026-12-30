@@ -47,14 +47,27 @@ class ChannelRegistry:
         self._decoders = {}
         self._instances = {}
         self._descriptors = {}
+        self.background = {}
 
     @property
     def names(self) -> tuple[str, ...]:
         return tuple(self._factories)
 
+    @property
+    def activity_names(self) -> tuple[str, ...]:
+        """All registered activity drivers, including those without a chat transport."""
+        return tuple(self._descriptors)
+
+    def register_background(self, driver):
+        name = driver.plugin_id
+        if not re.fullmatch(r"[a-z][a-z0-9_-]{0,39}", name) or name in self._descriptors or name == "web":
+            raise ValueError("invalid or duplicate background activity")
+        self.background[name] = driver
+        self._descriptors[name] = lambda: driver
+
     def register(self, name: str, factory: Callable[[Settings], ChatChannel], *, decoder=None,
                  describe=None):
-        if not re.fullmatch(r"[a-z][a-z0-9_-]{0,39}", name) or name in self._factories or name == "web":
+        if not re.fullmatch(r"[a-z][a-z0-9_-]{0,39}", name) or name in self._descriptors or name == "web":
             raise ValueError("invalid or duplicate channel plugin")
         self._factories[name] = factory
         self._decoders[name] = decoder or getattr(factory, "normalize_event", None)
@@ -63,8 +76,9 @@ class ChannelRegistry:
     def unregister(self, name: str):
         if name in self._instances:
             raise ChannelError("deactivate the channel before unregistering it")
-        del self._factories[name]
-        del self._decoders[name]
+        self.background.pop(name, None)
+        self._factories.pop(name, None)
+        self._decoders.pop(name, None)
         del self._descriptors[name]
 
     def bind(self, name: str, instance):
@@ -109,6 +123,8 @@ class ChannelRegistry:
     def manifests(self, settings: Settings, *, installed: dict[str, dict] | None = None) -> list[dict]:
         items = []
         for name, describe in self._descriptors.items():
+            if name in self.background and name not in (installed or {}):
+                continue
             factory = describe()
             manifest = getattr(factory, "management", {})
             instance = self._instances.get(name)
@@ -117,6 +133,7 @@ class ChannelRegistry:
             is_installed = True if installed is None else (meta is not None)
             entry = {"id": name, "channel_id": name, "key": "activity:" + name,
                 "name": manifest.get("name", name), "kind": "activity",
+                "category": "activity", "plugin_type": "activity",
                 "page_id": name, "description": manifest.get("description", ""),
                 "installed": is_installed, "enabled": (enabled is True) and is_installed,
                 "connected": bool(instance and instance.connected and is_installed),
@@ -128,6 +145,9 @@ class ChannelRegistry:
                 "can_enable": is_installed, "can_disable": is_installed, "can_uninstall": is_installed}
             if meta is not None:
                 entry.update(meta)
+            if name in self.background:
+                entry["background"] = True
+                entry["status_message"] = factory.status_message(entry)
             items.append(entry)
         for channel, meta in (installed or {}).items():
             if channel not in self._descriptors:
@@ -147,6 +167,8 @@ class ChannelRegistry:
 
 
 def builtin_channels() -> ChannelRegistry:
+    from .learning_activity import LearningActivity
+
     def describe():
         from .qq_activity import QQActivity
         return QQActivity
@@ -161,4 +183,5 @@ def builtin_channels() -> ChannelRegistry:
 
     registry = ChannelRegistry()
     registry.register("qq", create, decoder=decode, describe=describe)
+    registry.register_background(LearningActivity)
     return registry

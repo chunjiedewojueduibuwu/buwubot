@@ -52,7 +52,6 @@ from .coordinator import (
 from .embedding import EmbeddingIndex, LocalEncoder
 from .forward_images import BATCH_SIZE, MAX_NOTE_CHARS, REQUEST_NOTE_CHARS, summarize_batch
 from .initiative import initiative_valid, owner_group_activity, owner_input, owner_target
-from .learning import LearningService, PluginLearningSource
 from .memory import InvalidMemoryOutput, MemoryProposal, ModelCorrectionsExhausted, ReviewRequired
 from .models import (
     INPUT_POLICY_VERSION,
@@ -150,6 +149,7 @@ class BotEngine:
                  skill_plugins=None, activity_plugins=None):
         self.store, self.coordinator = store, coordinator
         self.memory, self.media, self.stickers, self.tools = memory, media, stickers, tools
+        self.hooks = self.tools.capabilities.hooks
         self.skill_plugins = skill_plugins
         self.activity_plugins = activity_plugins
         self.coordinator.draft_fingerprint = self.draft_fingerprint
@@ -176,7 +176,7 @@ class BotEngine:
         self.qq = self.channels.instance("qq")
         self.models = None
         self.index = None
-        self.learning = None
+        self.background_activities = {}
         self._tool_phases = {}
         self._unpausable_tool_phases = set()
         self._image_download_lanes: dict[str, ImageDownloadLane] = {}
@@ -226,7 +226,7 @@ class BotEngine:
             self._qq_tool_bound = False
 
     def _tool_allowed(self, name, key):
-        return (self.tools.can_deliver(name, key)
+        return (self.tools.model_visible(name) and self.tools.can_deliver(name, key)
                 and (name != "qq_operation" or ConversationRef.from_key(key).channel_id == "qq"))
 
     def _chat_tools(self, key):
@@ -236,12 +236,12 @@ class BotEngine:
     def activity_installed(self, channel_id: str) -> bool:
         if self.activity_plugins is None:
             return channel_id == "qq" and self._injected_qq
-        return channel_id in self.channels.names and self.activity_plugins.is_installed(channel_id)
+        return channel_id in self.channels.activity_names and self.activity_plugins.is_installed(channel_id)
 
     def activity_active(self, channel_id: str) -> bool:
         if not hasattr(self.activity_plugins, 'is_active'):
             return self.activity_installed(channel_id)
-        return channel_id in self.channels.names and self.activity_plugins.is_active(channel_id)
+        return channel_id in self.channels.activity_names and self.activity_plugins.is_active(channel_id)
 
     def runtime_allowed(self) -> bool:
         return (not self._stopping and not self.configuration_changed.is_set()
@@ -317,18 +317,26 @@ class BotEngine:
                 "embedding": emb,
                 "embedding_loaded": bool(emb["loaded"]),
                 "pending_jobs": self.store.pending_count(),
-                "learning": {"enabled": self.settings.learning_enabled,
-                             "active_item": self.learning.active_item if self.learning else None}}
+                **{name: service.status() for name, service in self.background_activities.items()
+                   if self.activity_active(name)}}
+
+    @property
+    def learning(self):
+        """Compatibility accessor for the v1 learning management API."""
+        return self.background_activities.get("learning")
 
     def learning_allowed(self) -> bool:
-        now = self.clock().timestamp()
-        return (self.allowed() and self.settings.learning_enabled
-                and self.tools.capabilities.resolve('learning.read') is not None
-                and now - self.store.get_state("last_spoke", 0) >= self.settings.inactive_after_seconds
-                and getattr(self.models, "status", "available") not in {"unavailable", "needs_attention"}
-                and not self._foreground_busy(now))
+        return self._activity_allowed("learning")
+
+    def _activity_allowed(self, name):
+        driver = self.channels.background.get(name)
+        return (driver is not None and self.activity_active(name)
+                and driver.ready(self.settings, self.tools.capabilities) and self._idle_allowed())
 
     def consolidation_allowed(self) -> bool:
+        return self._idle_allowed()
+
+    def _idle_allowed(self) -> bool:
         now = self.clock().timestamp()
         return (self.allowed()
                 and now - self.store.get_state('last_spoke', 0) >= self.settings.inactive_after_seconds
@@ -391,15 +399,15 @@ class BotEngine:
     async def _configure(self):
         # Stop users of the old clients before closing/replacing those clients.
         self.configuration_changed.set()
-        if self.learning:
-            self.learning.pause("配置更新")
+        for service in self.background_activities.values():
+            service.pause("配置更新")
         for worker in self._workers:
             worker.cancel()
         await asyncio.gather(*self._workers, return_exceptions=True)
         self._workers = []
-        if self.learning:
-            await self.learning.close()
-            self.learning = None
+        for service in self.background_activities.values():
+            await service.close()
+        self.background_activities.clear()
         if self._index_start:
             if self.index and isinstance(self.index.encoder, LocalEncoder):
                 self.index.encoder.close()
@@ -462,8 +470,9 @@ class BotEngine:
         await self.coordinator.commit(self.stickers.enforce_limits)
         self.index = EmbeddingIndex(self.store, self.settings, self.directory)
         self.memory.index = self.index
-        self.learning = LearningService(self.store, self.coordinator, self.memory, self.models,
-                                        PluginLearningSource(self.tools,media=self.media), allowed=self.learning_allowed)
+        for name, driver in self.channels.background.items():
+            if self.activity_active(name):
+                self.background_activities[name] = driver.create(self, lambda key=name: self._activity_allowed(key))
         if self.settings.embedding_provider != "none":
             self._index_start = asyncio.create_task(self.index.start())
         self._qq_error, self._qq_attention, self._qq_retry_at = None, False, 0
@@ -502,7 +511,8 @@ class BotEngine:
         self._workers.append(asyncio.create_task(self._worker(['memory']), name='bot-memory'))
         self._workers.append(asyncio.create_task(self._worker(['forward','forward-images']), name='bot-qq-read'))
         self._workers.append(asyncio.create_task(self._worker(['sticker']), name='bot-stickers'))
-        self._workers.append(asyncio.create_task(self._worker(['learning', 'consolidate', 'initiative']), name='bot-learning'))
+        idle_jobs = [*self.background_activities, 'consolidate', 'initiative']
+        self._workers.append(asyncio.create_task(self._worker(idle_jobs), name='bot-idle'))
 
     def enqueue_sticker_reviews(self):
         if (not self.settings.ready or not self.settings.self_id
@@ -597,6 +607,7 @@ class BotEngine:
             if not isinstance(text,str) or not text.strip() or len(text) > 6000:
                 raise ValueError('invalid initiative text')
             payload['segments'] = [{'type':'text','data':{'text':text.strip()}}]
+            await self._finalize_reply(payload['group_id'], [payload['segments']])
             payload['persona_hash'] = stamp
             self.queue.payload(job['id'],payload)
         await self.coordinator.send(job['id'],payload['segments'],now=self.clock().timestamp())
@@ -618,8 +629,8 @@ class BotEngine:
     async def close(self):
         self._stopping = True
         self._qq_verified_adapter = None
-        if self.learning:
-            self.learning.pause("运行停止")
+        for service in self.background_activities.values():
+            service.pause("运行停止")
         if self.index and isinstance(self.index.encoder, LocalEncoder):
             self.index.encoder.close()
         tasks = [*self._tasks, *self._workers, *self._direct_command_tasks, self._reader]
@@ -632,8 +643,9 @@ class BotEngine:
             await asyncio.gather(self._index_start, return_exceptions=True)
         if self.index:
             await self.index.close()
-        if self.learning:
-            await self.learning.close()
+        for service in self.background_activities.values():
+            await service.close()
+        self.background_activities.clear()
         if self.models:
             await self.models.close()
         for name in self.channels.active_channels():
@@ -688,10 +700,11 @@ class BotEngine:
                 self.store.set_state("last_spoke", self.clock().timestamp())
                 self.pause_consolidation()
                 self.pause_tools()
-                if self.learning:
-                    self.learning.pause("收到呼叫或引用，恢复查看")
-            if self.learning:
-                self.learning.recommend(message)
+                for service in self.background_activities.values():
+                    service.pause("收到呼叫或引用，恢复查看")
+            for name, service in self.background_activities.items():
+                if self.activity_active(name):
+                    service.recommend(message)
             self._enqueue_forward(message)
             for position, part in enumerate(message.segments):
                 if part.get("type") == "image":
@@ -934,8 +947,9 @@ class BotEngine:
             priority=BACKGROUND_PRIORITY,source_time=message.time)
         if self.clock().timestamp() - message.time <= self.settings.history_reply_hours * 3600:
             self._schedule_chat([message], memory, forwarded=True)
-        if self.learning:
-            self.learning.recommend(message)
+        for name, service in self.background_activities.items():
+            if self.activity_active(name):
+                service.recommend(message)
         self.queue.finish(job['id'])
 
     def _forward_sources_ready(self, messages, memory, priority=CHAT_PRIORITY):
@@ -1240,9 +1254,9 @@ class BotEngine:
         now = self.clock().timestamp()
         active = now - self.store.get_state("last_spoke", 0) < self.settings.inactive_after_seconds
         interval = self.settings.active_poll_seconds if active else self.settings.sleeping_poll_seconds
-        if (not active and self.settings.learning_extend_sleep and self.learning
-                and self.learning.active_item):
-            interval = max(interval, self.settings.learning_sleep_max_seconds)
+        if not active:
+            for service in self.background_activities.values():
+                interval = max(interval, service.sleep_interval(self.settings))
         if not self._force_scan and now - self._last_scan < interval:
             return
         self._force_scan = False
@@ -1661,11 +1675,15 @@ class BotEngine:
                 self.queue.defer(jid, "目标会话暂不可用，等待恢复", now=self.clock().timestamp(),
                                  retry_after=300, count_failure=False)
             return
-        if job["kind"] == "learning":
-            await self.learning.step(payload["item_id"], job_id=jid)
+        if job["kind"] in self.channels.background:
+            service = self.background_activities.get(job["kind"])
+            if not service or not self._activity_allowed(job["kind"]):
+                raise WorkPaused("活动或所需能力暂不可用，保留进度")
+            await service.process(job)
             return
-        if self.learning and job["kind"] != "context":
-            self.learning.pause("先处理聊天与后台记忆")
+        if job["kind"] != "context":
+            for service in self.background_activities.values():
+                service.pause("先处理聊天与后台记忆")
         if not self.settings.allows_conversation(key):
             self.queue.defer(jid, "任务属于未启用的会话，请核对配置", now=self.clock().timestamp(),
                              needs_attention=True)
@@ -1682,9 +1700,11 @@ class BotEngine:
                 feedback = ({"validation_feedback": payload["planning_feedback"]}
                             if payload.get("planning_feedback") else {})
                 mood_enabled = memory.schema_version() == 2
+                incoming = [message_context(raw) for raw in payload["messages"]]
+                enrichment = await self._enrich_inbound(key, incoming)
                 result = await self.models.call("planning", [
                     {"role": "system", "content": PLAN_PROMPT + (MOOD_SIGNAL_PROMPT if mood_enabled else '')},
-                    {"role": "user", "content": json.dumps({"messages": [message_context(raw) for raw in payload["messages"]],
+                    {"role": "user", "content": json.dumps({"messages": incoming, **enrichment,
                      "now": self.clock().isoformat(), "persona": self.settings.persona,
                      "recent_chat":recent_chat, "recent_batches":recent_batches, **feedback,
                      "current_mood":memory.mood.view(now=self.clock().timestamp()) if mood_enabled else None,
@@ -1759,6 +1779,27 @@ class BotEngine:
         elif job["kind"] == "tool":
             await self._tool_job(job)
 
+    async def _enrich_inbound(self, key, messages):
+        # Run on the asynchronous model path, outside synchronous archive transactions.
+        if not messages:
+            return {}
+        results = await self.hooks.run("inbound.enrich", {"group_id": key, "messages": messages})
+        return {"inbound_enrichments": results} if results else {}
+
+    async def _finalize_reply(self, key, batches):
+        """Only validated text can change. Routing, files and receipts stay core-owned."""
+        parts = [part["data"] for batch in batches for part in batch if part["type"] == "text"]
+        length = sum(len(part["text"]) for part in parts)
+        for part in parts:
+            event = {"group_id": key, "text": part["text"]}
+            for result in await self.hooks.run("reply.finalize", event):
+                text = result.get("text")
+                if not isinstance(text, str) or not text.strip():
+                    continue
+                size = length - len(part["text"]) + len(text.strip())
+                if size <= 6000:
+                    part["text"], length = text.strip(), size
+
     async def _build_reply_context(self, memory, stickers, *, targets=(), quoted=(), query=None,
                                    owner_id=None, latency_budget=12, selected_ids=None):
         targets = [message_context(item) for item in targets]
@@ -1785,7 +1826,11 @@ class BotEngine:
             user_ids.update(item["addressing"]["mentioned_user_ids"])
         now = self.clock()
         group_id = memory.settings.group_id
+        enrichment = await self._enrich_inbound(group_id, targets)
+        additions = await self.hooks.run("reply.context", {
+            "group_id": group_id, "targets": targets, "quoted_messages": quotes, **enrichment})
         optional = {key: value for key, value in {
+            **enrichment, "plugin_context": additions,
             "later_chat": later, "member_names": memory.archive.preferred_names(group_id, user_ids),
             "active_expression_habits": habits,
             "persona_growth": memory.growth_context(now=now.timestamp(), include_core=False),
@@ -2013,6 +2058,7 @@ class BotEngine:
             except (ValueError, TypeError) as exc:
                 remember_rejection(validation_detail(exc))
                 raise
+            await self._finalize_reply(memory.settings.group_id, batches)
             segments = batches[0] if batches else []
             if len(batches)>1 or already_sent:
                 payload['response_batches'] = batches
@@ -2315,6 +2361,7 @@ class BotEngine:
                 attachments = []
             batches = _physical_batches([[{"type": "text", "data": {"text": text.strip()}},
                                           *attachments]])
+            await self._finalize_reply(key, batches)
             payload["segments"] = batches[0]
             if len(batches) > 1:
                 payload["response_batches"] = batches
@@ -2940,8 +2987,9 @@ class BotEngine:
                 for phase, key in tuple(self._tool_phases.items()):
                     if not self.channel_allowed(key):
                         phase.cancel()
-                if self.learning and (self.learning.active_item or self.learning.selecting) and not self.learning_allowed():
-                    self.learning.pause("运行暂停或更高优先级任务")
+                for name, service in self.background_activities.items():
+                    if service.busy and not self._activity_allowed(name):
+                        service.pause("运行暂停或更高优先级任务")
                 # New background work waits at the next checkpoint instead of
                 # discarding an in-flight model result. Direct calls cancel in ingest().
                 if self._consolidation_phase and not self.allowed():
@@ -2976,7 +3024,8 @@ class BotEngine:
                         await self.coordinator.commit(lambda:self.memory.purge_deleted(
                             now=self.clock().timestamp()),background=True)
                         self.memory.cleanup(now=self.clock().timestamp())
-                        self.learning.cleanup(now=self.clock().timestamp())
+                        for service in self.background_activities.values():
+                            service.cleanup(now=self.clock().timestamp())
                         self.media.cleanup(now=self.clock().timestamp(),retention_days=self.settings.retention_days)
                         await asyncio.to_thread(self.store.backup, self.directory / "backups")
                         await asyncio.to_thread(self.store.compact_if_needed)
@@ -3096,8 +3145,8 @@ class BotEngine:
                 permitted=[]
             else:
                 permitted=list(kinds) if self.allowed() else []
-                if "learning" in permitted and not self.learning_allowed():
-                    permitted = [kind for kind in permitted if kind != "learning"]
+                permitted = [kind for kind in permitted if kind not in self.channels.background
+                             or (kind in self.background_activities and self._activity_allowed(kind))]
                 if 'consolidate' in permitted and not self.consolidation_allowed():
                     permitted = [kind for kind in permitted if kind != 'consolidate']
                 if 'initiative' in permitted and not self.owner_initiative_allowed():
@@ -3111,15 +3160,17 @@ class BotEngine:
                 if job and fresh_turns:
                     fresh_streak = 0 if job['replay'] else min(fresh_streak + 1, fresh_turns)
             if not job:
-                if 'learning' in permitted:
+                for kind in permitted:
+                    if kind not in self.background_activities:
+                        continue
                     try:
-                        await self.learning.plan_next()
+                        await self.background_activities[kind].plan_next()
                     except WorkPaused:
                         pass
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:  # noqa: BLE001 -- selection has a durable five-minute backoff
-                        self.store.event("learning", "资料选择等待恢复", {"error_type":type(exc).__name__})
+                        self.store.event(kind, "活动计划等待恢复", {"error_type":type(exc).__name__})
                 try:
                     async with asyncio.timeout(0.5):
                         await changed.wait()

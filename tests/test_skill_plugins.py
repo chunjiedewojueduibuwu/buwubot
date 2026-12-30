@@ -8,7 +8,7 @@ import pytest
 
 from buwubot.config import Settings
 from buwubot.coordinator import Coordinator
-from buwubot.skill_plugins import ActivityManifest, Manifest, SkillPlugins
+from buwubot.skill_plugins import ActivityManifest, Manifest, PluginRef, SkillPlugins
 from buwubot.store import Conflict, Store
 from buwubot.tools import ToolRegistry
 
@@ -36,6 +36,12 @@ def package(script=SCRIPT, **changes):
 
 
 @pytest.mark.parametrize('changes', [
+    {'kind': 'tool', 'plugin_type': 'capability'},
+    {'kind': 'skill', 'hooks': {'inbound.enrich': 'intercept'}},
+    {'kind': 'capability', 'hooks': {'unknown': 'bad'}},
+    {'kind': 'capability', 'hooks': {'reply.context': '../bad'}},
+    {'kind': 'capability', 'requires': [{'kind': 'tool', 'id': 'sample'}]},
+    {'requires': [{'kind': 'tool', 'id': 'demo'}, {'kind': 'skill', 'id': 'demo'}]},
     {'requires': [{'kind': 'skill', 'id': 'sample'}]},
     {'optional_requires': [{'kind': 'activity', 'id': 'bad/id'}]},
     {'requires': [{'kind': 'skill', 'id': 'demo', 'version': '>>broken'}]},
@@ -66,6 +72,21 @@ def test_legacy_manifests_and_unconstrained_versions():
     with pytest.raises(ValueError):
         ActivityManifest.model_validate(activity.model_dump() | {
             'optional_requires': [{'kind': 'activity', 'id': 'chat'}]})
+
+
+@pytest.mark.parametrize(('fields', 'expected'), [
+    ({}, 'tool'), ({'kind': 'skill'}, 'tool'), ({'kind': 'tool'}, 'tool'),
+    ({'kind': 'capability'}, 'capability'), ({'plugin_type': 'capability'}, 'capability'),
+    ({'kind': 'skill', 'category': 'capability'}, 'capability'),
+])
+def test_v1_package_types_share_legacy_keys(fields, expected):
+    with zipfile.ZipFile(io.BytesIO(package(**fields))) as archive:
+        manifest = Manifest.model_validate_json(archive.read('plugin.json'))
+    assert manifest.plugin_type == expected
+    assert Manifest.model_validate_json(manifest.model_dump_json()) == manifest
+    for alias in ('skill', 'tool', 'capability'):
+        assert PluginRef(kind=alias, id='sample').key == manifest.key == 'skill:sample'
+    assert PluginRef(kind='activity', id='sample').key == 'activity:sample'
 
 
 def setup(tmp_path):

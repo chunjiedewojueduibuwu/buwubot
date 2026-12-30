@@ -1,4 +1,5 @@
 import asyncio
+import json
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -257,6 +258,37 @@ def build(tmp_path, clock):
     return store, engine, qq, models
 
 
+async def test_chat_hooks_enrich_context_and_finalize_only_valid_text(tmp_path):
+    now = datetime(2026, 10, 21, 10, tzinfo=ZoneInfo("Asia/Shanghai"))
+    store, engine, _, models = build(tmp_path, lambda: now)
+    captured = []
+    original = models.call
+
+    async def call(role, payload, **kwargs):
+        if role == "chat":
+            captured.append(json.loads(payload[-1]["content"][0]["text"]))
+        return await original(role, payload, **kwargs)
+
+    models.call = call
+    engine.hooks.register("inbound.enrich", lambda e: {"seen": e["messages"][0]["text"]}, owner="in")
+    engine.hooks.register("reply.context", lambda e: {"hint": e["inbound_enrichments"][0]["seen"]}, owner="ctx")
+    engine.hooks.register("reply.finalize", lambda e: {"text": e["text"] + "!"}, owner="out")
+    engine.hooks.register("reply.finalize", lambda _: {"text": "x" * 6001}, owner="oversized")
+    try:
+        with store.transaction():
+            engine.submit_local("hello")
+        job = engine.queue.claim(now.timestamp(), kinds=["reply"])
+        await engine.process(job)
+        context, = captured
+        assert context["inbound_enrichments"] == [{"seen": "hello"}]
+        assert context["plugin_context"] == [{"hint": "hello"}]
+        assert engine.queue.get(job["id"])["payload"]["segments"] == [
+            {"type": "text", "data": {"text": "你好呀!"}}]
+    finally:
+        await engine.close()
+        store.close()
+
+
 @pytest.mark.parametrize("disabled", [False, True])
 async def test_offline_uncertain_send_does_not_block_idle_work_after_restart(tmp_path, disabled):
     now = datetime(2026, 10, 21, 10, tzinfo=ZoneInfo("Asia/Shanghai"))
@@ -279,7 +311,9 @@ async def test_offline_uncertain_send_does_not_block_idle_work_after_restart(tmp
         engine.settings.learning_enabled = True
         engine.tools.handlers["video_read"] = AsyncMock()
         await engine.coordinator.recover()
-        assert engine.learning_allowed() and engine.consolidation_allowed()
+        assert not engine.learning_allowed() and engine.consolidation_allowed()
+        engine.activity_plugins = SimpleNamespace(is_active=lambda name: name in {"learning", "qq"})
+        assert engine.learning_allowed()
         assert store.rows("SELECT status FROM outgoing WHERE job_id=?", (jid,))[0][0] == "uncertain"
         assert engine.queue.get(jid)["state"] == "running"
 
@@ -897,7 +931,8 @@ async def test_learning_yields_to_owner_call_and_resumes_only_when_idle(tmp_path
         engine.tools.register(name,provider,description='fixture',input_schema={'type':'object'})
     models=LearningModels();models.release=asyncio.Event()
     service=LearningService(store,engine.coordinator,engine.memory,models,SourceFixture(),allowed=engine.learning_allowed)
-    engine.learning=service
+    engine.activity_plugins = SimpleNamespace(is_active=lambda name: name in {"learning", "qq"})
+    engine.background_activities["learning"] = service
     item=service.enqueue(URL)
     try:
         task=asyncio.create_task(service.step(item))
@@ -1165,7 +1200,8 @@ async def test_reconfigure_stops_old_workers_before_closing_clients_and_resizes_
     assert command.cancelled() and not engine._direct_command_tasks
     assert len(engine._workers) == 10
     assert any(task.get_name() == 'bot-gateway-recovery' for task in engine._workers)
-    assert sum(task.get_name()=="bot-learning" for task in engine._workers)==1
+    assert sum(task.get_name()=="bot-idle" for task in engine._workers)==1
+    assert engine.learning is None and "learning" not in engine.status()
     assert not engine.configuration_changed.is_set()
     assert 'qq_operation' not in engine.tools.handlers
     assert all(t['name'] != 'qq_operation' for t in engine.tools.definitions())

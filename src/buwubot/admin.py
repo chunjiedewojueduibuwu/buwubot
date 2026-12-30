@@ -319,7 +319,7 @@ def register_admin(app: FastAPI):
         state = request.app.state
         registry = (state.bot or state.coordinator).channels
         installed = await skill_change(state, lambda: state.activity_plugins.install(
-            bytes(content), known_channels=registry.names))
+            bytes(content), known_channels=registry.activity_names))
         if state.bot:
             state.bot.configuration_changed.set()
         return installed
@@ -369,25 +369,39 @@ def register_admin(app: FastAPI):
         state = request.app.state
         registry = (state.bot or state.coordinator).channels
         plugin_id = state.activity_plugins.resolve_channel(plugin_id)
-        if plugin_id not in registry.names:
+        if (plugin_id not in registry.activity_names or
+                plugin_id in registry.background and not state.activity_plugins.is_installed(plugin_id)):
             raise HTTPException(404, "活动范围插件不存在")
         if not set(body.changes) <= registry.configuration_fields(plugin_id):
             raise HTTPException(422, "只能修改此活动范围声明的设置，不能修改本体设置")
         return await patch_config(request, body)
 
-    def learning_service(state):
-        if not state.bot or not state.bot.learning:
-            raise HTTPException(503, "学习服务尚未启动")
-        return state.bot.learning
+    async def learning_service(state):
+        if not state.activity_plugins.is_active("learning"):
+            raise HTTPException(409, "请先安装并启用自主学习活动插件")
+        if state.bot:
+            try:
+                async with asyncio.timeout(5):
+                    await state.bot._wait_for_configuration()
+            except TimeoutError:
+                raise HTTPException(503, "学习配置正在应用，请稍后重试") from None
+            if state.bot.learning and state.activity_plugins.is_active("learning"):
+                return state.bot.learning
+        raise HTTPException(503, "学习服务尚未启动")
 
     @app.get("/api/learning")
-    def learning_status(request: Request):
-        return learning_service(request.app.state).listing()
+    async def learning_status(request: Request):
+        state = request.app.state
+        if not state.bot or not state.activity_plugins.is_active("learning"):
+            return {"active": False, "items": [], "notes": [], "recommendations": [],
+                    "active_item": None, "status": "inactive"}
+        service = await learning_service(state)
+        return service.listing() | service.status()
 
     @app.post("/api/learning")
     async def learning_add(request: Request, body: LearningAdd):
         state = request.app.state
-        service = learning_service(state)
+        service = await learning_service(state)
         def add():
             try:
                 return service.get(service.enqueue(body.url, body.part))
@@ -398,7 +412,7 @@ def register_admin(app: FastAPI):
     @app.post("/api/learning/{item_id}/{action}")
     async def learning_control(item_id: str, action: str, request: Request):
         state = request.app.state
-        service = learning_service(state)
+        service = await learning_service(state)
         def change():
             try:
                 return service.control(item_id, action)

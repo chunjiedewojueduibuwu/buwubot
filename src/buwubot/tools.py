@@ -8,8 +8,9 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
-from .capabilities import LEGACY_DELIVERY, CapabilityRegistry, tool_destination
+from .capabilities import CapabilityRegistry, tool_destination
 from .conversations import ConversationRef
+from .plugin_compat import LEGACY_DELIVERY
 
 
 class ToolResult(BaseModel):
@@ -47,12 +48,13 @@ class ToolRegistry:
         self.channels = None
         self.capabilities = CapabilityRegistry(self)
         self._registered = {}
+        self._internal: set[str] = set()
         self._timeouts = {}
         self._interruptible = {}
 
     def register(self, name: str, handler, *, description: str, input_schema: dict,
                  continuation=False, timeout: int = 30, interruptible: bool = True,
-                 required_delivery: Literal['images', 'videos'] | None = None):
+                 required_delivery: Literal['images', 'videos'] | None = None, internal: bool = False):
         if (not re.fullmatch(r'[a-z][a-z0-9_]{0,63}', name) or
                 name in self._registered or name in self.handlers):
             raise ValueError('invalid or duplicate tool name')
@@ -69,6 +71,8 @@ class ToolRegistry:
             self._registered[name][0]['required_delivery'] = delivery
         self._timeouts[name] = timeout
         self._interruptible[name] = interruptible
+        if internal:
+            self._internal.add(name)
         self.enable(name)
 
     def disable(self, name: str):
@@ -81,6 +85,7 @@ class ToolRegistry:
 
     def unregister(self, name: str):
         self.disable(name)
+        self._internal.discard(name)
         del self._registered[name]
         self._timeouts.pop(name, None)
         self._interruptible.pop(name, None)
@@ -88,7 +93,10 @@ class ToolRegistry:
     def definitions(self, *, enabled_only=False) -> list[dict]:
         return [deepcopy(spec) | {'enabled': name in self.handlers}
                 for name, (spec, _) in tuple(self._registered.items())
-                if not enabled_only or name in self.handlers]
+                if self.model_visible(name) and (not enabled_only or name in self.handlers)]
+
+    def model_visible(self, name: str) -> bool:
+        return name not in self._internal
 
     def continues(self, name):
         return bool(name in self._registered and self._registered[name][0]['continuation'])

@@ -125,7 +125,7 @@ let fetch = async url => response(url === "/api/config" ?
   assert.ok(control("开始聊天") && control("运行心跳") && control("记忆检索"));
   for (const [view, expected] of [["config", "模型连接"], ["persona", "当前人格"],
       ["runtime", "每日作息"], ["memory-settings", "关联检索与保留"], ["retrieval","语义检索"],
-      ["plugins", "暂无技能插件，本地聊天可独立使用。"], ["activities", "暂无活动插件，安装后可在侧栏管理会话。"]]) {
+      ["plugins", "暂无工具或能力插件，本地聊天可独立使用。"], ["activities", "暂无活动插件，安装后可在侧栏管理活动。"]]) {
     page = view;
     await refresh({viewOnly:true});
     assert.ok(visibleLabels().includes(expected), view);
@@ -192,6 +192,15 @@ let fetch = async url => response(url === "/api/config" ?
   const enable = [...pluginCard(skill).descendants()].find(n => n.children.includes("启用"));
   await enable.click({currentTarget:enable});
   assert.deepEqual(writes, [["/api/skill-plugins/demo/enabled", {revision:4, enabled:true}]]);
+  const capability = {...skill, id:"sense", kind:"capability", hooks:{"reply.context":"context"}};
+  const capToggle = [...pluginCard(capability).descendants()].find(n => n.children.includes("启用"));
+  await capToggle.click({currentTarget:capToggle});
+  assert.equal(writes[1][0], "/api/skill-plugins/sense/enabled");
+  page = "plugins";
+  fetch = async () => response({items:[skill, capability]});
+  await refresh({viewOnly:true});
+  assert.ok(visibleLabels().includes("工具插件") && visibleLabels().includes("能力插件"));
+  assert.ok(visibleLabels().includes("reply.context"));
 
   page = "chat";
   const transcript = [];
@@ -293,9 +302,41 @@ let fetch = async url => response(url === "/api/config" ?
     revision:1, changes:{demo_interval:45}, confirm_evictions:false, eviction_preview:null
   }]]);
   assert.equal(dirty, false);
+  const learning = {...activity, id:"learning", page_id:"learning", installed:true, name:"自主学习",
+    background:true, status_message:"等待学习来源", enabled_setting:"learning_enabled", enabled:false,
+    settings_sections:[{title:"学习安排", fields:[
+      {key:"learning_enabled", type:"checkbox", label:"启用自主学习"},
+      {key:"learning_sources", type:"textarea", label:"资料地址"},
+      {key:"learning_segment_seconds", type:"number", label:"每段时长", bounds:[10,300]}
+    ]}]};
+  Object.assign(config.settings, {learning_sources:[], learning_segment_seconds:60, learning_enabled:false});
+  fetch = async (url, options) => {
+    if (url === "/api/plugins") return response({items:[learning]});
+    if (options?.method === "PATCH") {
+      changes.push([url,JSON.parse(options.body)]);
+      return response(config);
+    }
+    return initialFetch(url);
+  };
+  await loadActivityNavigation(true);
+  page = "activity-learning";
+  await refresh({viewOnly:true});
+  assert.ok(visibleLabels().includes("等待学习来源") && !visibleLabels().includes("未连接"));
+  const learningForm = nodesInView().find(n => n.id === "page-form");
+  assert.equal(learningForm.elements.learning_segment_seconds.max, 300);
+  learningForm.elements.learning_enabled.checked = true;
+  learningForm.elements.learning_sources.value = "https://example.org/a,b\nhttps://example.org/c";
+  learningForm.input();
+  learningForm.submit({preventDefault(){}, submitter:$("#header-extra").children[0]});
+  await tick();
+  assert.deepEqual(changes.at(-1), ["/api/plugins/learning/settings", {
+    revision:1, changes:{learning_enabled:true,learning_sources:["https://example.org/a,b","https://example.org/c"]},
+    confirm_evictions:false, eviction_preview:null
+  }]);
   fetch = initialFetch;
   await loadActivityNavigation(true);
   assert.ok(!Object.hasOwn(pages, "activity-demo"));
+  assert.ok(!Object.hasOwn(pages, "activity-learning"));
   assert.equal($("#activity-nav").children.length, 0);
   page = "records";
   const urls = [];

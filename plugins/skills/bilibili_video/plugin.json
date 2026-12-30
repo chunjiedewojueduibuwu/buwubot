@@ -1,5 +1,7 @@
 {
   "format_version": 1,
+  "kind": "skill",
+  "plugin_type": "tool",
   "id": "bilibili_video",
   "name": "B站视频读取",
   "version": "1.2.2",

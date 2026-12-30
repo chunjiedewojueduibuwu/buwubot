@@ -411,10 +411,11 @@ async def test_manual_learning_with_read_only_capability_and_legacy_package(tmp_
     from zoneinfo import ZoneInfo
 
     from test_engine import build
+    from test_plugin_catalog import activity
     from test_skill_plugins import package
 
     from buwubot.learning import PluginLearningSource
-    from buwubot.skill_plugins import SkillPlugins
+    from buwubot.skill_plugins import ActivityPlugins, SkillPlugins
 
     now = datetime(2026, 10, 21, 10, tzinfo=ZoneInfo('Asia/Shanghai'))
     store, engine, _, _ = build(tmp_path, lambda: now)
@@ -430,8 +431,12 @@ async def test_manual_learning_with_read_only_capability_and_legacy_package(tmp_
     if legacy:
         tools.append(spec | {'name': 'video_discover'})
     else:
+        changes['kind'] = 'capability'
         changes['provides'] = [{'name': 'learning.read', 'handler': name}]
-    segment = await SourceFixture().read_segment(URL, 1, 0, 60)
+    url = URL if legacy else 'https://example.org/lessons/intro'
+    segment = await SourceFixture().read_segment(url, 1, 0, 60)
+    if not legacy:
+        segment.video_id = 'lesson-1'
     script = f"""import json, sys
 request = json.load(sys.stdin)
 data = {{'candidates': []}} if request['tool'] == 'video_discover' else {{'segment': {segment.model_dump()!r}}}
@@ -445,17 +450,29 @@ print(json.dumps({{'state': 'succeeded', 'data': data}}))
         await engine.coordinator.commit(lambda: skills.install(data))
         assert not engine.learning_allowed()
         await engine.coordinator.commit(lambda: skills.set_enabled(pid, True, expected_revision=1))
+        assert not engine.learning_allowed()
+        activities = engine.activity_plugins = ActivityPlugins(store, tmp_path / 'activities')
+        data = activity(id='learning', channel_id='learning', name='自主学习')
+        installed = await engine.coordinator.commit(lambda: activities.install(
+            data, known_channels=engine.channels.activity_names))
+        assert installed['active']  # The saved v1 learning_enabled intent survives installation.
         assert engine.learning_allowed()
         assert engine.tools.capabilities.resolve('learning.read') == name
         assert engine.tools.capabilities.resolve('learning.discover') == ('video_discover' if legacy else None)
         assert await source.discover() == []
-        item = service.enqueue(URL)
+        item = service.enqueue(url)
         await service.step(item)
         assert service.get(item)['cursor_seconds'] == 60
         await engine.coordinator.commit(lambda: skills.set_enabled(pid, False, expected_revision=2))
         assert not engine.learning_allowed()
         with pytest.raises(WorkPaused):
-            await source.read_segment(URL, 1, 0, 60)
+            await source.read_segment(url, 1, 0, 60)
+        assert service.status()['status'] == 'waiting_for_source'
+        await engine.coordinator.commit(lambda: skills.set_enabled(pid, True, expected_revision=3))
+        assert engine.learning_allowed()
+        await engine.coordinator.commit(lambda: activities.uninstall('learning', expected_revision=1))
+        assert not engine.learning_allowed() and store.settings()[0].learning_enabled
+        assert service.get(item)['cursor_seconds'] == 60
     finally:
         await service.close()
         await engine.close()

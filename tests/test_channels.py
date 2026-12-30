@@ -252,7 +252,7 @@ def test_activity_manifests_come_from_registered_plugins_without_constructing_th
     first=registry.manifests(cfg)
     assert not calls
     assert first==[{"id":"fixture","channel_id":"fixture","key":"activity:fixture",
-        "name":"测试活动范围","kind":"activity","page_id":"fixture",
+        "name":"测试活动范围","kind":"activity","page_id":"fixture","plugin_type":"activity","category":"activity",
         "description":"测试独立设置页。","installed":True,"enabled":False,"connected":False,
         "capabilities":["text"],"settings_sections":[],"enabled_setting":"qq_enabled",
         "active":False,"requires":[],"optional_requires":[],"provides":[],"optional_capabilities":[],

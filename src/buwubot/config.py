@@ -212,13 +212,8 @@ class Settings(BaseModel):
     @field_validator("learning_sources")
     @classmethod
     def valid_learning_sources(cls, values: list[str]) -> list[str]:
-        result = []
-        for value in values:
-            match = re.fullmatch(r"https://(?:www\.)?bilibili\.com/video/(BV[a-zA-Z0-9]{10})/?", value.strip())
-            if not match:
-                raise ValueError("学习来源需要公开 BV 视频地址，分 P 请在队列中单独选择")
-            result.append(f"https://www.bilibili.com/video/{match[1]}/")
-        return list(dict.fromkeys(result))
+        from .learning_activity import learning_source
+        return list(dict.fromkeys(learning_source(value, settings=True)[0] for value in values))
 
     @field_validator("learning_topics")
     @classmethod

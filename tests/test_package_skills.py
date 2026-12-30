@@ -16,6 +16,7 @@ def test_bundled_skill_build_is_repeatable_and_excludes_local_files(tmp_path):
     spec.loader.exec_module(module)
     skills = module.package_skills(root, tmp_path)
     activities = module.package_activities(root, tmp_path)
+    capabilities = module.package_capabilities(root, tmp_path)
     expected_skill_ids = sorted(
         Manifest.model_validate_json((d / 'plugin.json').read_text(encoding='utf-8')).id
         for d in (root / 'plugins' / 'skills').iterdir()
@@ -30,11 +31,17 @@ def test_bundled_skill_build_is_repeatable_and_excludes_local_files(tmp_path):
     assert expected_activity_ids
     skill_ids = []
     activity_ids = []
-    before = {p.name: hashlib.sha256(p.read_bytes()).digest() for p in [*skills, *activities]}
+    before = {p: hashlib.sha256(p.read_bytes()).digest() for p in [*skills, *activities, *capabilities]}
+    for package in capabilities:
+        with ZipFile(package) as archive:
+            manifest = Manifest.model_validate_json(archive.read('plugin.json'))
+            assert manifest.plugin_type == 'capability'
+            assert set(archive.namelist()) == {*manifest.package_files, 'README.md'}
     for package in skills:
         with ZipFile(package) as archive:
             manifest = Manifest.model_validate_json(archive.read('plugin.json'))
             skill_ids.append(manifest.id)
+            assert manifest.plugin_type == 'tool'
             expected = {'plugin.json', manifest.entrypoint, 'README.md', *manifest.files}
             if manifest.id == 'bilibili_video':
                 assert 'asr_worker.py' in archive.namelist()
@@ -49,13 +56,17 @@ def test_bundled_skill_build_is_repeatable_and_excludes_local_files(tmp_path):
             manifest = ActivityManifest.model_validate_json(archive.read('plugin.json'))
             activity_ids.append(manifest.id)
             assert manifest.kind == 'activity'
+            if manifest.id == 'learning':
+                assert manifest.name == '自主学习' and not manifest.requires
+                assert [(c.name, c.version) for c in manifest.optional_capabilities] == [
+                    ('learning.read', 1), ('learning.discover', 1)]
             assert set(archive.namelist()) == {'plugin.json', 'README.md', *manifest.files}
-    assert sorted(activity_ids) == expected_activity_ids
+    assert 'learning' in activity_ids and sorted(activity_ids) == expected_activity_ids
     again = module.package_all(root, tmp_path)
-    assert before == {p.name: hashlib.sha256(p.read_bytes()).digest() for p in again}
+    assert before == {p: hashlib.sha256(p.read_bytes()).digest() for p in again}
 
 
-@pytest.mark.parametrize('kind', ['skills', 'activities'])
+@pytest.mark.parametrize('kind', ['skills', 'activities', 'capabilities'])
 def test_declarative_package_files(tmp_path, kind):
     root = Path(__file__).resolve().parents[1]
     spec = importlib.util.spec_from_file_location('package_skills', root / 'scripts/package_skills.py')
@@ -65,17 +76,21 @@ def test_declarative_package_files(tmp_path, kind):
     assert module.package_all(tmp_path, output) == []
     source = tmp_path / 'plugins' / kind / 'demo'
     (source / 'data').mkdir(parents=True)
-    sample = 'skills/dice' if kind == 'skills' else 'activities/qq'
+    sample = 'activities/qq' if kind == 'activities' else 'skills/dice'
     manifest = json.loads((root / 'plugins' / sample / 'plugin.json').read_text(encoding='utf-8'))
     manifest.update(id='demo', files=['data/help.txt'])
     names = ['README.md', 'data/help.txt']
-    if kind == 'skills':
+    if kind == 'capabilities':
+        manifest.update(kind='capability', plugin_type='capability', tools=[], commands=[],
+                        hooks={'reply.context': 'add_context'})
+    if kind != 'activities':
         manifest['entrypoint'] = 'custom.py'
         names.append('custom.py')
     (source / 'plugin.json').write_text(json.dumps(manifest), encoding='utf-8')
     for name in [*names, 'ignored.txt']:
         (source / name).write_text(name, encoding='utf-8')
     package, = module.package_all(tmp_path, output)
+    assert package.parent == output / kind
     with ZipFile(package) as archive:
         assert archive.namelist() == sorted([*names, 'plugin.json'])
     (source / 'data' / 'help.txt').unlink()

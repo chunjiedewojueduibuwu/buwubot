@@ -9,7 +9,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 def _package(root: Path, output: Path, kind: str) -> list[Path]:
     from buwubot.skill_plugins import ActivityManifest, Manifest, package_file
 
-    model = Manifest if kind == 'skills' else ActivityManifest
+    model = ActivityManifest if kind == 'activities' else Manifest
     directory = root / 'plugins' / kind
     if any(p.is_symlink() or p.is_junction() for p in (directory.parent, directory)):
         raise ValueError(f'linked plugin directory: {directory}')
@@ -25,6 +25,8 @@ def _package(root: Path, output: Path, kind: str) -> list[Path]:
         if path.stat().st_size > 65536:
             raise ValueError('oversized plugin manifest')
         manifest = model.model_validate_json(path.read_bytes())
+        if kind == 'capabilities' and manifest.plugin_type != 'capability':
+            raise ValueError('capability package must declare its plugin type')
         files = [*manifest.package_files, 'README.md']
         buffer = BytesIO()
         size = 0
@@ -54,8 +56,13 @@ def package_activities(root: Path, output: Path) -> list[Path]:
     return _package(root, output, 'activities')
 
 
+def package_capabilities(root: Path, output: Path) -> list[Path]:
+    return _package(root, output, 'capabilities')
+
+
 def package_all(root: Path, output: Path) -> list[Path]:
-    return [*package_skills(root, output), *package_activities(root, output)]
+    return [*package_skills(root, output), *package_activities(root, output),
+            *package_capabilities(root, output)]
 
 
 if __name__ == '__main__':

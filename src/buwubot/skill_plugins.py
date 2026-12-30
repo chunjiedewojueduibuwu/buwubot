@@ -24,11 +24,12 @@ from packaging.specifiers import SpecifierSet
 from packaging.version import InvalidVersion, Version
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .capabilities import LEGACY_QQ_CAPABILITIES, LEGACY_VIDEO, tool_destination
+from .capabilities import HookName, tool_destination
 from .channels import builtin_channels
 from .config import Settings
 from .coordinator import require_coordinator
 from .plugin_catalog import PluginCatalog
+from .plugin_compat import legacy_capabilities
 from .process_tree import contain_process
 from .store import Conflict
 from .tools import ToolRegistry, ToolResult
@@ -94,15 +95,23 @@ class SkillCommand(BaseModel):
         return self
 
 
+PluginKind = Literal['skill', 'tool', 'capability', 'activity']
+
+
+def plugin_key(kind: PluginKind, pid: str) -> str:
+    # Tools and capabilities share the v1 table, dependency namespace and route.
+    return ('activity:' if kind == 'activity' else 'skill:') + pid
+
+
 class PluginRef(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    kind: Literal['skill', 'activity']
+    kind: PluginKind
     id: str = Field(pattern=r'^[a-z][a-z0-9_-]{0,39}$')
     version: str = Field(default='', max_length=128)
 
     @property
     def key(self):
-        return f'{self.kind}:{self.id}'
+        return plugin_key(self.kind, self.id)
 
     @model_validator(mode='after')
     def check_reference(self):
@@ -152,6 +161,7 @@ def package_file(root: Path, name: str) -> Path:
 
 class PluginManifest(BaseModel):
     model_config = ConfigDict(extra='forbid')
+    plugin_type: Literal['activity', 'tool', 'capability']
     format_version: Literal[1]
     id: str = Field(pattern=r'^[a-z][a-z0-9_-]{0,39}$')
     name: str = Field(min_length=1,max_length=80)
@@ -165,7 +175,27 @@ class PluginManifest(BaseModel):
 
     @property
     def key(self):
-        return f'{self.kind}:{self.id}'
+        return plugin_key(self.kind, self.id)
+
+    @model_validator(mode='before')
+    @classmethod
+    def classify(cls, data):
+        if not isinstance(data, dict):
+            return data
+        data = dict(data)
+        kind = data.get('kind', 'skill')
+        category = data.pop('category', None)
+        declared = data.get('plugin_type', category or kind)
+        if declared == 'skill':
+            declared = 'tool'
+        if category and category != declared:
+            raise ValueError('conflicting plugin categories')
+        if 'kind' not in data and declared == 'activity':
+            data['kind'] = kind = 'activity'
+        if kind != declared and not (kind == 'skill' and declared in ('tool', 'capability')):
+            raise ValueError('inconsistent plugin kind and type')
+        data['plugin_type'] = declared
+        return data
 
     @property
     def package_files(self):
@@ -200,14 +230,21 @@ class PluginManifest(BaseModel):
 
 
 class Manifest(PluginManifest):
-    kind: Literal['skill'] = 'skill'
+    kind: Literal['skill', 'tool', 'capability'] = 'skill'
     entrypoint: str = Field(pattern=r'^[a-zA-Z_][a-zA-Z0-9_]*\.py$')
-    tools: list[SkillTool] = Field(min_length=1,max_length=16)
+    tools: list[SkillTool] = Field(default_factory=list, max_length=16)
+    hooks: dict[HookName, str] = Field(default_factory=dict)
     commands: list[SkillCommand] = Field(default_factory=list, max_length=8)
     settings: list[Setting] = Field(default_factory=list,max_length=32)
 
     @model_validator(mode='after')
     def check_names(self):
+        if self.hooks and self.plugin_type != 'capability':
+            raise ValueError('only capability plugins may subscribe to hooks')
+        if any(not re.fullmatch(r'[a-z][a-z0-9_]{0,63}', name) for name in self.hooks.values()):
+            raise ValueError('invalid hook handler')
+        if not self.tools and not self.hooks and not self.commands:
+            raise ValueError('plugin requires a tool, command or lifecycle hook')
         names = {tool.name for tool in self.tools}
         if any(cap.handler and cap.handler not in names for cap in self.provides):
             raise ValueError('capability handler must be a declared tool')
@@ -280,6 +317,9 @@ class InstalledPlugins:
                 channel_id=row['id'] if self.kind == 'activity' else None,
                 version='unknown', name=row['id'], description='插件清单损坏')
             return manifest, '已安装插件清单损坏，请检查数据库或重新安装'
+        if inferred := legacy_capabilities(manifest):
+            manifest.provides = [CapabilitySpec(name=name, handler=handler)
+                                 for name, handler in inferred.items()]
         return manifest, None
 
     def check_files(self, digest, manifest):
@@ -290,7 +330,8 @@ class InstalledPlugins:
                 if path.stat().st_size > 65536:
                     raise ValueError('oversized installed manifest')
                 original = self.manifest_type.model_validate_json(path.read_bytes())
-                if original.key != manifest.key or original.version != manifest.version:
+                if (original.key != manifest.key or original.version != manifest.version
+                        or original.plugin_type != manifest.plugin_type):
                     raise ValueError('installed manifest mismatch')
 
     @contextmanager
@@ -375,15 +416,6 @@ class SkillPlugins(InstalledPlugins):
                 'config TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 0,revision INTEGER NOT NULL DEFAULT 1)')
         self._register('skill', catalog)
 
-    def load_manifest(self, row):
-        manifest, error = super().load_manifest(row)
-        # Old Bilibili packages keep their original digest, config and revision.
-        if manifest.id == 'bilibili_video' and not manifest.provides:
-            names = {tool.name for tool in manifest.tools}
-            manifest.provides = [CapabilitySpec(name=cap, handler=name)
-                                 for cap, name in LEGACY_VIDEO.items() if name in names]
-        return manifest, error
-
     def _record(self,pid,expected_revision=None):
         rows = self.store.rows('SELECT * FROM skill_plugins WHERE id=?',(pid,))
         if not rows:
@@ -411,6 +443,7 @@ class SkillPlugins(InstalledPlugins):
         return [self._public(dict(row)) for row in self.store.rows('SELECT * FROM skill_plugins ORDER BY id')]
 
     def _detach(self,pid):
+        self.catalog.hooks.unregister(plugin_key('skill', pid))
         self._attached.pop(pid, None)
         for name in self._owned.pop(pid,[]):
             self.tools.unregister(name)
@@ -438,6 +471,7 @@ class SkillPlugins(InstalledPlugins):
                 reg_timeout = min(1800, max(30, tool.timeout * (3 if has_limit else 1)))
                 self.tools.register(tool.name,handler,description=tool.description,input_schema=tool.input,
                                     continuation=tool.continuation,timeout=reg_timeout,
+                                    internal=manifest.plugin_type == 'capability',
                                     interruptible=tool.interruptible, required_delivery=tool.required_delivery)
                 self._owned[row['id']].append(tool.name)
                 if not row['enabled']:
@@ -447,6 +481,10 @@ class SkillPlugins(InstalledPlugins):
                     (row['digest'], manifest, config, cmd)
                     for cmd in manifest.commands
                 ]
+            if row['enabled']:
+                for hook, name in manifest.hooks.items():
+                    handler = partial(self._run_hook, row['digest'], manifest, config, hook, name)
+                    self.catalog.hooks.register(hook, handler, owner=manifest.key)
             self._attached[row['id']] = stamp
         except (ValueError, TypeError, OSError, KeyError):
             self._detach(row['id'])
@@ -575,7 +613,7 @@ class SkillPlugins(InstalledPlugins):
                 raise ValueError('tool name belongs to the QQ channel')
             existing = {tool['name'] for tool in self.tools.definitions()}
             for node in self.catalog.nodes.values():
-                if node.manifest.kind == 'skill':
+                if node.manifest.plugin_type != 'activity':
                     existing.update(tool.name for tool in node.manifest.tools)
             if any(tool.name in existing for tool in manifest.tools):
                 raise ValueError('plugin tool name conflicts with an installed tool')
@@ -698,6 +736,12 @@ class SkillPlugins(InstalledPlugins):
                     if not self.store.rows('SELECT id FROM skill_plugins WHERE digest=?',(digest,)):
                         self._safe_remove(folder)
 
+    async def _run_hook(self, digest, manifest, config, hook, name, event):
+        request = {'protocol_version': 1, 'hook': hook, 'handler': name, 'arguments': event,
+                   'group_id': event.get('group_id'), 'config': config}
+        async with self._plugin_slot(manifest.id):
+            return await self._exec_process(digest, manifest, request)
+
     async def _run(self,digest,manifest,config,name,arguments):
         declaration = next(tool for tool in manifest.tools if tool.name == name)
         work = (self.directory / 'data' / manifest.id).resolve()
@@ -810,13 +854,6 @@ class SkillPlugins(InstalledPlugins):
 class ActivityPlugins(InstalledPlugins):
     manifest_type = ActivityManifest
 
-    def load_manifest(self, row):
-        manifest, error = super().load_manifest(row)
-        if (not error and manifest.id == manifest.channel_id == 'qq' and manifest.version == '1.0.0'
-                and 'provides' not in manifest.model_fields_set):
-            manifest.provides = [CapabilitySpec(name=name) for name in LEGACY_QQ_CAPABILITIES]
-        return manifest, error
-
     def __init__(self, store, directory: Path, *, catalog=None):
         self.store = store
         self.directory = Path(directory).resolve()
@@ -877,7 +914,7 @@ class ActivityPlugins(InstalledPlugins):
             channel = self.resolve_channel(row['id'])
             self.catalog.set_activity_enabled(db, row['id'], enabled)
             registry = self.catalog.channels or builtin_channels()
-            field = registry.enabled_setting(channel) if channel in registry.names else ''
+            field = registry.enabled_setting(channel) if channel in registry.activity_names else ''
             if field:
                 settings, revision = self.store.settings()
                 updated = Settings.model_validate(settings.storage() | {field: enabled})
@@ -892,8 +929,14 @@ class ActivityPlugins(InstalledPlugins):
                 raise ValueError('unsupported activity channel plugin')
             if self.is_installed(manifest.channel_id):
                 raise Conflict('activity channel already installed')
-            db.execute('INSERT INTO activity_plugins(id,manifest,digest) VALUES(?,?,?)',
-                       (manifest.id, manifest.model_dump_json(), digest))
+            registry = self.catalog.channels or builtin_channels()
+            # A legacy autonomous schedule can resume only after explicit installation.
+            enabled = False
+            if manifest.channel_id in registry.background and manifest.id == manifest.channel_id:
+                field = registry.enabled_setting(manifest.channel_id)
+                enabled = bool(field and getattr(self.store.settings()[0], field, False))
+            db.execute('INSERT INTO activity_plugins(id,manifest,digest,enabled) VALUES(?,?,?,?)',
+                       (manifest.id, manifest.model_dump_json(), digest, int(enabled)))
         return self._public(self._record(manifest.id))
 
     def uninstall(self, pid: str, *, expected_revision: int) -> dict:

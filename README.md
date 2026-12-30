@@ -9,10 +9,10 @@ BuwuBot 是一个运行在本机的 QQ AI 聊天与分层记忆框架。你可�
 - **QQ 聊天接入**：支持授权群聊与私聊、引用回复与引用链追溯、合并转发读取、多图分批理解、群内非定向话题延迟观察，以及默认关闭的主动私聊主号与作息暂停。
 - **分层记忆与情绪**：维护固定核心人设、可成长核心记忆、滚动动态上下文、近期与长期事实记忆，以及按角色保存的长期情绪感受和当前心情；基于 SQLite 保存关系图谱，支持按需启用本地或外部向量检索。
 - **持久任务与安全提交**：后台整理、事实版本核对、记忆关联与任务中断恢复均经持久化队列调度，实际发送与正式记忆写入统一由协调器串行提交。
-- **可扩展技能插件**：内置打包脚本提供公开搜索与网页正文读取（`web_search`）、B 站公开视频分段声画读取（`bilibili_video`），支持安装后在管理页按需启停与调参。
-- **本机 Web 管理页**：内置 `运行概览`、`人格`、`表情包`、`记忆`、`记忆检索`、`设置`、`运行记录`，以及 `技能插件` 和 `活动范围 → QQ 聊天` 页面，支持 `全部会话` 与单会话切换筛选。
+- **插件扩展**支持管理活动、工具和能力。活动可接入外部会话或发起自主任务，工具提供模型调用和直通指令，能力可增强聊天处理流程。
+- **本机 Web 管理页**提供运行概览、人格、表情包、记忆、记忆检索、设置、运行记录、工具与能力、活动插件等页面。安装活动后可从侧栏打开各自的设置页。
 
-角色成长完全通过外部记忆与核心条目演进实现，不会训练或修改模型权重。所有群聊与私聊消息、合并转发内容、网页正文和视频字幕均作为不可信外部材料处理，不能越权修改核心人设、密钥或系统设置。技能插件作为本机可执行代码运行，进程隔离仅用于故障边界，不构成安全沙箱，请只安装可信来源的插件包。
+角色成长完全通过外部记忆与核心条目演进实现，不会训练或修改模型权重。所有群聊与私聊消息、合并转发内容、网页正文和视频字幕均作为不可信外部材料处理，不能越权修改核心人设、密钥或系统设置。工具和能力插件作为本机可执行代码运行，进程隔离仅用于故障边界，不构成安全沙箱，请只安装可信来源的插件包。
 
 ## 运行环境与外部准备
 
@@ -103,17 +103,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Manage-BuwuBot.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Manage-BuwuBot.ps1 -Action DisableAutostart -DataDir "C:\BuwuBotData\data"
 ```
 
-## 可选功能与技能插件
+## 可选功能与插件
 
-### 技能插件
+### 打包与安装
 
-在项目根目录执行打包脚本，生成内置技能安装包：
+在项目根目录执行打包脚本。
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\package_skills.py
 ```
 
-脚本将技能包写入 `dist/skills/`，活动包写入 `dist/activities/`。打开管理页 **插件**，选择相应类别上传安装（单包上限 8 MiB）。新安装的插件默认停用，核对设置后再手动启用。升级时，已安装的 QQ 活动会沿用原有的 `qq_enabled` 开关。
+在「活动插件」上传 `dist/activities/` 下的活动包，在「工具与能力」上传 `dist/skills/` 下的工具包或 `dist/capabilities/` 下的能力包。单包上限为 8 MiB。新安装的插件默认停用。若旧库保存了 `learning_enabled=true`，手动安装[自主学习](plugins/activities/learning/README.md)后会恢复该启用设置。未安装该活动时不会执行学习任务。已安装的 QQ 活动沿用原有的 `qq_enabled` 开关。
 
 - [搜索与网页读取](plugins/skills/web_search/README.md)：基于公开搜索 RSS 与静态网页提取，无需搜索密钥；不支持需要登录、验证码、动态渲染或 PDF 的页面。
 - [B 站视频读取](plugins/skills/bilibili_video/README.md)：需自行安装 FFmpeg 并确保 `ffmpeg` 和 `ffprobe` 位于服务运行环境的 `PATH` 中。插件按 1 fps 时序拼图截取画面交由辅助模型理解；如需同时转写音轨语音，须先执行独立语音环境准备脚本：
@@ -127,9 +127,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Prepare-VideoAudio
 
 ### 插件依赖与能力
 
-`format_version: 1` 的清单可选填以下字段，省略时均为空列表。
+`format_version: 1` 支持 `activity`（活动）、`tool`（工具）和 `capability`（能力）。可在清单中指定 `kind` 或 `plugin_type`。未声明类别的旧技能和 `kind: "skill"` 默认归为工具。管理接口返回 `category` 和 `plugin_type`。工具和能力共用 `/api/skill-plugins` 和 `skill:<id>` 标识，同一 ID 只能安装一份。
 
-- `requires` 声明必需插件。每项包含 `kind`（`skill` 或 `activity`）、插件 `id` 和可选的 PEP 440 版本条件 `version`（如 `>=1.2,<2`）。活动依赖按清单的 `id` 匹配，`channel_id` 用于路由会话。安装前请先安装依赖，启用前请先启用依赖。停用或移除时按相反顺序操作。
+- `requires` 声明必需插件。每项包含 `kind`、插件 `id` 和可选的 PEP 440 版本条件 `version`（如 `>=1.2,<2`）。`tool` 和 `capability` 要求类别匹配，旧引用 `skill` 兼容两种包。活动按清单的 `id` 匹配，`channel_id` 选择已注册的驱动。请先安装并启用依赖，停用或移除时按相反顺序操作。
 - `optional_requires` 使用同样的格式。缺少可选插件或版本不符时，插件仍可独立运行。
 - `provides` 和 `optional_capabilities` 按名称 `name` 与整数版本 `version`（默认 1）匹配。技能可用 `handler` 指定清单中已声明的工具。例如提供 `learning.read` v1 即可读取手动加入的资料，自动发现另需 `learning.discover` v1。
 - `files` 列出需要额外打包的文件。使用以插件目录为起点、用 `/` 分隔的相对路径，禁止上级目录和符号链接。打包脚本会自动加入 `plugin.json`、`README.md` 和技能的 `entrypoint`。
@@ -138,11 +138,23 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Prepare-VideoAudio
 
 若启动时依赖缺失或文件损坏，插件会保留启用设置并显示阻塞原因。修复文件后重启，或补装并启用缺失的依赖，即可恢复。
 
+### 能力插件的生命周期钩子
+
+能力清单可指定 `"hooks": {"inbound.enrich": "describe", "reply.context": "suggest", "reply.finalize": "polish"}`。只订阅钩子时可以省略 `tools`。能力包声明的处理器供程序调用，不列入模型工具。启用插件后自动订阅，停用、卸载或重新配置会撤销旧订阅。
+
+入口脚本从标准输入读取 JSON，按 `hook` 和 `handler` 分派。请求同时包含 `protocol_version`、`config`、`context` 和 `arguments`。每次返回一个最多 16 KiB 的 JSON 对象或 `null`。单次超时为 5 秒。异常或无效结果会被忽略。各订阅者获得独立的输入副本，可能因重试再次收到同一批消息。
+
+| 钩子 | 除 `group_id` 外的输入 | 结果用途 |
+| --- | --- | --- |
+| `inbound.enrich` | 规划或回复时的 `messages` | 作为 `inbound_enrichments` 加入模型输入 |
+| `reply.context` | `targets`、`quoted_messages` 和可选的 `inbound_enrichments` | 作为 `plugin_context` 补充资料 |
+| `reply.finalize` | 发送前的单段 `text` | 可返回 `{"text":"润色后的正文"}`，保留既有附件、目标和长度限制 |
+
 ### 语义向量检索与进阶记忆配置
 
 - **向量检索**：默认关闭（`none`），仅使用关键词（SQLite FTS5）与关系图谱召回。如需使用本地 CPU 模型，须先运行 `.\Install.cmd -LocalEmbedding` 安装可选依赖，再到 **`记忆检索`** 页面切换为 `本地轻量化模型` 并按需允许首次下载；也可在此页面填写外部向量 API 的地址、模型与密钥。
 - **记忆策略与情绪机制**：新库默认使用 Schema v1（近期 / 次要长期 / 重要长期，单指数衰减，已移除固定 `max_idle_days` 截断）；迁移至 Schema v2 后可按层切换双阶段衰减（快降与长尾），并在 **`记忆`** 页面查看单条指标与 **`当前心情`** 面板（由长期情绪感受、主动回忆及人工调整共同驱动）。**`记忆`** 页与 **`运行记录`**（聊天记录 / 成员资料）均支持 `全部会话` 筛选。详细公式与清理周期见[记忆曲线说明](docs/MEMORY_CURVES.md)。
-- **作息休眠与闲时学习**：`routine_enabled`（默认时间窗 `22:30` 至次日 `06:30`/`07:30`，按 `Asia/Shanghai` 计算）与 `learning_enabled` 均默认关闭，需要时可通过本机 `/api/config` 与 `/api/learning` 接口按需启用。
+- **作息与自主学习**默认关闭。作息设置保留在本体中，学习方向、资料地址、分段时长和休眠选项在「自主学习」页面管理。活动需有可用的 `learning.read` 来源才能执行队列，`/api/learning` 可查看队列、笔记和等待状态。
 
 ## 安全与数据保管
 

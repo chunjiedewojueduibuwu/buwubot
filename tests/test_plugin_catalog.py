@@ -1,5 +1,6 @@
 """Cross-kind lifecycle and live capability regression tests."""
 
+import asyncio
 import io
 import json
 from zipfile import ZipFile
@@ -9,6 +10,7 @@ from fastapi.testclient import TestClient
 from test_skill_plugins import package, setup
 
 from buwubot.app import create_app
+from buwubot.capabilities import HookRegistry
 from buwubot.config import WEB_CHAT
 from buwubot.skill_plugins import ActivityPlugins
 from buwubot.store import Store
@@ -60,6 +62,104 @@ def conflict(response):
     detail = response.json()['detail']
     assert detail['code'] and detail['message']
     return detail
+
+
+def test_typed_dependencies_resolve_legacy_storage_keys(tmp_path):
+    with TestClient(create_app(tmp_path, run_bot=False), base_url=BASE) as client:
+        for kind, data in (
+            ('skill', skill('legacy', kind='skill')),
+            ('skill', skill('typed', kind='tool', requires=[{'kind': 'tool', 'id': 'legacy'}])),
+            ('skill', skill('sense', kind='capability', requires=[{'kind': 'skill', 'id': 'typed'}],
+                            provides=[{'name': 'test.read', 'handler': 'sense_tool'}])),
+            ('activity', activity(requires=[{'kind': 'capability', 'id': 'sense'}])),
+        ):
+            item = install(client, data, kind).json()
+            assert toggle(client, item['id'], kind=kind).json()['active']
+        items = {p['key']: p for p in client.get('/api/plugins').json()['items']}
+        expected = {'skill:legacy': 'tool', 'skill:typed': 'tool',
+                    'skill:sense': 'capability', 'activity:bridge': 'activity'}
+        assert {k: p['category'] for k, p in items.items()} == expected
+        assert all(item['plugin_type'] == item['category'] for item in items.values())
+        assert items['skill:sense']['required_by'] == ['activity:bridge']
+        assert client.app.state.tools.capabilities.resolve('test.read') == 'sense_tool'
+        assert all(t['name'] != 'sense_tool' for t in client.get('/api/tools').json()['items'])
+        wrong = skill('wrong', requires=[{'kind': 'capability', 'id': 'legacy'}])
+        assert conflict(install(client, wrong))['incompatible'][0]['key'] == 'skill:legacy'
+        assert conflict(toggle(client, 'sense', 2, False))['dependents'] == ['activity:bridge']
+
+
+async def test_hooks_isolate_events_errors_and_stale_results():
+    hooks = HookRegistry()
+    event = {'messages': ['hello']}
+    assert await hooks.run('inbound.enrich', event) == []
+
+    def broken(snapshot):
+        snapshot['messages'].clear()
+        raise RuntimeError('optional failure')
+
+    async def enrich(snapshot):
+        await asyncio.sleep(0)
+        return {'caption': snapshot['messages'][0]}
+
+    async def cancelled(_):
+        raise asyncio.CancelledError
+
+    hooks.register('inbound.enrich', broken, owner='broken')
+    hooks.register('inbound.enrich', cancelled, owner='cancelled')
+    hooks.register('inbound.enrich', lambda _: {'sync': True}, owner='sync')
+    hooks.register('inbound.enrich', enrich, owner='async')
+    assert await hooks.run('inbound.enrich', event) == [{'sync': True}, {'caption': 'hello'}]
+    assert event == {'messages': ['hello']}
+    hooks.unregister('sync')
+    assert await hooks.run('reply.context', event) == []
+    assert await hooks.run('inbound.enrich', event) == [{'caption': 'hello'}]
+
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow(_):
+        started.set()
+        await release.wait()
+        return {'text': 'stale'}
+
+    hooks.register('reply.finalize', slow, owner='reload')
+    pending = asyncio.create_task(hooks.run('reply.finalize', {}))
+    await asyncio.wait_for(started.wait(), 1)
+    hooks.register('reply.finalize', lambda _: {'text': 'new'}, owner='reload')
+    release.set()
+    assert await pending == []
+    assert await hooks.run('reply.finalize', {}) == [{'text': 'new'}]
+
+
+async def test_capability_package_hook_lifecycle(tmp_path):
+    store, coordinator, tools, skills = setup(tmp_path)
+    script = """import json, sys
+request = json.load(sys.stdin)
+print(json.dumps({'text': request['config']['prefix'] + request['arguments']['text'],
+                  'handler': request['handler'], 'hook': request['hook']}))
+"""
+    data = package(script, kind='capability', hooks={'reply.finalize': 'decorate'}, tools=[])
+    hooks = skills.catalog.hooks
+    assert hooks is tools.capabilities.hooks
+
+    async def run():
+        return await hooks.run('reply.finalize', {'text': '!', 'group_id': '123'})
+
+    try:
+        await coordinator.commit(lambda: skills.install(data))
+        assert await run() == []
+        await coordinator.commit(lambda: skills.set_enabled('sample', True, expected_revision=1))
+        skills.catalog.refresh()
+        assert await run() == [{'text': '完成!', 'handler': 'decorate', 'hook': 'reply.finalize'}]
+        await coordinator.commit(lambda: skills.configure('sample', {'prefix': 'new'}, expected_revision=2))
+        assert await run() == [{'text': 'new!', 'handler': 'decorate', 'hook': 'reply.finalize'}]
+        await coordinator.commit(lambda: skills.set_enabled('sample', False, expected_revision=3))
+        assert await run() == []
+        await coordinator.commit(lambda: skills.set_enabled('sample', True, expected_revision=4))
+        assert len(await run()) == 1
+        await coordinator.commit(lambda: skills.uninstall('sample', expected_revision=5))
+        assert await run() == []
+    finally:
+        store.close()
 
 
 def test_hard_dependencies_and_structured_conflicts(tmp_path):

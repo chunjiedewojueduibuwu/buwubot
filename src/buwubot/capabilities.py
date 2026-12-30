@@ -1,17 +1,76 @@
 """Live capability bindings. A channel's capabilities follow the conversation destination."""
 
+import asyncio
+import inspect
+import json
+import logging
 from collections import defaultdict
+from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass
+from typing import Literal, get_args
 
 from .conversations import ConversationRef
+from .plugin_compat import LEGACY_DELIVERY, LEGACY_QQ_CAPABILITIES, LEGACY_VIDEO, legacy_provider
 
-# Standalone ToolRegistry embedders predate manifests. A managed registry never
-# infers capabilities from arbitrary plugin tool names.
-LEGACY_VIDEO = {'learning.read': 'video_read', 'learning.discover': 'video_discover'}
-LEGACY_QQ_CAPABILITIES = ('message.private.send', 'message.forward.read')
-LEGACY_DELIVERY = {'generate_image': 'images', 'generate_video': 'videos'}
+__all__ = [
+    'LEGACY_DELIVERY', 'LEGACY_QQ_CAPABILITIES', 'LEGACY_VIDEO', 'Binding', 'CapabilityRegistry',
+    'HookHandler', 'HookName', 'HookRegistry', 'HookResult', 'tool_destination',
+]
+
 tool_destination = ContextVar('tool_destination', default=None)
+
+
+HookName = Literal['inbound.enrich', 'reply.context', 'reply.finalize']
+HookResult = dict | None
+HookHandler = Callable[[dict], HookResult | Awaitable[HookResult]]
+
+
+class HookRegistry:
+    """Ordered, optional contributions. Each subscriber receives its own event snapshot."""
+
+    def __init__(self):
+        self._handlers: dict[HookName, dict[str, HookHandler]] = {}
+
+    def register(self, name: HookName, handler: HookHandler, *, owner: str) -> None:
+        if name not in get_args(HookName) or not owner or not callable(handler):
+            raise ValueError('invalid lifecycle hook')
+        self._handlers.setdefault(name, {})[owner] = handler
+
+    def unregister(self, owner: str) -> None:
+        for handlers in self._handlers.values():
+            handlers.pop(owner, None)
+
+    async def run(self, name: HookName, event: dict) -> list[dict]:
+        handlers = self._handlers.get(name, {})
+        results = []
+        for owner, handler in tuple(handlers.items()):
+            if handlers.get(owner) is not handler:
+                continue
+            try:
+                async with asyncio.timeout(5):
+                    snapshot = deepcopy(event)
+                    if inspect.iscoroutinefunction(handler):
+                        result = handler(snapshot)
+                    else:
+                        result = await asyncio.to_thread(handler, snapshot)
+                    if inspect.isawaitable(result):
+                        result = await result
+                # Ignore stale results if the plugin changed while the hook was running.
+                if result is None or handlers.get(owner) is not handler:
+                    continue
+                encoded = json.dumps(result, ensure_ascii=False, allow_nan=False).encode()
+                if not isinstance(result, dict) or len(encoded) > 16384:
+                    raise ValueError('invalid hook result')
+                results.append(json.loads(encoded))
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise
+            except Exception as exc:  # noqa: BLE001 -- optional enhancements must not stop chat
+                logging.getLogger(__name__).warning('Hook %s from %s failed (%s)', name, owner,
+                                                    type(exc).__name__)
+        return results
 
 
 @dataclass(frozen=True)
@@ -24,6 +83,7 @@ class Binding:
 class CapabilityRegistry:
     def __init__(self, tools=None):
         self.tools = tools
+        self.hooks = HookRegistry()
         self._bindings = None
 
     def replace(self, active):
@@ -37,10 +97,8 @@ class CapabilityRegistry:
     def providers(self, name, version=1, *, destination=None):
         """Return an ordered snapshot, optionally restricted to a ConversationRef or storage key."""
         if self._bindings is None:
-            handler = LEGACY_VIDEO.get(name)
-            if version == 1 and self.tools and handler in self.tools.handlers:
-                return [Binding('skill:bilibili_video', handler, None)]
-            return []
+            legacy = legacy_provider(name, version, self.tools)
+            return [Binding(*legacy, None)] if legacy else []
         if isinstance(destination, str) and destination:
             try:
                 destination = ConversationRef.from_key(destination)

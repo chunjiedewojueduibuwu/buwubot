@@ -1,10 +1,10 @@
-"""Shared dependency graph for installed activities and skills."""
+"""Shared dependency graph for activities, tools and capability packages."""
 
 from dataclasses import dataclass, field
 from graphlib import CycleError, TopologicalSorter
 from typing import TYPE_CHECKING
 
-from .capabilities import CapabilityRegistry
+from .capabilities import CapabilityRegistry, HookRegistry
 from .coordinator import require_coordinator
 from .store import Conflict
 
@@ -31,7 +31,7 @@ class PluginState:
 def _problem(ref, provider, *, installing=False):
     if provider is None:
         reason = 'missing'
-    elif not ref.accepts(provider.manifest.version):
+    elif ref.kind != 'skill' and ref.kind != provider.manifest.plugin_type or not ref.accepts(provider.manifest.version):
         reason = 'incompatible'
     elif installing or provider.active:
         return None
@@ -60,6 +60,10 @@ class PluginCatalog:
         if kind == 'skill':
             self.capabilities = manager.tools.capabilities
 
+    @property
+    def hooks(self) -> HookRegistry:
+        return self.capabilities.hooks
+
     @staticmethod
     def _graph(nodes):
         return {key: [ref.key for ref in node.manifest.requires] for key, node in nodes.items()}
@@ -78,7 +82,7 @@ class PluginCatalog:
                 try:
                     manager.check_files(row['digest'], manifest)
                     if (kind == 'activity' and self.channels is not None
-                            and manifest.channel_id not in self.channels.names):
+                            and manifest.channel_id not in self.channels.activity_names):
                         raise ValueError('unregistered activity')
                 except (OSError, ValueError):
                     node.error = '插件文件或活动驱动无法载入，请检查安装目录'
@@ -86,7 +90,7 @@ class PluginCatalog:
         graph = self._graph(nodes)
         for key in self.nodes.keys() - nodes.keys():
             old = self.nodes[key].manifest
-            if old.kind == 'skill':
+            if old.plugin_type != 'activity':
                 self.managers['skill']._detach(old.id)
         for key, refs in graph.items():
             for provider in refs:
@@ -111,7 +115,7 @@ class PluginCatalog:
 
         previous = self.active_channels
         recovered = [n.manifest.id for key, n in nodes.items()
-                     if n.active and n.manifest.kind == 'skill'
+                     if n.active and n.manifest.plugin_type != 'activity'
                      and (key not in self.nodes or not self.nodes[key].active)]
         self.nodes = nodes
         self.activities = {n.manifest.channel_id: n for n in nodes.values()
@@ -134,7 +138,7 @@ class PluginCatalog:
                 if cyclic and problem['reason'] == 'blocked':
                     problem['reason'] = 'cycle'
                 node.blocked_by.append(problem)
-        if node.manifest.kind == 'skill':
+        if node.manifest.plugin_type != 'activity':
             skills = self.managers['skill']
             if node.error:
                 skills._detach(node.manifest.id)
@@ -194,7 +198,7 @@ class PluginCatalog:
 
     def apply_settings(self, db, settings, changes):
         for channel, node in self.activities.items():
-            if channel not in self.channels.names:
+            if channel not in self.channels.activity_names:
                 continue
             field = self.channels.enabled_setting(channel)
             if field and field in changes:
@@ -225,6 +229,7 @@ class PluginCatalog:
         manifest = node.manifest
         enabled_dependents = self.dependents(key, enabled_only=True)
         return self.integrations(manifest) | {
+            'category': manifest.plugin_type, 'plugin_type': manifest.plugin_type,
             'key': key, 'enabled': node.enabled, 'active': node.active, 'error': node.error,
             'requires': [ref.model_dump() | {'key': ref.key,
                       'available': _problem(ref, self.nodes.get(ref.key)) is None}

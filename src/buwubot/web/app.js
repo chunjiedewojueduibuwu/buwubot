@@ -24,7 +24,7 @@ async function loadSiteConfig() {
 }
 const pages = {
   overview: "总览", chat: "本地聊天", memories: "记忆", stickers: "表情包",
-  members: "成员", records: "运行记录", plugins: "技能插件", activities: "活动插件",
+  members: "成员", records: "运行记录", plugins: "工具与能力", activities: "活动插件",
   config: "基础设置", persona: "基础设置", runtime: "基础设置",
   "memory-settings": "记忆设置", retrieval: "记忆设置",
 };
@@ -398,9 +398,13 @@ async function refreshPluginList() {
   if (["plugins", "activities"].includes(page)) await refresh();
   else await loadActivityNavigation(true);
 }
+function pluginType(item) {
+  const type = item.plugin_type || item.category || item.kind;
+  return type === "skill" ? "tool" : type;
+}
 function pluginCard(item) {
-  const activity = item.kind === "activity";
-  const path = item.kind + "-plugins/" + encodeURIComponent(item.id);
+  const activity = pluginType(item) === "activity";
+  const path = (activity ? "activity" : "skill") + "-plugins/" + encodeURIComponent(item.id);
   const guard = pluginGuards(item);
   const toggle = button(item.enabled ? "停用" : "启用", async () => {
     await api(path + "/enabled", "PATCH", {revision:item.revision, enabled:!item.enabled});
@@ -408,7 +412,7 @@ function pluginCard(item) {
     notify(item.enabled ? "插件已停用" : "插件已启用");
   });
   const remove = button("卸载", async () => {
-    const note = activity ? "连接将断开，历史记录和记忆会保留。" : "";
+    const note = activity ? "活动将停止，历史记录和记忆会保留。" : "";
     if (!await confirmDialog("卸载插件", "确定卸载「" + item.name + "」？" + note, "卸载")) return;
     await api(path + "?revision=" + item.revision, "DELETE", {});
     await refreshPluginList();
@@ -425,6 +429,7 @@ function pluginCard(item) {
   const details = [
     line("必需依赖", item.requires?.map(ref)),
     line("提供能力", item.provides?.map(cap)),
+    line("生命周期钩子", Object.keys(item.hooks || {})),
     line("可选插件", item.optional_requires?.map(ref)),
     line("可选能力", item.optional_capabilities?.map(c =>
       [cap(c), c.available ? "可用" : "不可用", ...(c.providers || [])].join(" · "))),
@@ -437,6 +442,7 @@ function pluginCard(item) {
     h("div", {class:"panel-heading"}, h("h2", {}, icon(activity ? "connect" : "cube"), item.name), pluginBadge(item)),
     h("small", {}, [item.key, item.version && "v" + item.version, item.commands?.length ? "支持直通指令" : ""].filter(Boolean).join(" · ")),
     item.description && h("p", {}, item.description),
+    item.background && h("p", {class:"hint"}, item.status_message),
     details.length ? h("dl", {}, details) : null,
     [item.error, guard.toggle, guard.remove].filter(Boolean).map(message => h("p", {class:"warning"}, message)),
     h("div", {class:"item-actions"}, toggle, settings, remove));
@@ -462,16 +468,23 @@ async function renderPlugins(seq) {
       const result = await response.json();
       if (!response.ok) throw new Error(typeof result.detail === "string" ? result.detail : result.detail?.message || "请检查插件包。");
       await refreshPluginList();
-      notify("插件已安装，可在设置后启用。");
+      notify(result.enabled ? "插件已安装，已恢复原有启用设置。" : "插件已安装，可在设置后启用。");
     }, event.submitter);
   }}, file, h("div", {class:"package-info"}, h("h2", {}, "本地插件包"), filename),
     h("div", {class:"header-actions"},
       h("button", {type:"button", onClick:() => file.click()}, "选择文件"),
       h("button", {type:"submit", class:"primary"}, "安装")));
-  $("#content").replaceChildren(upload,
-    h("div", {class:"panel-heading"}, h("h2", {}, "已安装", h("span", {class:"badge"}, items.length))),
-    items.length ? h("div", {class:"plugin-list"}, items.map(pluginCard)) :
-      empty(activity ? "暂无活动插件，安装后可在侧栏管理会话。" : "暂无技能插件，本地聊天可独立使用。"));
+  const groups = activity ? [["activity","活动插件"]] : [["tool","工具插件"],["capability","能力插件"]];
+  const sections = groups.flatMap(([type, title]) => {
+    const group = items.filter(item => pluginType(item) === type);
+    return group.length ? [
+      h("div", {class:"panel-heading"}, h("h2", {}, title, h("span", {class:"badge"}, group.length))),
+      h("div", {class:"plugin-list"}, group.map(pluginCard)),
+    ] : [];
+  });
+  $("#content").replaceChildren(upload, ...sections);
+  if (!sections.length) $("#content").append(empty(activity ?
+    "暂无活动插件，安装后可在侧栏管理活动。" : "暂无工具或能力插件，本地聊天可独立使用。"));
 }
 function skillSettingsEditor(item) {
   const configured=new Set(item.secret_fields_set);
@@ -509,7 +522,7 @@ function activitySettingsForm(plugin) {
   const initial = plugin.enabled_setting ? {[plugin.enabled_setting]:plugin.enabled} : {};
   const form=configForm((changes,revision)=>saveActivityConfig(plugin,changes,revision), initial);
   for(const section of plugin.settings_sections) form.append(configSection(section.title,section.description,
-    section.fields.map(item=>field(item.key,item.label,item.type || "text",item.hint || "",item.options || null))));
+    section.fields.map(item=>field(item.key,item.label,item.type || "text",item.hint || "",item.options || null,item.bounds))));
   const toggle = form.elements[plugin.enabled_setting];
   if (toggle) {
     const reason = pluginGuards(plugin).toggle;
@@ -525,7 +538,7 @@ async function loadActivity() {
   if((plugin.channel_id || plugin.id)==="qq")return loadChannels(plugin);
   $("#content").replaceChildren(
     h("div", {class:"channel-summary"}, pluginBadge(plugin),
-      h("span", {class:"hint"}, plugin.connected ? "已连接" : "未连接"),
+      h("span", {class:"hint"}, plugin.status_message || (plugin.connected ? "已连接" : "未连接")),
       h("a", {href:"#activities"}, "活动插件")),
     activitySettingsForm(plugin));
 }
@@ -533,7 +546,7 @@ async function loadActivityNavigation(force = false, seq = navSeq) {
   if (!force && activityNavLoaded) return;
   const data=await api("plugins");
   if (seq !== navSeq) return;
-  const items=data.items.filter(item=>item.kind==="activity" && item.installed);
+  const items=data.items.filter(item=>pluginType(item)==="activity" && item.installed);
   for (const key of Object.keys(activityPlugins)) delete pages[key];
   activityPlugins=Object.fromEntries(items.map(item=>["activity-"+item.page_id,item]));
   activityNavLoaded = true;
@@ -674,10 +687,9 @@ const integerBounds = {
   active_poll_seconds:[5,3600], inactive_after_seconds:[30,86400], sleeping_poll_seconds:[30,86400],
   qq_ambient_reply_delay_seconds:[0,300], history_reply_hours:[1,168], retention_days:[1,365],
   embedding_dimensions:[1,16384], local_threads:[1,4], local_batch_size:[1,32],
-  background_concurrency:[1,4], model_timeout_seconds:[5,600], learning_segment_seconds:[10,300],
-  learning_sleep_max_seconds:[60,14400],
+  background_concurrency:[1,4], model_timeout_seconds:[5,600],
 };
-function field(name, title, type = "text", hint = "", options = null) {
+function field(name, title, type = "text", hint = "", options = null, bounds = integerBounds[name]) {
   let input;
   if (options) input = h("select", {name}, options.map(([value,label])=>h("option", {value, selected:String(config.settings[name])===value}, label)));
   else if (type === "textarea") input = h("textarea", {name, value:Array.isArray(config.settings[name]) ? config.settings[name].join("\n") : config.settings[name] || "", rows:name === "persona" ? 18 : 3});
@@ -686,8 +698,8 @@ function field(name, title, type = "text", hint = "", options = null) {
     autocomplete:type === "password" ? "new-password" : "off", placeholder:type==="password" ?
       (config.settings[name+"_set"] ? "已保存，留空保留" : "尚未设置") : ""});
   if (name === "mood_half_life_minutes") Object.assign(input, {min:1,max:10080,step:"any"});
-  if (type === "number" && integerBounds[name]) {
-    const [min,max] = integerBounds[name];
+  if (type === "number" && bounds) {
+    const [min,max] = bounds;
     input.min = min;
     if (max != null) input.max = max;
     input.step = 1;
@@ -712,7 +724,9 @@ function configForm(saver=saveConfig, overrides={}) {
         let value = input.type === "checkbox" ? input.checked :
           input.type === "number" ? Number(input.value) : input.value;
         if (input.type === "password" && value === "") continue;
-        if (["aliases","group_ids","private_ids","learning_topics","learning_sources"].includes(input.name)) value = value.split(/[,，\n]/).map(x=>x.trim()).filter(Boolean);
+        if (Array.isArray(initial.settings[input.name])) {
+          value = value.split(input.name === "aliases" ? /[,，\n]/ : /\n/).map(x=>x.trim()).filter(Boolean);
+        }
         if (JSON.stringify(value) !== JSON.stringify(initial.settings[input.name])) changes[input.name] = value;
       }
       if (!Object.keys(changes).length) { notify("没有需要保存的修改。"); dirty=false; return; }

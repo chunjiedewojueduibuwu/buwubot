@@ -1,0 +1,13 @@
+{
+  "format_version": 1,
+  "kind": "activity",
+  "id": "learning",
+  "name": "自主学习",
+  "version": "1.0.0",
+  "description": "空闲时按学习方向选取资料，分段阅读并整理笔记。没有可用的学习来源时保留进度并等待。",
+  "channel_id": "learning",
+  "optional_capabilities": [
+    {"name": "learning.read", "version": 1},
+    {"name": "learning.discover", "version": 1}
+  ]
+}

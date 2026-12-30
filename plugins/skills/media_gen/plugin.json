@@ -1,6 +1,7 @@
 {
   "format_version": 1,
   "kind": "skill",
+  "plugin_type": "tool",
   "id": "media_gen",
   "name": "生图与视频",
   "version": "1.1.3",

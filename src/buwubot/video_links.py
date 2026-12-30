@@ -44,6 +44,17 @@ def normalize_video_url(value: str) -> str:
     raise ValueError('unsupported video reference')
 
 
+def legacy_learning_video(url: str, *, settings=False) -> tuple[str, str] | None:
+    """Keep v1 video deduplication and segment identity checks for existing queues."""
+    parsed = urlsplit(url)
+    if parsed.hostname not in {"www.bilibili.com", "bilibili.com"}:
+        return None
+    match = re.fullmatch(r"/video/(BV[a-zA-Z0-9]{10})/?", parsed.path)
+    if not match or (settings and parsed.query):
+        raise ValueError("学习来源需要公开 BV 视频地址，分 P 请在队列中单独选择")
+    return f"https://www.bilibili.com/video/{match[1]}/", match[1]
+
+
 def video_references(text: str) -> list[str]:
     text = text[:20000]
     pieces, structured = [text], False

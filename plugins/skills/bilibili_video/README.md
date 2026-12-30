@@ -1,6 +1,6 @@
 # B 站视频读取（`bilibili_video` 1.2.2）
 
-在项目根目录运行 `.\.venv\Scripts\python.exe scripts\package_skills.py` 生成 `dist/bilibili_video-1.2.2.zip`，然后进入管理页 **`技能插件`** 上传安装并启用。停用插件后，聊天与闲时学习均无法发起新的视频读取，已保存的人格、笔记与学习进度保留。仅启用技能插件不会自动打开主程序的 `learning_enabled`（闲时学习）。
+在项目根目录运行 `.\.venv\Scripts\python.exe scripts\package_skills.py` 生成 `dist/skills/bilibili_video-1.2.2.zip`，然后进入管理页 **`工具与能力`** 上传安装并启用。停用插件后，聊天与闲时学习均无法发起新的视频读取，已保存的人格、笔记与学习进度保留。自主学习需单独安装并启用对应的活动插件。
 
 ## 提供工具
 

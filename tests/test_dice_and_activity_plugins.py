@@ -126,12 +126,27 @@ async def test_dice_direct_reply_live_only_and_skips_offline_or_backfill(tmp_pat
 
 def test_activity_plugin_install_toggle_and_uninstall_lifecycle(tmp_path):
     packager = _load_packager()
-    qq_zip = packager.package_activities(ROOT, tmp_path / 'dist')[0]
+    qq_zip = next(p for p in packager.package_activities(ROOT, tmp_path / 'dist') if p.name.startswith('qq-'))
+    dice_zip = next(p for p in packager.package_skills(ROOT, tmp_path / 'dist') if p.name.startswith('dice-'))
     with TestClient(create_app(tmp_path, run_bot=False), base_url='http://127.0.0.1:8765') as client:
         # Fresh install: no activity plugins installed yet
         assert client.get('/api/activity-plugins').json()['items'] == []
         qq_item = client.get('/api/plugins').json()['items'][0]
         assert qq_item['id'] == 'qq' and not qq_item['installed']
+        dice = client.post('/api/skill-plugins/install', content=dice_zip.read_bytes(),
+                           headers={'Content-Type': 'application/zip'}).json()
+        assert dice['plugin_type'] == dice['category'] == 'tool'
+        assert client.patch('/api/skill-plugins/dice/enabled',
+                            json={'revision': 1, 'enabled': True}).json()['active']
+
+        def private_send():
+            item, = client.get('/api/skill-plugins').json()['items']
+            cap, = item['optional_capabilities']
+            assert cap['name'] == 'message.private.send' and cap['version'] == 1
+            assert item['active'] and cap['available'] == bool(cap['providers'])
+            return cap['providers']
+
+        assert private_send() == []
 
         # Install QQ activity plugin
         resp = client.post('/api/activity-plugins/install', content=qq_zip.read_bytes(),
@@ -139,6 +154,7 @@ def test_activity_plugin_install_toggle_and_uninstall_lifecycle(tmp_path):
         assert resp.status_code == 200
         installed = resp.json()
         assert installed['id'] == 'qq' and installed['revision'] == 1
+        assert private_send() == []
 
         # Now visible in /api/activity-plugins and installed=True in /api/plugins
         listed = client.get('/api/activity-plugins').json()['items']
@@ -149,6 +165,7 @@ def test_activity_plugin_install_toggle_and_uninstall_lifecycle(tmp_path):
         toggled = client.patch('/api/activity-plugins/qq/enabled',
                                json={'revision': 1, 'enabled': True})
         assert toggled.status_code == 200 and toggled.json()['enabled']
+        assert private_send() == ['activity:qq']
 
         # Uninstall
         removed = client.request('DELETE', '/api/activity-plugins/qq?revision=1', json={})
@@ -157,6 +174,7 @@ def test_activity_plugin_install_toggle_and_uninstall_lifecycle(tmp_path):
         assert removed.status_code == 200
         assert client.get('/api/activity-plugins').json()['items'] == []
         assert not client.get('/api/plugins').json()['items'][0]['installed']
+        assert private_send() == []
 
 
 def test_legacy_qq_database_reopens_with_installed_activity(tmp_path):

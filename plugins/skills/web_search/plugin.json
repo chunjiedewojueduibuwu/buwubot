@@ -1,5 +1,7 @@
 {
   "format_version": 1,
+  "kind": "skill",
+  "plugin_type": "tool",
   "id": "web_search",
   "name": "搜索与网页读取",
   "version": "1.0.3",

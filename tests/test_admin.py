@@ -79,6 +79,37 @@ def test_learning_management_is_persistent_paused_and_never_starts_network_in_se
     with TestClient(create_app(tmp_path),base_url="http://127.0.0.1:8765") as client:
         current=client.get("/api/config").json()
         assert not current["settings"]["learning_enabled"]
+        assert "learning" not in client.get("/api/status").json()
+        assert client.get("/api/learning").json()["status"] == "inactive"
+        assert client.post("/api/learning", json={"url": "https://example.org/a"}).status_code == 409
+        assert all(p["id"] != "learning" for p in client.get("/api/plugins").json()["items"])
+        assert client.app.state.bot.learning is None
+        assert not client.app.state.store.rows(
+            "SELECT name FROM sqlite_master WHERE name IN ('learning_items','learning_notes')")
+        from test_dice_and_activity_plugins import ROOT, _load_packager
+
+        packages = _load_packager().package_activities(ROOT, tmp_path / "dist")
+        package = next(p for p in packages if p.name.startswith("learning-"))
+        installed = client.post("/api/activity-plugins/install", content=package.read_bytes(),
+                                headers={"Content-Type": "application/zip"}).json()
+        assert installed["category"] == "activity" and not installed["active"]
+        assert client.get("/api/learning").json()["status"] == "inactive"
+        entry, = client.get("/api/activity-plugins").json()["items"]
+        assert entry["background"] and entry["page_id"] == "learning"
+        assert {f["key"] for s in entry["settings_sections"] for f in s["fields"]} == {
+            "learning_enabled", "learning_topics", "learning_sources", "learning_segment_seconds",
+            "learning_extend_sleep", "learning_sleep_max_seconds"}
+        endpoint = "/api/plugins/learning/settings"
+        assert client.patch(endpoint, json={"revision": current["revision"],
+                                           "changes": {"qq_enabled": True}}).status_code == 422
+        changes = {"learning_enabled": True, "learning_topics": ["植物"],
+                   "learning_sources": ["https://example.org/lesson"], "learning_segment_seconds": 90}
+        saved = client.patch(endpoint, json={"revision": current["revision"], "changes": changes})
+        assert saved.status_code == 200 and saved.json()["settings"]["learning_topics"] == ["植物"]
+        status = client.get("/api/learning").json()
+        assert status["active"] and status["status"] == "waiting_for_source"
+        assert "learning.read" in status["message"] and not client.app.state.bot.learning_allowed()
+        assert "learning" not in client.app.state.bot.channels.active_channels()
         response=client.post("/api/learning",json={"url":"https://www.bilibili.com/video/BV1234567890/","part":2})
         assert response.status_code==200
         item=response.json()
@@ -93,6 +124,15 @@ def test_learning_management_is_persistent_paused_and_never_starts_network_in_se
         assert client.get("/api/status").json()["mode"]=="setup"
     with TestClient(create_app(tmp_path),base_url="http://127.0.0.1:8765") as client:
         assert client.get("/api/learning").json()["items"][0]["part"]==2
+        activity, = client.get("/api/activity-plugins").json()["items"]
+        disabled = client.patch("/api/activity-plugins/learning/enabled",
+                                json={"revision": activity["revision"], "enabled": False}).json()
+        assert not disabled["active"] and client.get("/api/learning").json()["status"] == "inactive"
+        removed = client.request("DELETE", "/api/activity-plugins/learning?revision=" + str(disabled["revision"]), json={})
+        assert removed.status_code == 200
+        assert client.get("/api/activity-plugins").json()["items"] == []
+        assert client.app.state.store.rows("SELECT part FROM learning_items")[0]["part"] == 2
+        assert client.get("/api/config").json()["settings"]["learning_topics"] == ["植物"]
 
 
 def test_config_changes_are_local_versioned_private_and_restart_persistent(tmp_path):

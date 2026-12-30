@@ -1,6 +1,10 @@
 {
   "format_version": 1,
   "kind": "skill",
+  "plugin_type": "tool",
+  "optional_capabilities": [
+    {"name": "message.private.send", "version": 1}
+  ],
   "id": "dice",
   "name": "骰娘",
   "version": "1.0.0",
