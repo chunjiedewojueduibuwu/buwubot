@@ -385,7 +385,7 @@ async function patchSettings(path, body) {
 
 function channelNotice(plugin) {
   if (status.preview_mode || plugin.active === false) return document.createDocumentFragment();
-  if (!status.qq_connected && config.settings.qq_enabled) return h("div",{class:"connection-notice"},h("strong",{},"QQ 未连接"),"请检查 QQ 接入程序的登录状态和连接设置。");
+  if (!status.qq_connected && config.settings.qq_enabled) return h("div",{class:"connection-notice"},h("strong",{},"QQ 未连接"),"请检查接入程序的登录状态和连接设置。");
   return document.createDocumentFragment();
 }
 function pluginStatus(item) {
@@ -447,15 +447,13 @@ function pluginCard(item) {
     control.disabled = Boolean(reason);
     control.title = reason;
   }
-  const settings = activity ? h("a", {class:"action", href:"#activity-" + item.page_id}, "设置")
-    : isStickerProvider(item) && item.settings?.length ? h("a", {class:"action", href:"#stickers",
-        onClick:() => { stickerCollection = "settings"; stickerCategory = ""; }}, "设置")
-    : item.settings?.length ? button("设置", () => skillSettingsEditor(item)) : null;
+  const settings = !activity && !isStickerProvider(item) && item.settings?.length
+    ? button("设置", () => skillSettingsEditor(item)) : null;
   return h("article", {class:"panel plugin"},
     h("div", {class:"panel-heading"}, h("h3", {}, name), pluginBadge(item)),
     h("div", {class:"plugin-meta"},
       h("span", {class:"badge plugin-type", "data-plugin-type":type}, icon(symbol), label),
-      h("small", {}, [item.key, item.version && "v" + item.version, item.commands?.length ? "支持直通指令" : ""].filter(Boolean).join(" · "))),
+      h("small", {}, [item.key, item.version && "v" + item.version, item.commands?.length ? "直通指令" : ""].filter(Boolean).join(" · "))),
     item.description && h("p", {}, item.description),
     !guard.toggle && guard.blocked.length > 0 && h("p", {class:"warning"}, guard.blocked.join("，")),
     [item.error, guard.toggle, guard.remove].filter(Boolean).map(message => h("p", {class:"warning"}, message)),
@@ -487,7 +485,7 @@ async function renderPlugins(seq) {
         await loadActivityNavigation(true, seq);
         if (seq === navSeq) location.hash = "#" + destination;
       } else await refreshPluginList();
-      notify(result.enabled ? "插件已安装，已恢复原有启用设置。" : "插件已安装，可在设置后启用。");
+      notify(result.enabled ? "插件已安装并恢复启用。" : "插件已安装。");
     }, event.submitter);
   }}, file, h("div", {class:"package-info"}, h("h2", {}, "本地插件包"), filename),
     h("div", {class:"header-actions"},
@@ -496,18 +494,59 @@ async function renderPlugins(seq) {
   setContent(upload, items.length ? h("div", {class:"plugin-list"}, items.map(pluginCard))
     : empty("暂无" + pluginTypes[type].label + "插件"));
 }
+// Plugin manifests have a fixed schema. Keep UI-only examples and units here.
+// Older installed packages may still include full instructions in their labels.
+const pluginFieldHelp = {
+  vision: {
+    vision_model: {label:"视觉模型", placeholder:"留空用辅助模型，其次用主模型"},
+    vision_base_url: {label:"接口地址", placeholder:"留空复用主模型网关"},
+    vision_api_key: {label:"接口密钥", placeholder:"留空复用主模型密钥",
+      hint:"未设专用密钥时，主模型密钥会发往此网关。"},
+  },
+  bilibili_video: {
+    allow_frames: {label:"画面识别", hint:"需启用「视觉理解」。"},
+    asr_python: {label:"解释器路径", placeholder:"本地语音转写环境的 Python 路径"},
+    asr_model_dir: {label:"语音模型目录"},
+  },
+  dice: {
+    default_sides: {label:"默认骰面", placeholder:"如 100 或 20"},
+    max_dice_count: {label:"单次骰数上限", placeholder:"1–500"},
+    max_dice_sides: {label:"骰面上限", placeholder:"2–100000"},
+    max_rounds: {label:"轮数上限", placeholder:"1–20"},
+  },
+  media_gen: {
+    api_base_url: {label:"接口地址", placeholder:"https://api.example.com/v1"},
+    api_key: {label:"接口密钥"},
+    image_endpoint: {label:"生图路径", placeholder:"/images/generations 或 /chat/completions"},
+    video_endpoint: {label:"视频路径", placeholder:"/chat/completions"},
+    max_concurrency: {label:"最大并发", placeholder:"1–10", hint:"图片和视频共用，设为 1 时依次生成。"},
+    image_timeout: {label:"生图超时", placeholder:"15–300", unit:"秒"},
+    video_timeout: {label:"视频超时", placeholder:"30–600", unit:"秒"},
+  },
+  web_search: {
+    max_results: {label:"结果上限", placeholder:"1–10"},
+    max_chars: {label:"正文字数上限", placeholder:"1000–12000"},
+  },
+};
 function skillSettingsFields(item) {
-  const configured=new Set(item.secret_fields_set);
+  const configured = new Set(item.secret_fields_set);
   const limits = isStickerProvider(item) ? {sticker_total:10000, sticker_per_category:2000} : null;
-  const fields=item.settings.map(setting=>h("div",{class:"field"},h("label",{},setting.label,
-    h("input",{name:setting.name,type:setting.secret?"password":setting.type==="boolean"?"checkbox":setting.type==="integer"?"number":"text",
-      ...(limits?.[setting.name] ? {min:1, max:limits[setting.name]} : {}),
-      ...(setting.type==="boolean"?{checked:item.config[setting.name]??setting.default}:
-        {value:setting.secret?"":item.config[setting.name]??setting.default}),
-      ...(setting.type==="integer"?{step:1,required:true}:{}),autocomplete:setting.secret?"new-password":"off"})),
-    setting.secret?h("span",{class:"hint"},configured.has(setting.name)?"已设置，留空保持现有值":"尚未设置"):null,
-    setting.secret&&configured.has(setting.name)?h("label",{},h("input",{type:"checkbox",name:"__clear_"+setting.name}),"清除此凭证"):null));
-  return fields;
+  return item.settings.map(setting => {
+    const {name, label, secret, type} = setting;
+    const help = pluginFieldHelp[item.id]?.[name] || {};
+    const saved = secret && configured.has(name);
+    const input = h("input", {name, type:secret ? "password" : type === "boolean" ? "checkbox" : type === "integer" ? "number" : "text",
+      ...(limits?.[name] ? {min:1, max:limits[name]} : {}),
+      ...(type === "boolean" ? {checked:item.config[name] ?? setting.default} :
+        {value:secret ? "" : item.config[name] ?? setting.default}),
+      ...(type === "integer" ? {step:1, required:true} : {}),
+      placeholder:saved ? "已保存，留空保留" : help.placeholder || (secret ? "尚未设置" : ""),
+      autocomplete:secret ? "new-password" : "off"});
+    const title = label && label.length <= 6 ? label : help.label || label;
+    const row = labeledField(title, input, help);
+    if (saved) row.append(h("label", {}, h("input", {type:"checkbox", name:"__clear_" + name}), "清除此凭证"));
+    return row;
+  });
 }
 function saveSkillSettings(item, changes) {
   return patchSettings(`skill-plugins/${encodeURIComponent(item.id)}/settings`, {revision:item.revision, changes});
@@ -540,7 +579,7 @@ function activitySettingsForm(plugin) {
   const initial = plugin.enabled_setting ? {[plugin.enabled_setting]:plugin.enabled} : {};
   const form=configForm((changes,revision)=>saveActivityConfig(plugin,changes,revision), initial);
   for(const section of plugin.settings_sections) form.append(configSection(section.title,section.description,
-    section.fields.map(item=>field(item.key,item.label,item.type || "text",item.hint || "",item.options || null,item.bounds))));
+    section.fields.map(item => field(item.key, item.label, item.type, item))));
   const toggle = form.elements[plugin.enabled_setting];
   if (toggle) {
     const reason = pluginGuards(plugin).toggle;
@@ -552,12 +591,11 @@ function activitySettingsForm(plugin) {
 }
 async function loadActivity() {
   const plugin=activityPlugins[page];
-  if(!plugin) {setContent(empty("此活动范围尚未安装或已移除。"));return;}
+  if(!plugin) {setContent(empty("活动未安装或已移除。"));return;}
   if((plugin.channel_id || plugin.id)==="qq")return loadChannels(plugin);
   setContent(
     h("div", {class:"channel-summary"}, pluginBadge(plugin),
-      h("span", {class:"hint"}, plugin.status_message || (plugin.connected ? "已连接" : "未连接")),
-      h("a", {href:"#activities"}, "活动插件")),
+      h("span", {class:"hint"}, plugin.status_message || (plugin.connected ? "已连接" : "未连接"))),
     activitySettingsForm(plugin));
 }
 function isStickerProvider(item) {
@@ -595,7 +633,7 @@ async function loadChannels(plugin) {
   const form=qqTab === "settings" ? activitySettingsForm(plugin) : null;
   const save=changes=>saveActivityConfig(plugin,changes);
   const groups=[...new Set([cfg.group_id,...cfg.group_ids].filter(Boolean))];
-  const rows=groups.map(id=>["QQ 群聊",h("div",{},h("strong",{},id),h("small",{class:"row-note"},"群号")),h("span",{class:"badge"},"已授权"),
+  const rows=groups.map(id=>["QQ 群聊",h("strong",{},id),h("span",{class:"badge"},"已授权"),
     button("移除",async()=>{
       if(dirty)throw new Error("请先保存 QQ 设置，再修改会话授权。");
       if(!await confirmDialog("移除群聊授权", `移除群 ${id} 的授权？已保存的记忆仍会保留。`, "确认移除"))return;
@@ -609,9 +647,10 @@ async function loadChannels(plugin) {
     if(!await confirmDialog("移除私聊授权", `移除与 ${id} 私聊的授权？`, "确认移除"))return;
     await save({private_ids:cfg.private_ids.filter(x=>x!==id)});await refresh();notify("已移除私聊授权。");
   },"danger")]);
-  const target=h("input",{name:"target",inputMode:"numeric",pattern:"[0-9]{1,20}",maxLength:20,required:true,placeholder:"输入群号",autocomplete:"off"});
-  const targetLabel=h("span",{},"QQ 群号");
-  const type=h("select",{name:"kind",onChange:()=>{targetLabel.textContent=type.value==="group"?"QQ 群号":"QQ 号";target.placeholder=type.value==="group"?"输入群号":"输入 QQ 号";}},h("option",{value:"group"},"群聊"),h("option",{value:"private"},"私聊"));
+  const target=h("input",{name:"target",inputMode:"numeric",pattern:"[0-9]{1,20}",maxLength:20,required:true,autocomplete:"off"});
+  const targetLabel=h("span",{},"群号");
+  const type=h("select",{name:"kind",onChange:()=>{targetLabel.textContent=type.value==="group"?"群号":"QQ 号";}},
+    h("option",{value:"group"},"群聊"),h("option",{value:"private"},"私聊"));
   const add=h("form",{class:"channel-add",onSubmit:event=>{
     event.preventDefault();run(async()=>{
       if(dirty)throw new Error("请先保存 QQ 设置，再修改会话授权。");
@@ -629,7 +668,7 @@ async function loadChannels(plugin) {
       await save(changes);await refresh();notify("会话授权已添加。");
     },event.submitter);
   }},h("label",{class:"field"},"类型",type),h("label",{class:"field"},targetLabel,target),h("button",{type:"submit",class:"primary"},"新增"));
-  const tabs = h("div", {class:"record-tabs"}, [["sessions", "会话授权"], ["settings", "内部设置"]].map(([key, title]) =>
+  const tabs = h("div", {class:"record-tabs"}, [["sessions", "会话授权"], ["settings", "连接与回复"]].map(([key, title]) =>
     button(title, async () => {
       if (qqTab === key) return;
       const seq = navSeq;
@@ -645,7 +684,7 @@ async function loadChannels(plugin) {
   const body = qqTab === "settings"
     ? [form]
     : [
-        !plugin.enabled ? h("p", {class:"connection-notice"}, "QQ 聊天已停用，以下授权重新启用后生效。") : document.createDocumentFragment(),
+        !plugin.enabled ? h("p", {class:"connection-notice"}, "QQ 聊天已停用，重新启用后授权生效。") : document.createDocumentFragment(),
         add,
         table(["类型","会话","状态","操作"], rows, "尚未授权任何会话"),
       ];
@@ -721,14 +760,31 @@ const integerBounds = {
   embedding_dimensions:[1,16384], local_threads:[1,4], local_batch_size:[1,32],
   background_concurrency:[1,4], model_timeout_seconds:[5,600],
 };
-function field(name, title, type = "text", hint = "", options = null, bounds = integerBounds[name]) {
+function labeledField(title, input, {hint, unit, full} = {}) {
+  if (input.type === "number" && !input.placeholder && input.min != null && input.max != null &&
+      input.min !== "" && input.max !== "") input.placeholder = `${input.min}–${input.max}`;
+  const control = unit ? h("span", {class:"field-value"}, input, h("small", {}, unit)) : input;
+  return h("div", {class:"field" + (full ? " full" : "")},
+    input.type === "checkbox" ? h("label", {class:"check-field"}, input, title)
+      : h("label", {class:"field-label"}, title, control),
+    hint && h("small", {}, hint));
+}
+function numberField(title, attrs, unit, hint) {
+  return labeledField(title, h("input", {type:"number", ...attrs}), {unit, hint});
+}
+const timeUnits = {seconds:"秒", minutes:"分钟", hours:"小时", days:"天"};
+function field(name, title, type = "text", {hint, options, bounds = integerBounds[name], placeholder = ""} = {}) {
+  const value = config.settings[name];
   let input;
-  if (options) input = h("select", {name}, options.map(([value,label])=>h("option", {value, selected:String(config.settings[name])===value}, label)));
-  else if (type === "textarea") input = h("textarea", {name, value:Array.isArray(config.settings[name]) ? config.settings[name].join("\n") : config.settings[name] || "", rows:name === "persona" ? 18 : 3});
-  else if (type === "checkbox") return h("div", {class:"field"}, h("label", {class:"check-field"}, h("input", {name, type, checked:config.settings[name], "aria-label":title}), title), hint && h("small",{},hint));
-  else input = h("input", {name, type, value:type==="password" ? "" : name === "aliases" ? (config.settings.aliases || []).join("，") : config.settings[name] ?? "",
-    autocomplete:type === "password" ? "new-password" : "off", placeholder:type==="password" ?
-      (config.settings[name+"_set"] ? "已保存，留空保留" : "尚未设置") : ""});
+  if (options) input = h("select", {name}, options.map(([key,label]) =>
+    h("option", {value:key, selected:String(value) === key}, label)));
+  else if (type === "textarea") input = h("textarea", {name, placeholder,
+    value:Array.isArray(value) ? value.join("\n") : value || "", rows:name === "persona" ? 18 : 3});
+  else if (type === "checkbox") input = h("input", {name, type, checked:value, "aria-label":title});
+  else if (type === "password") input = h("input", {name, type, value:"", autocomplete:"new-password",
+    placeholder:config.settings[name+"_set"] ? "已保存，留空保留" : "尚未设置"});
+  else input = h("input", {name, type, placeholder, autocomplete:"off",
+    value:name === "aliases" ? (value || []).join("，") : value ?? ""});
   if (name === "mood_half_life_minutes") Object.assign(input, {min:1,max:10080,step:"any"});
   if (type === "number" && bounds) {
     const [min,max] = bounds;
@@ -738,14 +794,15 @@ function field(name, title, type = "text", hint = "", options = null, bounds = i
     input.required = true;
   }
   if (name === "group_id" || name === "self_id") { input.inputMode = "numeric"; input.pattern = "[0-9]*"; }
-  return h("label", {class:"field" + (type==="textarea" ? " full" : "")}, title, input, hint && h("small", {}, hint));
+  const unit = type === "number" ? timeUnits[name.split("_").at(-1)] : null;
+  return labeledField(title, input, {hint, unit, full:type === "textarea"});
 }
 function configSection(title, description, fields, badgeText = "") {
   return h("section", {class:"panel form-section"},
     h("div", {class:"panel-heading"}, h("h2", {}, title), badgeText ? h("span", {class:"badge"}, badgeText) : null),
     description ? h("p", {class:"hint"}, description) : null, h("div", {class:"form-grid"}, fields));
 }
-function configForm(saver=saveConfig, overrides={}, successMessage="配置已保存并将自动应用。密钥不会回显。") {
+function configForm(saver=saveConfig, overrides={}, successMessage="配置已保存。") {
   const initial = structuredClone(config);
   Object.assign(initial.settings, overrides);
   const form = h("form", {id:"page-form", onInput:()=>{dirty=true;}, onSubmit:event=>{
@@ -775,7 +832,7 @@ async function loadConfig(mode, seq) {
   if (mode === "persona") {
     const profiles = await api("personas");
     if (seq !== navSeq) return;
-    const select = h("select", {"aria-label":"选择已有的人格", onInput: e => e.stopPropagation()}, profiles.items.map(p=>h("option", {value:p.id,selected:p.id===profiles.active_id},p.name)));
+    const select = h("select", {"aria-label":"选择人格", onInput: e => e.stopPropagation()}, profiles.items.map(p=>h("option", {value:p.id,selected:p.id===profiles.active_id},p.name)));
     const topBar = h("section", {class:"channel-summary"},
       h("div", {class:"header-actions"},
         h("div", {class:"scope-inline"}, select),
@@ -787,41 +844,40 @@ async function loadConfig(mode, seq) {
           dirty=false;await refresh();notify("当前人格已切换。");
         }),
         button("新增",()=>showEditor("新建人格",[
-          editorField("id","档案标识",""),editorField("name","角色名称",""),
+          editorField("id","档案标识","","text","小写字母或数字开头，可用 - 和 _"),editorField("name","角色名称",""),
           editorField("persona","核心人设","","textarea"),editorField("aliases","唤醒称呼","")
         ],async data=>{await api("personas","POST",{id:data.get("id"),name:data.get("name"),persona:data.get("persona"),
-          aliases:data.get("aliases").split(/[,，\n]/).map(x=>x.trim()).filter(Boolean)});}))),
-      h("span", {class:"hint"}, "切换人格会影响全部会话"));
+          aliases:data.get("aliases").split(/[,，\n]/).map(x=>x.trim()).filter(Boolean)});}))));
     setHeaderActions(saveButton());
     form.append(topBar, configSection("当前人格", "", [
-      field("persona_name","角色名称"),field("aliases","机器人称呼","text"),
-      field("persona","固定核心人设","textarea")]));
+      field("persona_name","角色名称"),field("aliases","唤醒称呼","text",{placeholder:"多个称呼用逗号分隔"}),
+      field("persona","核心人设","textarea")]));
     setContent(form);
     return;
   }
   if (mode === "config") {
     setHeaderActions(saveButton());
     form.append(
-      configSection("模型连接", "密钥保存在本机，留空保留原值。", [
-        field("workbuddy_url","模型服务地址","url"), field("workbuddy_key","模型服务密钥","password"),
-        field("primary_model","默认主模型"), field("model_timeout_seconds","请求超时（秒）","number")]),
+      configSection("模型连接", "密钥保存在本机。", [
+        field("workbuddy_url","接口地址","url"), field("workbuddy_key","接口密钥","password"),
+        field("primary_model","主模型"), field("model_timeout_seconds","请求超时","number")]),
       configSection("任务分配", "", [
-        field("chat_gateway_model","聊天模型","text","多个模型用逗号分隔，按顺序回退。"),
-        field("auxiliary_model","后台辅助模型"), field("reviewer_model","独立复核模型")]));
+        field("chat_gateway_model","聊天模型","text",{placeholder:"多个模型用逗号分隔，按序回退"}),
+        field("auxiliary_model","辅助模型"), field("reviewer_model","复核模型")]));
   } else if (mode === "runtime") {
     setHeaderActions(saveButton());
     form.append(
       configSection("运行心跳", "", [
-        field("runtime_enabled","允许运行","checkbox"), field("background_concurrency","后台并发任务数","number"),
-        field("active_poll_seconds","活跃间隔（秒）","number"), field("sleeping_poll_seconds","空闲间隔（秒）","number"),
-        field("inactive_after_seconds","转为空闲前等待（秒）","number"), field("retention_days","原始聊天保留（天）","number")]),
-      configSection("每日作息", "重启后的唤醒时间应早于或等于持续运行时的唤醒时间。", [
-        field("routine_enabled","启用作息","checkbox"), field("bedtime","休息时间","time"),
-        field("reboot_wakeup","重启后唤醒","time"), field("continuous_wakeup","持续运行时唤醒","time")]));
+        field("runtime_enabled","运行开关","checkbox"), field("background_concurrency","后台并发","number"),
+        field("active_poll_seconds","活跃间隔","number"), field("sleeping_poll_seconds","空闲间隔","number"),
+        field("inactive_after_seconds","空闲前等待","number"), field("retention_days","聊天保留期","number")]),
+      configSection("每日作息", "重启唤醒 ≤ 常规唤醒 < 休息时间", [
+        field("routine_enabled","作息开关","checkbox"), field("bedtime","休息时间","time"),
+        field("reboot_wakeup","重启唤醒","time"), field("continuous_wakeup","常规唤醒","time")]));
   } else {
     const embBadge = config.settings.embedding_provider === "none" ? "关闭" : textLabel(status.embedding?.state || "disabled");
     const sync = button("同步索引", async()=>{
-      if(!await confirmDialog("重新同步索引", "确定要重新同步全部记忆的向量索引？记忆较多时会占用数分钟，使用外部向量服务将重新计费。", "确认同步")) return;
+      if(!await confirmDialog("重新同步索引", "重新同步全部记忆索引？可能耗时数分钟，外部向量服务会重新计费。", "确认同步")) return;
       await api("embedding/reindex","POST",{});notify("已安排重新同步索引。");
     });
     const reason = h("small", {id:"sync-reason", class:"hint", "aria-live":"polite"});
@@ -829,11 +885,11 @@ async function loadConfig(mode, seq) {
     setHeaderActions(sync, saveButton());
     form.append(
       configSection("语义检索", status.embedding?.error ? formatEmbeddingError(status.embedding.error) : "", [
-        field("embedding_provider","语义检索方式","text","",[["none","关闭"],["local","本地轻量化模型"],["api","外部向量服务"]]),
-        field("local_embedding_model","本地向量模型"),field("embedding_download_allowed","允许首次下载本地模型","checkbox"),
-        field("local_threads","本地运算线程数","number"),field("local_batch_size","本地批量大小","number"),
-        field("embedding_url","外部向量服务地址","url"),field("embedding_model","外部向量模型名称"),
-        field("embedding_key","外部向量服务密钥","password"),field("embedding_dimensions","外部向量维度","number")], embBadge));
+        field("embedding_provider","向量来源","text",{options:[["none","关闭"],["local","本地模型"],["api","外部服务"]]}),
+        field("local_embedding_model","本地模型"),field("embedding_download_allowed","允许首次下载","checkbox"),
+        field("local_threads","线程数","number"),field("local_batch_size","批量大小","number"),
+        field("embedding_url","接口地址","url"),field("embedding_model","向量模型"),
+        field("embedding_key","接口密钥","password"),field("embedding_dimensions","向量维度","number")], embBadge));
     form.querySelector(".form-section").append(reason);
     const provider = form.elements.embedding_provider;
     const updateProvider = () => {
@@ -843,9 +899,9 @@ async function loadConfig(mode, seq) {
         input.disabled = provider.value !== (local ? "local" : "api");
         input.closest(".field").hidden = input.disabled;
       }
-      reason.textContent = status.preview_mode ? "预览模式下无法同步索引。" :
-        provider.value === "none" ? "语义检索已关闭，启用并保存后可同步索引。" :
-        provider.value !== config.settings.embedding_provider ? "请先保存向量来源，再同步索引。" : "";
+      reason.textContent = status.preview_mode ? "预览模式无法同步索引。" :
+        provider.value === "none" ? "启用并保存后可同步索引。" :
+        provider.value !== config.settings.embedding_provider ? "请先保存向量来源。" : "";
       sync.disabled = Boolean(reason.textContent);
       reason.hidden = !sync.disabled;
     };
@@ -918,7 +974,7 @@ async function loadChat(seq) {
       }
     });
   }}, input, h("div", {class:"composer-actions"},
-    h("small", {}, "Enter 发送 · Shift + Enter 换行"), send));
+    h("small", {}, "Enter 发送 · Shift+Enter 换行"), send));
   const states = {pending:"等待回复", running:"正在回复", retry_wait:"等待重试",
     needs_attention:"需要检查", failed_review:"回复失败", held:"等待发送"};
   function message(item) {
@@ -940,7 +996,7 @@ async function loadChat(seq) {
     if (previous && keys.length === previous.length && keys.every((key, i) => key === previous[i])) return;
     if (!items.length) {
       log.replaceChildren(h("div", {class:"chat-welcome"}, icon("chat"), h("h2", {}, persona),
-        h("p", {}, "发一条消息开始对话。聊天记录保存在本机。")));
+        h("p", {}, "聊天记录保存在本机。")));
     } else {
       if (!previous?.length || previous.length > items.length) log.replaceChildren();
       items.forEach((item, i) => {
@@ -958,7 +1014,7 @@ async function loadChat(seq) {
       : !status.configured ? "setup" : !config.settings.runtime_enabled ? "paused" : "quiet";
     if (note.dataset.state === state) return;
     note.dataset.state = state;
-    if (state === "preview") note.replaceChildren("预览模式下只能查看历史记录。");
+    if (state === "preview") note.replaceChildren("预览模式仅可查看记录。");
     else if (state === "setup") note.replaceChildren("请先设置", h("a",{href:"#persona"},"人格"), "和", h("a",{href:"#config"},"模型连接"));
     else if (state === "paused") note.replaceChildren("运行已暂停", h("a",{href:"#runtime"},"前往设置"));
     else if (state === "quiet") note.replaceChildren("暂时无法收发，请检查作息或稍后重试。");
@@ -1013,8 +1069,10 @@ function showEditor(title, fields, save, submitLabel="保存") {
   };
   openDialog($("#editor"));
 }
-const editorField = (name,title,value,type="text") => h("label", {class:"field"}, title,
-  h(type==="textarea" ? "textarea" : "input",{name,value,required:name!=="tags",...(type==="textarea"?{rows:5}:{type})}));
+const editorField = (name,title,value,type="text",placeholder="") => h("label", {class:"field"}, title,
+  h(type==="textarea" ? "textarea" : "input",{name,value,required:name!=="tags",
+    placeholder:placeholder || (["tags","aliases"].includes(name) ? "用逗号分隔" : ""),
+    ...(type==="textarea"?{rows:5}:{type})}));
 function dynamicsBounds(key) {
   if (key.endsWith("half_life")) return {min:1,max:365000*86400};
   if (key === "detail_ratio") return {min:.001,max:.999};
@@ -1022,6 +1080,34 @@ function dynamicsBounds(key) {
   if (key === "recall_threshold") return {min:0,max:1};
   if (key === "recall_bias") return {min:-32,max:32};
   return {min:0,max:16};
+}
+const dynamicsGroups = [
+  ["记忆半衰期", {
+    minimum_half_life:"最短半衰期", maximum_half_life:"最长半衰期",
+    meaning_influence:"意义影响", consolidation_influence:"巩固影响",
+    emotional_influence:"情绪影响", interference_influence:"干扰影响",
+  }],
+  ["情绪平复", {
+    emotion_half_life:"基准半衰期", emotion_minimum_half_life:"最短半衰期",
+    emotion_maximum_half_life:"最长半衰期", emotion_meaning_influence:"意义影响",
+  }],
+  ["细节保留", {
+    detail_ratio:"保留比例", emotion_detail_protection:"情绪保护",
+    consolidation_detail_protection:"巩固保护", interference_detail_influence:"干扰影响",
+  }],
+  ["记忆检索", {
+    significance_weight:"意义权重", emotion_weight:"情绪权重", cue_weight:"线索权重",
+    recency_weight:"时效权重", recall_weight:"巩固权重", interference_weight:"干扰权重",
+    recall_bias:"阈值偏移", recall_threshold:"触发阈值",
+  }],
+];
+function dynamicsPanel(layer, value) {
+  return h("details", {class:"panel"}, h("summary", {}, `${textLabel(layer)} · 曲线与检索参数`),
+    dynamicsGroups.map(([title, fields]) => h("section", {class:"policy-group"}, h("h3", {}, title),
+      h("div", {class:"filter-bar"}, Object.entries(fields).map(([key, label]) =>
+        numberField(label, {step:"any", required:true, ...dynamicsBounds(key),
+          "data-dynamics-layer":layer, "data-key":key, value:value.dynamics?.[key] ?? config.memory_dynamics_defaults[key]},
+        key.endsWith("half_life") ? "秒" : null))))));
 }
 function renderMemorySettings(v2, factualLayers) {
   const policies = config.settings.memory_policies || {};
@@ -1060,34 +1146,32 @@ function renderMemorySettings(v2, factualLayers) {
     ...visiblePolicyLayers.map(([layer,value])=>h("div",{class:"filter-bar"},h("strong",{},textLabel(layer==="context"?"recent_batches":layer)),
       ["core","context"].includes(layer)?h("span",{class:"hint"},layer==="core"?"全量读取，不衰减":"保留话题判断与发送记录"):
         h("label",{class:"field"},"读取倾向",h("select",{name:`strategy_${layer}`},[["relevance","相关性优先"],["recency","时效优先"],["importance","重要性优先"]].map(([key,label])=>h("option",{value:key,selected:key===value.strategy},label)))),
-      ...(["core","context"].includes(layer)?[]:[h("label",{class:"field"},v2?"遗忘基准半衰期（分钟）":"半衰期（分钟）",h("input",{name:`half_${layer}`,type:"number",min:1,max:5256000,step:"any",value:value.half_life_minutes ?? ""}))]),
-      ...(layer==="context"?[h("label",{class:"field"},"保留批数",h("input",{name:"window_context",type:"number",min:1,max:50,value:value.window_batches}))]:[]))),
+      !["core","context"].includes(layer) && numberField(v2 ? "基准半衰期" : "半衰期",
+        {name:`half_${layer}`,min:1,max:5256000,step:"any",value:value.half_life_minutes ?? ""}, "分钟"),
+      layer === "context" && numberField("保留批数", {name:"window_context",min:1,max:50,value:value.window_batches}))),
     ...factualLayers.filter(layer=>policies[layer]).map(layer=>h("fieldset",{class:"panel"},
       h("legend",{},`${textLabel(layer)} · 遗忘与增强`),h("div",{class:"filter-bar"},
-      ...[["forget","遗忘阈值（%，0 关闭）","forget_threshold",99.99],
-          ["reinforce","新强调增强比例（%）","reinforcement_gain",100],
-          ["merge","重复合并增强比例（%）","merge_recall_gain",100]].map(([name,label,key,max])=>
-        h("label",{class:"field"},label,h("input",{name:`${name}_${layer}`,type:"number",min:0,max,step:"any",value:policies[layer][key]*100}))),
-      ...(v2?[h("label",{class:"field"},"遗忘曲线",h("select",{name:`curve_${layer}`},[["exponential","单指数衰减"],["dual","双阶段衰减"]].map(([key,label])=>h("option",{value:key,selected:key===(policies[layer].curve_shape||"exponential")},label)))),
-        h("label",{class:"field"},"确认间隔尺度（分钟）",h("input",{name:`spacing_${layer}`,type:"number",min:1,max:10080,step:"any",value:policies[layer].spacing_half_life_minutes}))]:[]),
-      ...(layer==="recent"?[["distilled_secondary_days",v2?"提炼后原近期半衰期下界（天）":"提炼为次要后，原近期半衰期（天）"],
-        ["distilled_important_days",v2?"提炼后原近期半衰期上界（天）":"提炼为重要后，原近期半衰期（天）"]].map(([name,label])=>
-          h("label",{class:"field"},label,h("input",{name,type:"number",min:1,max:36500,step:"any",value:policies.recent[name]}))):[])))),
-    ...(v2?[...visiblePolicyLayers.filter(([layer])=>!["core","context"].includes(layer)).map(([layer,value])=>
-        h("details",{class:"panel"},h("summary",{},`${textLabel(layer)} · 曲线与检索参数`),
-          h("div",{class:"filter-bar"},Object.entries({minimum_half_life:"有效半衰期下界（秒）",maximum_half_life:"有效半衰期上界（秒）",emotion_half_life:"情绪残留基准半衰期（秒）",
-            emotion_minimum_half_life:"情绪平复半衰期下界（秒）",emotion_maximum_half_life:"情绪平复半衰期上界（秒）",
-            emotion_meaning_influence:"意义对情绪平复的影响",meaning_influence:"意义对半衰期的影响",consolidation_influence:"巩固对半衰期的影响",
-            emotional_influence:"情绪对半衰期的影响",interference_influence:"干扰对半衰期的影响",detail_ratio:"细节保留比例",
-            emotion_detail_protection:"情绪对细节的保护",consolidation_detail_protection:"巩固对细节的保护",interference_detail_influence:"干扰对细节的影响",
-            significance_weight:"检索意义权重",emotion_weight:"检索情绪权重",cue_weight:"检索线索权重",recency_weight:"检索时效权重",
-            recall_weight:"检索巩固权重",interference_weight:"检索干扰权重",recall_bias:"检索门槛偏移",recall_threshold:"检索触发门槛"}).map(([key,label])=>
-              h("label",{class:"field"},label,h("input",{type:"number",step:"any",required:true,
-                ...dynamicsBounds(key),"data-dynamics-layer":layer,"data-key":key,value:value.dynamics?.[key]??config.memory_dynamics_defaults[key]}))))))]:[]),
+        [["forget","遗忘阈值","forget_threshold",99.99],
+         ["reinforce","强调增幅","reinforcement_gain",100],
+         ["merge","合并增幅","merge_recall_gain",100]].map(([name,label,key,max]) =>
+          numberField(label, {name:`${name}_${layer}`,min:0,max,step:"any",value:policies[layer][key]*100},
+            "%", name === "forget" ? "设为 0 可关闭自动遗忘。" : null)),
+        v2 && h("label",{class:"field"},"遗忘曲线",h("select",{name:`curve_${layer}`},
+          [["exponential","单指数衰减"],["dual","双阶段衰减"]].map(([key,label]) =>
+            h("option",{value:key,selected:key===(policies[layer].curve_shape||"exponential")},label)))),
+        v2 && numberField("确认间隔尺度", {name:`spacing_${layer}`,min:1,max:10080,step:"any",
+          value:policies[layer].spacing_half_life_minutes}, "分钟")),
+      layer === "recent" && h("section", {class:"policy-group"}, h("h3", {}, "提炼后原记忆的半衰期"),
+        h("div", {class:"filter-bar"}, [
+          ["distilled_secondary_days", v2 ? "下限" : "提炼为次要"],
+          ["distilled_important_days", v2 ? "上限" : "提炼为重要"]].map(([name,label]) =>
+            numberField(label, {name,min:1,max:36500,step:"any",value:policies.recent[name]}, "天")))))),
+    v2 && visiblePolicyLayers.filter(([layer]) => !["core","context"].includes(layer))
+      .map(([layer,value]) => dynamicsPanel(layer, value)),
     configSection("关联检索与保留", "", [
-      h("label",{class:"check-field"},h("input",{name:"memory_relation_expansion",type:"checkbox",checked:config.settings.memory_relation_expansion}),"启用关系与图谱召回"),
-      h("label",{class:"field"},"最大关联跳数",h("select",{name:"memory_relation_depth"},[1,2,3].map(value=>h("option",{value,selected:value===config.settings.memory_relation_depth},`${value} 跳`)))),
-      h("label",{class:"field"},"删除后正文保留天数",h("input",{name:"deleted_retention",type:"number",min:1,max:365,required:true,value:config.settings.memory_deleted_retention_days??7})),
+      h("label",{class:"check-field"},h("input",{name:"memory_relation_expansion",type:"checkbox",checked:config.settings.memory_relation_expansion}),"关联召回"),
+      h("label",{class:"field"},"最大跳数",h("select",{name:"memory_relation_depth"},[1,2,3].map(value=>h("option",{value,selected:value===config.settings.memory_relation_depth},`${value} 跳`)))),
+      numberField("删除后保留期", {name:"deleted_retention",min:1,max:365,required:true,value:config.settings.memory_deleted_retention_days??7}, "天"),
     ]));
   setHeaderActions(saveButton());
   setContent(pageTabs("memory-settings", memoryTabs), policyForm);
@@ -1096,9 +1180,9 @@ function renderMemorySettings(v2, factualLayers) {
 function moodPanel(mood, fractionField) {
   const emotionLabels=mood?.emotion_labels || {};
   const profileFields=(values={},arousal=null)=>[
-    h("details",{},h("summary",{},"具体情绪分量"),
+    h("details",{},h("summary",{},"情绪分量"),
       h("div",{class:"filter-bar"},Object.entries(emotionLabels).map(([key,label])=>fractionField(`emotion_${key}`,label,values[key]??0)))),
-    h("label",{class:"field"},"平静／激动程度",h("input",{name:"arousal",type:"number",min:0,max:1,step:"any",value:arousal??""}))];
+    numberField("激动程度", {name:"arousal",min:0,max:1,step:"any",value:arousal??""})];
   const readProfile=form=>({emotions:Object.fromEntries(Object.keys(emotionLabels).map(key=>[key,Number(form.get(`emotion_${key}`))]).filter(([,value])=>value>0)),
     arousal:form.get("arousal")===""?null:Number(form.get("arousal"))});
   const describeEmotions=values=>Object.entries(values||{}).filter(([,value])=>value>=.005)
@@ -1120,7 +1204,7 @@ function moodPanel(mood, fractionField) {
         h("div",{},h("p",{class:"item-text"},`${change.kind==="explicit_recall"?"主动回想：":change.kind==="chat"?"聊天互动：":""}${change.reason || "未记录原因"}`),
           h("p",{class:"hint"},`${date(change.time)}${change.memory_id?` · 关联记忆 · 版本 ${change.memory_revision ?? "—"}`:""}`))):[h("p",{class:"hint"},"暂无近期变化依据")])),
       h("div",{class:"item-actions"},
-        button("调整",()=>showEditor("调整当前心情",[fractionField("valence","方向（-1至1）",mood.valence,-1,1),fractionField("intensity","强度（0至1）",mood.intensity),...profileFields(mood.emotions,mood.arousal)],
+        button("调整",()=>showEditor("调整当前心情",[fractionField("valence","情绪方向",mood.valence,-1,1),fractionField("intensity","情绪强度",mood.intensity),...profileFields(mood.emotions,mood.arousal)],
           form=>api("mood","POST",{revision:config.revision,operation_id:crypto.randomUUID(),valence:Number(form.get("valence")),intensity:Number(form.get("intensity")),...readProfile(form)}))),
         button("恢复平静",async()=>{if(!await confirmDialog("恢复平静", "确定重置当前心情并恢复平静？", "确认重置"))return;await api("mood","POST",{revision:config.revision,operation_id:crypto.randomUUID(),reset:true});await loadMemories();})));
 }
@@ -1142,8 +1226,7 @@ async function renderMemories(seq, requestedOffset) {
     return requestedOffset;
   }
   const layerOptions=["core","feeling","context","recent_batches",...factualLayers];
-  const fractionField=(name,label,value,min=0,max=1)=>h("label",{class:"field"},label,
-    h("input",{name,type:"number",min,max,step:"any",value,required:true}));
+  const fractionField=(name,label,value,min=0,max=1)=>numberField(label, {name,min,max,step:"any",value,required:true});
   const moodOnly = v2 && showMood;
   const filters = {query:memoryQuery};
   if (memoryTier) filters.tier = memoryTier;
@@ -1209,21 +1292,21 @@ async function renderMemories(seq, requestedOffset) {
         item.memory_retention_status ? h("span",{},item.memory_retention_status==="active"?`预计达到阈值：${date(item.memory_threshold_at)}`:
           ({protected:"人工保护，不自动遗忘",disabled:"未启用自动遗忘",no_decay:"当前不衰减",reached:"已达遗忘阈值",out_of_range:"超出日期范围",unavailable:"不参与读取"})[item.memory_retention_status]) : null,
         item.memory_retention_status ? h("span",{},`最近增强：${item.memory_last_reinforced_at==null?"暂无":date(item.memory_last_reinforced_at)}`) : null)) : null,
-    ...[["distillation_sources","提炼来源"],["distillation_targets","已提炼的要点"]].map(([key,label])=>
-      item[key]?.length?h("details",{},h("summary",{},`${label}（${item[key].length}）`),
+    ...[["distillation_sources","提炼来源"],["distillation_targets","提炼要点"]].map(([key,label])=>
+      item[key]?.length?h("details",{},h("summary",{},`${label} · ${item[key].length}`),
         ...item[key].map(link=>h("div",{},h("p",{class:"hint"},`原版本 ${link.revision ?? "—"} · ${date(link.created_at)} · ${link.current?"版本一致":"记录已变化，保留原提炼关系"}`),
           h("p",{class:"item-text"},link.content || "原版本内容不在此展示。")))):null),
-    item.relations?.length?h("details",{},h("summary",{},`记忆关联（${item.relations.length}）`),
+    item.relations?.length?h("details",{},h("summary",{},`记忆关联 · ${item.relations.length}`),
       ...item.relations.map(link=>h("div",{},
         h("p",{class:"hint"},({duplicate:"内容重复",correction:"前后纠正",related:"相关经历"})[link.kind] || "记忆关联"),
         h("p",{class:"item-text"},link.summary),
         h("p",{class:"item-text"},`关联原文：${(link.source_id===item.id?link.target_content:link.source_content) || "—"}`),
-        h("p",{class:"hint"},`关联时版本：${link.source_revision ?? "—"} / ${link.target_revision ?? "—"}；原记忆修改后自动失效`)))):null,
+          h("p",{class:"hint"},`版本 ${link.source_revision ?? "—"} / ${link.target_revision ?? "—"} · 修改原记忆后关联失效`)))):null,
     h("div",{class:"item-actions"},button("编辑",()=>showEditor("编辑记忆",[
       editorField("content","记忆内容",item.content,"textarea"), editorField("tags","标签",item.tags.join("，")),
       ...(item.tier==="feeling"?[]:[h("label",{class:"field"},"层级",h("select",{name:"tier"},
         (item.tier==="core"?["core"]:factualLayers).map(value=>h("option",{value,selected:value===item.tier},textLabel(value)))))]),
-      ...(item.dynamics_version===2?[fractionField("significance","初始意义强度（0至1）",item.initial_meaning_strength)]:[])],
+        ...(item.dynamics_version===2?[fractionField("significance","初始意义强度",item.initial_meaning_strength)]:[])],
       form=>{
         const changes={revision:item.revision,content:form.get("content"),tags:String(form.get("tags")).split(/[,，]/).map(x=>x.trim()).filter(Boolean)};
         if(form.has("tier"))changes.tier=form.get("tier");
@@ -1236,7 +1319,7 @@ async function renderMemories(seq, requestedOffset) {
       ...(memoryTier==="core"?[panel(h("div",{class:"panel-heading"},h("h2",{},"核心记忆"),
         button("新增",()=>showEditor("新增核心记忆",[editorField("content","记忆内容","","textarea")],
           form=>api("memories","POST",{config_revision:config.revision,content:form.get("content"),tier:"core"})))),
-        h("a",{href:"#persona"},"修改固定核心人设 →"))]:[]),
+        h("a",{href:"#persona"},"编辑核心人设 →"))]:[]),
       h("div",{class:"memory-list"},items.length?items:empty("尚无符合条件的记忆")),
       pager(data.total, nextOffset));
   return nextOffset;
@@ -1281,7 +1364,7 @@ function stickerSettingsForm(item) {
   if (!item?.settings?.length) return panel(h("p", {}, "当前表情包插件没有可修改的设置。"),
     h("a", {class:"action", href:"#capabilities"}, "管理能力"));
   const form = configForm(changes => saveSkillSettings(item, changes), item.config, "表情包设置已保存。");
-  form.append(configSection("自动收集容量", "仅限制自动收集，精选库不受影响。", skillSettingsFields(item)));
+  form.append(configSection("自动收集上限", "精选库不受限制。", skillSettingsFields(item)));
   setHeaderActions(saveButton());
   return form;
 }
@@ -1328,7 +1411,7 @@ async function renderStickers(seq, nextOffset) {
   const counts = result.counts || {};
   const select = h("select", {"aria-label":"表情包类别", onChange:() => {stickerCategory = select.value; offset = 0; run(loadStickers);}},
     h("option", {value:""}, "全部类别"),
-    categories.items.map(item => h("option", {value:item.name, selected:item.name === stickerCategory}, `${item.name || "未分类"}（${item.count ?? 0}）`)));
+    categories.items.map(item => h("option", {value:item.name, selected:item.name === stickerCategory}, `${item.name || "未分类"} · ${item.count ?? 0}`)));
   const fileInput = h("input", {
     type: "file",
     accept: "image/png,image/jpeg,image/webp,image/gif",
@@ -1367,7 +1450,7 @@ async function renderStickers(seq, nextOffset) {
         moveAction,
         button("编辑", () => showEditor("编辑表情包", [
           editorField("category", "类别", item.category),
-          editorField("meaning", "明确含义", item.meaning, "textarea"),
+          editorField("meaning", "含义", item.meaning, "textarea"),
           editorField("tags", "标签", item.tags.join("，")),
         ], form => api("stickers/" + item.id, "PATCH", {
           revision: item.revision,
@@ -1389,14 +1472,13 @@ async function renderStickers(seq, nextOffset) {
       h("div", {class:"filter-bar"}, scopeSelect(false, loadStickers), select,
         stickerCollection === "curated" && importButton)),
     importReason && h("p", {class:"warning"}, importReason),
-    items.length ? h("div", {class:"sticker-grid"}, items) : empty(stickerCollection === "curated"
-      ? (importButton.disabled ? "精选库为空" : "精选库为空，可导入本地图片。") : "自动收集库为空"),
+    items.length ? h("div", {class:"sticker-grid"}, items) : empty(stickerCollection === "curated" ? "精选库为空" : "暂无自动收集的表情包"),
     pager(result.total, nextOffset));
   return nextOffset;
 }
 function memberNameEditor(item, allScopes, seq, nameInputs) {
   const input = h("input", {type:"text", value:item.preferred_name || "", maxLength:64,
-    placeholder:"留空可清除", "aria-label":`${formatScope(item.group_id)} ${item.user_id} 的常用称呼`});
+    placeholder:"留空保存可清除", "aria-label":`${formatScope(item.group_id)} ${item.user_id} 的常用称呼`});
   if (!nameInputs.has(item.user_id)) nameInputs.set(item.user_id, []);
   const matching = nameInputs.get(item.user_id);
   matching.push(input);
@@ -1426,7 +1508,7 @@ async function renderRecords(seq, requestedOffset) {
   if (seq !== navSeq) return;
   let headings, rows;
   if (resource==="events") {
-    headings=["时间","类型","简短说明","详情"];
+    headings=["时间","类型","摘要","详情"];
     rows=result.items.map(item=>[date(item.time),textLabel(item.kind),formatError(item.summary || item.reason || item.message),
       formatEventDetails(item.details) || "—"]);
   } else if(resource==="messages") {
@@ -1436,20 +1518,19 @@ async function renderRecords(seq, requestedOffset) {
   } else if(resource==="members") {
     const allScopes = scopes.members === "all";
     const nameInputs = new Map();
-    headings=["用户标识","当前昵称",allScopes ? "常用称呼（全部会话）" : "常用称呼（本会话）","昵称历史"];
+    headings=["用户标识","当前昵称",allScopes ? "全局称呼" : "本会话称呼","昵称历史"];
     rows=result.items.map(item=>[
       h("div",{},item.user_id,allScopes ? h("span",{class:"row-note"},formatScope(item.group_id)) : null),
       item.display_name || item.nickname || "—", memberNameEditor(item, allScopes, seq, nameInputs),
       (item.aliases || []).join("、") || "—"]);
-    setContent(memoryHeader(), h("small", {}, "留空保存可清除常用称呼。"),
-      table(headings, rows, "暂无成员", true), pager(result.total ?? rows.length, nextOffset));
+    setContent(memoryHeader(), table(headings, rows, "暂无成员", true), pager(result.total ?? rows.length, nextOffset));
     return nextOffset;
   } else {
     headings=["时间 / 类型","状态","最近情况","操作"];
     rows=result.items.map(item=>[h("div",{},textLabel(item.kind),h("p",{class:"hint"},date(item.created_at))),item.kind==="delivery"&&item.state==="held"?"等待发送":textLabel(item.state),
       h("div",{},formatError(item.last_error),h("p",{class:"hint"},`已领取 ${item.attempts ?? 0} 次 · 失败 ${item.failed_rounds ?? 0} 轮`
         + (item.content_corrections ? ` · 内容复核 ${item.content_corrections} 轮` : "")),
-        item.failure_history?.length ? h("details",{},h("summary",{},"查看处理明细"),
+        item.failure_history?.length ? h("details",{},h("summary",{},"处理明细"),
           h("ul",{},item.failure_history.map(note=>h("li",{},`${date(note.time)} · ${textLabel(note.stage)} · ${formatError(note.reason)}`)))) : null),
       ["needs_attention","retry_wait"].includes(item.state)?button("重试",async()=>{await api(`jobs/${item.id}/retry`,"POST",{});await loadRecords();}):"—"]);
   }
@@ -1464,7 +1545,7 @@ async function renderRecords(seq, requestedOffset) {
     }),
   ] : [];
   const counts = summary?.items.length ? h("details",{class:"popover-details"},
-    h("summary",{},`故障汇总（${summary.items.reduce((acc,x)=>acc+x.retrying+x.stopped,0)}）`),
+    h("summary",{},`故障汇总 · ${summary.items.reduce((acc,x)=>acc+x.retrying+x.stopped,0)}`),
     h("div",{class:"popover-panel"},table(["故障原因","等待重试","已停止"],
       summary.items.map(item=>[item.category,item.retrying,item.stopped])))) : null;
   const totalCount = result.total ?? result.items.length;
@@ -1513,7 +1594,7 @@ async function refresh({force = true, viewOnly = false, nextOffset = offset} = {
     if (["memories","records","members","stickers"].includes(page)) conversationChoices(page === "memories");
     const environment = $("#environment");
     environment.hidden = !status.preview_mode;
-    environment.textContent = status.preview_mode ? "预览模式 · 使用测试配置，外部通道和消息发送已关闭。" : "";
+    environment.textContent = status.preview_mode ? "预览模式 · 使用测试配置，已关闭外部通道和消息发送。" : "";
     document.body.dataset.page = page;
     updateStatus(status);
     setHeaderActions();

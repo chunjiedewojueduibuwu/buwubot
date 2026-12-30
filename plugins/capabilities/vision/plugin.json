@@ -4,11 +4,11 @@
   "id": "vision",
   "name": "视觉理解",
   "version": "1.0.0",
-  "description": "理解来图、转发图片和视频画面，为其他已启用的插件提供识图能力。",
+  "description": "识别聊天图片、转发图片和视频画面。",
   "provides": [{"name": "vision.understand", "version": 1}],
   "settings": [
-    {"name": "vision_model", "label": "专用视觉模型（留空使用辅助模型，未配置时使用主模型）", "type": "string", "default": ""},
-    {"name": "vision_base_url", "label": "专用接口地址（可选，留空复用主模型网关）", "type": "string", "default": ""},
-    {"name": "vision_api_key", "label": "专用接口密钥（可选，留空复用主模型密钥）", "type": "string", "default": "", "secret": true}
+    {"name": "vision_model", "label": "视觉模型", "type": "string", "default": ""},
+    {"name": "vision_base_url", "label": "接口地址", "type": "string", "default": ""},
+    {"name": "vision_api_key", "label": "接口密钥", "type": "string", "default": "", "secret": true}
   ]
 }

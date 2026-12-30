@@ -1,11 +1,28 @@
 """Exercise real view loaders with controllable responses and a small DOM stand-in."""
 
+import json
 import re
 import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
+
+
+def test_bundled_settings_use_short_labels():
+    from buwubot.learning_activity import SETTINGS_SECTIONS
+    from buwubot.qq_activity import QQ_SETTINGS_SECTIONS
+
+    sections = [*QQ_SETTINGS_SECTIONS, *SETTINGS_SECTIONS]
+    labels = [field["label"] for section in sections for field in section["fields"]]
+    plugins = Path(__file__).parents[1] / "plugins"
+    for folder in ("capabilities/vision", "capabilities/stickers", "skills/bilibili_video",
+                   "skills/dice", "skills/media_gen", "skills/web_search"):
+        manifest = json.loads((plugins / folder / "plugin.json").read_text(encoding="utf-8"))
+        labels.extend(field["label"] for field in manifest["settings"])
+    assert {"视觉模型", "接口地址", "接口密钥", "每段时长", "最大并发", "默认骰面", "表情包上限"} <= set(labels)
+    for label in labels:
+        assert 2 <= len(label) <= 6 and not re.search(r"[（）()]", label), label
 
 
 def run_web_ui_checks(checks):
@@ -134,6 +151,7 @@ def test_async_views_and_conversation_isolation():
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(page, "records");
   assert.equal($("#feature-nav").children.length, 0);
+  assert.ok(!$("#feature-group").open);
   assert.ok(!Object.hasOwn(pages, "stickers"));
   const initialFetch = fetch;
   const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -178,9 +196,38 @@ def test_async_views_and_conversation_isolation():
     if (!["tools","capabilities","activities"].includes(view)) {
       assert.ok($("#header-extra").children.at(-1).children.includes("保存"));
     }
-    if (view === "runtime") assert.equal($("#content").elements.bedtime.type, "time");
+    const fields = $("#content").elements;
+    for (const label of nodesInView().filter(n => n.localName === "label")) {
+      const title = label.children.find(value => typeof value === "string");
+      assert.match(title, /^[^（）()]{2,6}$/);
+    }
+    if (view === "config") {
+      assert.ok(control("接口地址") && control("接口密钥") && control("请求超时"));
+      assert.match(fields.chat_gateway_model.placeholder, /逗号/);
+      assert.equal(fields.model_timeout_seconds.placeholder, "5–600");
+      assert.ok(fields.model_timeout_seconds.parent.children[1].children.includes("秒"));
+    }
+    if (view === "runtime") {
+      assert.equal(fields.bedtime.type, "time");
+      assert.ok(fields.retention_days.parent.children[1].children.includes("天"));
+    }
   }
   assert.ok($("#live-status").children.includes("运行中"));
+  config.settings.memory_policies = {recent:{strategy:"recency", half_life_minutes:30, forget_threshold:0.01,
+    reinforcement_gain:0.15, merge_recall_gain:0.05, distilled_secondary_days:14, distilled_important_days:30}};
+  config.memory_dynamics_defaults = {minimum_half_life:60};
+  renderMemorySettings(true, ["recent"]);
+  assert.ok(control("基准半衰期") && control("遗忘阈值") && control("提炼后原记忆的半衰期"));
+  assert.equal($("#content").elements.forget_recent.value, 1);
+  const parameters = nodesInView().filter(n => n["data-dynamics-layer"] === "recent");
+  assert.equal(new Set(parameters.map(n => n["data-key"])).size, 22);
+  const minimum = parameters.find(n => n["data-key"] === "minimum_half_life");
+  assert.equal(minimum.value, 60);
+  assert.ok(minimum.parent.children[1].children.includes("秒"));
+  renderMemorySettings(false, ["recent"]);
+  assert.ok(control("提炼为次要") && control("提炼为重要") && !control("遗忘曲线"));
+  delete config.settings.memory_policies;
+  delete config.memory_dynamics_defaults;
   for (const [view, resource] of [["activities","activity-plugins"],["tools","skill-plugins"],["capabilities","skill-plugins"]]) {
     page = view;
     const uploads = [];
@@ -217,11 +264,15 @@ def test_async_views_and_conversation_isolation():
   assert.match(messages, /skill:base/);
   assert.ok(!blocked.querySelector(".dependency-pill"));
   assert.match(messages, /请先卸载 skill:client/);
-  assert.ok(controls.some(n => n.href === "#activity-qq"));
+  const cardSettings = item => [...pluginCard(item).descendants()].find(n => n.children.includes("设置"));
+  const cardActions = card => card.querySelector(".item-actions").children.map(n => n.children[0]);
+  assert.deepEqual(cardActions(blocked), ["启用","卸载"]);
+  assert.ok(!controls.some(n => n.href === "#activity-qq"));
   assert.ok(controls.some(n => n.disabled && n.title.includes("skill:base")));
   assert.ok(controls.some(n => n.disabled && n.title.includes("skill:client")));
   const provider = pluginCard({...activity, installed:true, enabled:true, active:true,
     enabled_dependents:["skill:child"], can_disable:false});
+  assert.deepEqual(cardActions(provider), ["停用","卸载"]);
   assert.ok([...provider.descendants()].some(n => n.disabled && n.title.includes("skill:child")));
   assert.equal(pluginStatus({active:true, enabled:true}), "运行中");
   assert.equal(pluginStatus({active:false, enabled:true}), "已启用");
@@ -345,6 +396,10 @@ def test_async_views_and_conversation_isolation():
   await loadActivityNavigation(true);
   page = "activity-demo";
   await refresh({viewOnly:true});
+  const noActivityBreadcrumb = () => {
+    assert.ok(!control("活动插件") && !nodesInView().some(n => n.href === "#activities"));
+  };
+  noActivityBreadcrumb();
   const save = $("#header-extra").children[0];
   assert.equal(save.type, "submit");
   assert.equal(save.form, "page-form");
@@ -363,8 +418,8 @@ def test_async_views_and_conversation_isolation():
   const learning = {...activity, id:"learning", page_id:"learning", installed:true, name:"自主学习",
     background:true, status_message:"等待学习来源", enabled_setting:"learning_enabled", enabled:false,
     settings_sections:[{title:"学习安排", fields:[
-      {key:"learning_enabled", type:"checkbox", label:"启用自主学习"},
-      {key:"learning_sources", type:"textarea", label:"资料地址"},
+      {key:"learning_enabled", type:"checkbox", label:"自主学习"},
+      {key:"learning_sources", type:"textarea", label:"资料地址", placeholder:"每行一个公开 HTTPS 地址"},
       {key:"learning_segment_seconds", type:"number", label:"每段时长", bounds:[10,300]}
     ]}]};
   fetch = async url => url === "/api/plugins"
@@ -372,6 +427,8 @@ def test_async_views_and_conversation_isolation():
   await loadActivityNavigation(true);
   const group = $("#feature-group");
   assert.equal(group.hidden, false);
+  assert.ok(!group.open);
+  assert.ok(!cardSettings(learning));
   const links = $("#feature-nav").children;
   assert.deepEqual(links.map(link => link.href), ["#activity-qq", "#activity-learning", "#activity-demo"]);
   const paths = links.map(link => link.children[0].children[0].d);
@@ -380,6 +437,11 @@ def test_async_views_and_conversation_isolation():
   group.open = false;
   await loadActivityNavigation(true);
   assert.equal(group.open, false);
+  location.hash = "#activity-qq";
+  await navigate();
+  assert.ok(group.open);
+  noActivityBreadcrumb();
+  group.open = false;
   location.hash = "#activity-demo";
   await navigate();
   assert.ok(group.open);
@@ -397,9 +459,12 @@ def test_async_views_and_conversation_isolation():
   await loadActivityNavigation(true);
   page = "activity-learning";
   await refresh({viewOnly:true});
+  noActivityBreadcrumb();
   assert.ok(visibleLabels().includes("等待学习来源") && !visibleLabels().includes("未连接"));
   const learningForm = nodesInView().find(n => n.id === "page-form");
   assert.equal(learningForm.elements.learning_segment_seconds.max, 300);
+  assert.equal(learningForm.elements.learning_segment_seconds.placeholder, "10–300");
+  assert.match(learningForm.elements.learning_sources.placeholder, /HTTPS/);
   learningForm.elements.learning_enabled.checked = true;
   learningForm.elements.learning_sources.value = "https://example.org/a,b\nhttps://example.org/c";
   learningForm.input();
@@ -480,10 +545,10 @@ def test_async_views_and_conversation_isolation():
   assert.equal(offset, 0);
   assert.equal($("#content").getAttribute("aria-busy"), "false");
 
-  const library = {kind:"capability", id:"stickers", name:"表情包库", installed:true, active:true,
+  const library = {kind:"capability", id:"stickers", name:"表情包库", installed:true, enabled:true, active:true,
     revision:2, config:{sticker_total:75, sticker_per_category:20}, settings:[
-      {name:"sticker_total", label:"表情包总上限", type:"integer", default:200},
-      {name:"sticker_per_category", label:"单分类上限", type:"integer", default:20}],
+      {name:"sticker_total", label:"表情包上限", type:"integer", default:200},
+      {name:"sticker_per_category", label:"每类上限", type:"integer", default:20}],
     provides:[{name:"reply.stickers", version:1}]};
   fetch = async () => response({items:[library, {...activity, installed:true}]});
   await loadActivityNavigation(true);
@@ -491,17 +556,23 @@ def test_async_views_and_conversation_isolation():
   assert.equal(pages.stickers, "表情包");
   assert.equal($("#feature-nav").children[1].href, "#activity-qq");
   assert.equal(group.hidden, false);
-  page = "stickers";
+  assert.deepEqual(cardActions(pluginCard(library)), ["停用","卸载"]);
+  assert.ok(!cardSettings({...library, enabled:false, active:false}));
+  group.open = false;
+  location.hash = "#stickers";
   const importControl = () => control("导入");
   const uploaded = [];
   fetch = async (url, options) => {
+    if (url === "/api/config" || url === "/api/status") return initialFetch(url);
     if (options.method === "POST") {
       uploaded.push([url, JSON.parse(options.body)]);
       return response({item:{bot_id:"local"}});
     }
     return response({items:[], total:0, can_import:true, import_reason:""});
   };
-  await refresh({viewOnly:true});
+  await navigate();
+  assert.equal(page, "stickers");
+  assert.ok(group.open);
   const stickerTabs = () => $("#content").querySelector(".record-tabs").children;
   assert.deepEqual(stickerTabs().map(tab => tab.children[0]), ["自动收集", "精选库", "设置"]);
   assert.equal(stickerTabs()[0]["aria-pressed"], "true");
@@ -568,19 +639,14 @@ def test_async_views_and_conversation_isolation():
     Object.assign(library.config, body.changes);
     return response(library);
   };
-  const cardSettings = item => [...pluginCard(item).descendants()].find(n => n.children.includes("设置"));
-  const stickerLink = cardSettings(library);
-  assert.equal(stickerLink.href, "#stickers");
-  page = "capabilities";
-  stickerLink.click({currentTarget:stickerLink});
-  location.hash = stickerLink.href;
-  await navigate();
-  assert.equal(page, "stickers");
+  const settingsButton = stickerTabs()[2];
+  await settingsButton.click({currentTarget:settingsButton});
   assert.equal(stickerTabs()[2]["aria-pressed"], "true");
   const editor = $("#editor"), submitter = $("#header-extra").children[0];
   const form = nodesInView().find(node => node.id === submitter.form);
   assert.ok(!editor.open && form);
   const capacities = form.elements;
+  assert.ok(control("表情包上限") && control("每类上限"));
   assert.equal(capacities.sticker_total.value, 75);
   assert.equal(capacities.sticker_per_category.value, 20);
   assert.equal(capacities.sticker_total.max, 10000);
@@ -616,13 +682,34 @@ def test_async_views_and_conversation_isolation():
   assert.ok(!Object.hasOwn(pages, "stickers"));
 
   $("#edit-form").append(h("button", {type:"submit"}));
-  const visionButton = cardSettings({kind:"capability", id:"vision", name:"视觉理解", config:{},
-    settings:[{name:"vision_model", type:"string"}, {name:"vision_base_url", type:"string"}]});
+  const vision = {kind:"capability", id:"vision", name:"视觉理解", config:{},
+    settings:[{name:"vision_model", type:"string", label:"专用视觉模型（留空使用辅助模型）"},
+      {name:"vision_base_url", type:"string", label:"接口地址"},
+      {name:"vision_api_key", type:"string", label:"接口密钥", secret:true}]};
+  const visionButton = cardSettings(vision);
   await visionButton.click({currentTarget:visionButton});
   assert.ok(editor.open);
-  assert.equal($("#edit-fields").elements.vision_model.autofocus, true);
-  assert.ok(!$("#edit-fields").elements.vision_base_url.autofocus);
+  const visionFields = $("#edit-fields").elements;
+  assert.equal(visionFields.vision_model.autofocus, true);
+  assert.equal(visionFields.vision_model.parent.children[0], "视觉模型");
+  assert.equal(visionFields.vision_base_url.placeholder, "留空复用主模型网关");
+  assert.ok(!visionFields.vision_base_url.autofocus);
+  assert.equal(visionFields.vision_api_key.type, "password");
+  assert.equal(visionFields.vision_api_key.placeholder, "留空复用主模型密钥");
   editor.close();
+  const savedKey = skillSettingsFields({...vision, secret_fields_set:["vision_api_key"]})[2].elements;
+  assert.equal(savedKey.vision_api_key.value, "");
+  assert.match(savedKey.vision_api_key.placeholder, /留空保留/);
+  assert.equal(savedKey.__clear_vision_api_key.type, "checkbox");
+  for (const [id, name, type, placeholder] of [
+    ["dice", "max_dice_count", "integer", "1–500"], ["web_search", "max_results", "integer", "1–10"],
+    ["media_gen", "image_timeout", "integer", "15–300"], ["bilibili_video", "asr_python", "string", "Python"],
+  ]) {
+    const settings = cardSettings({...skill, id, name:id, config:{}, settings:[{name, type, label:"选项"}]});
+    await settings.click({currentTarget:settings});
+    assert.ok(editor.open && $("#edit-fields").elements[name].placeholder.includes(placeholder));
+    editor.close();
+  }
   const note = h("textarea", {name:"note"});
   showEditor("编辑", [h("input", {type:"hidden"}), h("input", {disabled:true}), note], () => {});
   assert.equal(note.autofocus, true);
@@ -738,6 +825,7 @@ def test_async_views_and_conversation_isolation():
   settings.private_ids = [];
   qqTab = "sessions";
   await loadChannels(activity);
+  noActivityBreadcrumb();
   const addSession = $("#content").querySelector(".channel-add");
   const sessionTable = $("#content").querySelector(".table-wrap");
   assert.ok(addSession && sessionTable && nodesInView().indexOf(addSession) < nodesInView().indexOf(sessionTable));
@@ -752,6 +840,7 @@ def test_async_views_and_conversation_isolation():
   assert.equal($("#content").children, content);
   assert.equal(dirty, true);
   assert.equal($("#content").elements.owner_initiative_interval_minutes.max, 1440);
+  assert.ok($("#content").elements.owner_initiative_interval_minutes.parent.children[1].children.includes("分钟"));
 
   settings.embedding_provider = "api";
   await loadConfig("retrieval", navSeq);
@@ -790,7 +879,7 @@ def test_static_navigation_only_exposes_core_pages():
     assert 'href="#chat" data-page="chat"' in html
     assert not re.search(r'<(?:link|script|img) [^>]*(?:src|href)="(?:https?:)?//', html)
     assert 'href="#members"' not in html
-    group = re.search(r'<details id="feature-group" open hidden>(.*?)</details>', html, re.DOTALL)
+    group = re.search(r'<details id="feature-group" hidden>(.*?)</details>', html, re.DOTALL)
     assert group and '<summary ' in group[1] and 'aria-controls="feature-nav"' in group[1]
     assert '<div id="feature-nav"></div>' in group[1]
     assert "capability-nav" not in html and "扩展功能" in group[1]

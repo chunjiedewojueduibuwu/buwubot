@@ -9,18 +9,18 @@ from .video_links import legacy_learning_video
 WAITING_FOR_SOURCE = "等待学习来源，请启用提供 learning.read v1 的插件"
 
 SETTINGS_SECTIONS = [
-    {"title": "学习安排", "description": "聊天和记忆任务优先。空闲时按学习方向选择资料。",
+    {"title": "学习安排", "description": "聊天和记忆任务优先。",
      "fields": [
-         {"key": "learning_enabled", "label": "启用自主学习", "type": "checkbox"},
-         {"key": "learning_segment_seconds", "label": "每段时长（秒）", "type": "number", "bounds": [10, 300]},
-         {"key": "learning_topics", "label": "学习方向", "type": "textarea", "hint": "每行一个方向，最多 12 个。"},
+         {"key": "learning_enabled", "label": "自主学习", "type": "checkbox"},
+         {"key": "learning_segment_seconds", "label": "每段时长", "type": "number", "bounds": [10, 300]},
+         {"key": "learning_topics", "label": "学习方向", "type": "textarea", "placeholder": "每行一个，最多 12 个"},
          {"key": "learning_sources", "label": "资料地址", "type": "textarea",
-          "hint": "每行一个公开 HTTPS 地址，最多 30 个。可留空，由来源插件发现资料。"},
+          "placeholder": "每行一个公开 HTTPS 地址，最多 30 个", "hint": "留空由来源插件查找资料。"},
      ]},
-    {"title": "休眠", "description": "学习期间可延长空闲轮询间隔，收到呼叫时恢复查看。",
+    {"title": "休眠", "description": "学习时减少轮询，收到呼叫后恢复。",
      "fields": [
-         {"key": "learning_extend_sleep", "label": "允许延长休眠", "type": "checkbox"},
-         {"key": "learning_sleep_max_seconds", "label": "最长休眠时间（秒）", "type": "number", "bounds": [60, 14400]},
+         {"key": "learning_extend_sleep", "label": "延长休眠", "type": "checkbox"},
+         {"key": "learning_sleep_max_seconds", "label": "最长休眠", "type": "number", "bounds": [60, 14400]},
      ]},
 ]
 

@@ -5,7 +5,7 @@
   "id": "bilibili_video",
   "name": "B站视频读取",
   "version": "1.2.2",
-  "description": "分段读取公开字幕和音轨语音，启用视觉理解后可读取画面。保存进度并支持中断续做，不读取评论、弹幕或私信。",
+  "description": "分段读取公开字幕、语音和画面，支持断点续读。",
   "entrypoint": "main.py",
   "files": ["asr_worker.py"],
   "provides": [
@@ -86,25 +86,25 @@
   "settings": [
     {
       "name": "allow_frames",
-      "label": "读取视频画面（需要启用视觉理解）",
+      "label": "画面识别",
       "type": "boolean",
       "default": true
     },
     {
       "name": "allow_audio",
-      "label": "读取音轨语音",
+      "label": "语音转写",
       "type": "boolean",
       "default": true
     },
     {
       "name": "asr_python",
-      "label": "本地语音转写环境的 Python 路径",
+      "label": "解释器路径",
       "type": "string",
       "default": ""
     },
     {
       "name": "asr_model_dir",
-      "label": "已准备的本地语音模型目录",
+      "label": "语音模型目录",
       "type": "string",
       "default": ""
     }

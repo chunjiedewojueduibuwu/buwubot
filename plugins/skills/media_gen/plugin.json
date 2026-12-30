@@ -5,7 +5,7 @@
   "id": "media_gen",
   "name": "生图与视频",
   "version": "1.1.3",
-  "description": "支持 .img / .画图 生图（含附带或引用原图参考）与 .vid / .视频 生成视频（含原图参考），同时支持自然语言聊天调用。",
+  "description": "用对话、.img 或 .vid 生成图片和视频，可附图或引用原图。",
   "entrypoint": "main.py",
   "tools": [
     {
@@ -88,56 +88,56 @@
   "settings": [
     {
       "name": "api_base_url",
-      "label": "OpenAI 兼容接口地址（如 http://127.0.0.1:3065/v1）",
+      "label": "接口地址",
       "type": "string",
       "default": ""
     },
     {
       "name": "api_key",
-      "label": "接口密钥（Bearer Token）",
+      "label": "接口密钥",
       "type": "string",
       "default": "",
       "secret": true
     },
     {
       "name": "image_model",
-      "label": "生图模型名",
+      "label": "生图模型",
       "type": "string",
       "default": "gemini-3.1-flash-image"
     },
     {
       "name": "video_model",
-      "label": "生视频模型名",
+      "label": "视频模型",
       "type": "string",
       "default": "gemini-video"
     },
     {
       "name": "image_endpoint",
-      "label": "生图接口路径（/images/generations 或 /chat/completions）",
+      "label": "生图路径",
       "type": "string",
       "default": "/images/generations"
     },
     {
       "name": "video_endpoint",
-      "label": "生视频接口路径",
+      "label": "视频路径",
       "type": "string",
       "default": "/chat/completions"
     },
     {
       "name": "max_concurrency",
-      "label": "最大并行数（1为严格串行，图片与视频共用）",
+      "label": "最大并发",
       "type": "integer",
       "default": 1
     },
     {
       "name": "image_timeout",
-      "label": "生图超时秒数（15至300）",
+      "label": "生图超时",
       "type": "integer",
       "default": 180
     },
     {
       "name": "video_timeout",
-      "label": "生视频超时秒数（30至600）",
+      "label": "视频超时",
       "type": "integer",
       "default": 600
     }

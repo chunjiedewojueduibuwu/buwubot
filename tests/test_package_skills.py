@@ -40,8 +40,8 @@ def test_bundled_skill_build_is_repeatable_and_excludes_local_files(tmp_path):
             capability_ids.append(manifest.id)
             if manifest.id == "stickers":
                 assert {f.name: (f.type, f.default, f.label) for f in manifest.settings} == {
-                    "sticker_total": ("integer", 200, "表情包总上限"),
-                    "sticker_per_category": ("integer", 20, "单分类上限"),
+                    "sticker_total": ("integer", 200, "表情包上限"),
+                    "sticker_per_category": ("integer", 20, "每类上限"),
                 }
             assert set(archive.namelist()) == {*manifest.package_files, 'README.md'}
     assert {'vision', 'stickers'} <= set(capability_ids)

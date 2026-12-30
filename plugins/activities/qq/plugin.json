@@ -4,7 +4,7 @@
   "id": "qq",
   "name": "QQ 聊天",
   "version": "1.0.0",
-  "description": "接入 QQ 群聊与私聊（基于 OneBot v11），安装后在侧边栏「活动范围」中管理连接与会话授权。",
+  "description": "通过 OneBot v11 接入已授权的 QQ 群聊和私聊。",
   "channel_id": "qq",
   "provides": [
     {"name": "message.private.send", "version": 1},

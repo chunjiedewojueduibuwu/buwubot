@@ -397,9 +397,12 @@ select { padding-right: 22px; text-overflow: ellipsis; }
 input::placeholder, textarea::placeholder { color: var(--ink-4); }
 textarea { width: 100%; resize: vertical; }
 input[type="checkbox"] { width: 17px; height: 17px; flex: none; accent-color: var(--accent); margin: 0; }
-.field { display: flex; flex-direction: column; gap: 7px; color: var(--ink-2); font-size: 13px; }
+.field, .field-label { display: flex; flex-direction: column; gap: 7px; color: var(--ink-2); font-size: 13px; }
 .field :is(select, textarea, input:not([type="checkbox"])) { width: 100%; font-size: 14px; }
 .field small { font-size: 12px; }
+.field-value { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+.field-value input { min-width: 0; }
+.field-value small { color: var(--ink-3); }
 .field > label:has(input[type="checkbox"]), .check-field { display: flex; align-items: center; gap: 10px; min-height: 40px; cursor: pointer; }
 .field:has(.check-field) { align-self: center; }
 .form-grid, :is(fieldset, details, #edit-fields) .filter-bar {
@@ -416,6 +419,8 @@ input[type="checkbox"] { width: 17px; height: 17px; flex: none; accent-color: va
 .policies > .filter-bar .field { flex: 1 1 190px; }
 .policies legend { padding: 0 8px; }
 .policies fieldset .filter-bar { margin: 0; }
+.policies .policy-group { margin-top: 20px; }
+.policies .policy-group .filter-bar { margin-top: 12px; }
 .policies details.panel { padding-block: 12px; }
 .policies details[open] { padding-bottom: var(--pad); }
 #sync-reason { display: block; margin-top: 16px; }
