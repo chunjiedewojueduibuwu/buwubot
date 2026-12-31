@@ -32,7 +32,9 @@ from .media_capabilities import (
     ASR,
     HOST_CAPABILITIES,
     STICKERS,
+    TTS,
     VISION,
+    normalize_tts_config,
     sticker_limits,
     validate_sticker_limits,
     vision_api_key,
@@ -259,6 +261,11 @@ class Manifest(PluginManifest):
     def validate_host_config(self, config):
         if not self.host_binding:
             return
+        if self.provides[0].name == TTS:
+            config.update(normalize_tts_config({
+                f.name: f.value(config.get(f.name, f.default)) for f in self.settings
+            }))
+            return
         for field in self.settings:
             value = field.value(config.get(field.name, field.default))
             if self.provides[0].name == ASR:
@@ -287,13 +294,20 @@ class Manifest(PluginManifest):
                 fields = {'vision_model': 'string'}  # Installed v1 packages without gateway settings.
             if (fields is None or len(self.settings) != len(fields)
                     or {f.name: f.type for f in self.settings} != fields
-                    or any(f.secret != (f.name == 'vision_api_key') for f in self.settings)):
+                    or any(f.secret != (f.name in {'vision_api_key', 'tts_api_key'})
+                           for f in self.settings)):
                 raise ValueError('unknown host capability or invalid settings')
             # A package must never choose where to send the user's inherited gateway key.
             if any(f.name == 'vision_base_url' and f.default for f in self.settings):
                 raise ValueError('vision gateway must be configured by the user')
             if cap.name == ASR and any(f.default for f in self.settings):
                 raise ValueError('speech runtime paths must be configured by the user')
+            if cap.name == TTS:
+                defaults = normalize_tts_config({f.name: f.default for f in self.settings})
+                if defaults['tts_base_url']:
+                    raise ValueError('speech synthesis URL must be configured by the user')
+                for field in self.settings:
+                    field.default = defaults[field.name]
             if cap.name == STICKERS:
                 validate_sticker_limits({f.name: f.default for f in self.settings})
             return self

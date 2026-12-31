@@ -1,0 +1,19 @@
+{
+  "format_version": 1,
+  "kind": "capability",
+  "id": "voice_tts",
+  "name": "语音合成",
+  "version": "1.0.0",
+  "description": "将回复文本合成为语音，支持云端与本地 TTS 服务。",
+  "provides": [{"name": "audio.synthesize", "version": 1}],
+  "settings": [
+    {"name": "tts_mode", "label": "引擎模式", "type": "string", "default": "openai"},
+    {"name": "tts_base_url", "label": "接口地址", "type": "string", "default": ""},
+    {"name": "tts_api_key", "label": "接口密钥", "type": "string", "default": "", "secret": true},
+    {"name": "tts_model", "label": "语音模型", "type": "string", "default": ""},
+    {"name": "tts_voice", "label": "音色标识", "type": "string", "default": ""},
+    {"name": "tts_prompt_text", "label": "参考文本", "type": "string", "default": ""},
+    {"name": "tts_speed", "label": "语速倍率", "type": "string", "default": "1.0"},
+    {"name": "tts_format", "label": "音频格式", "type": "string", "default": "mp3"}
+  ]
+}

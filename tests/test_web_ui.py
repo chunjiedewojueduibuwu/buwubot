@@ -16,7 +16,8 @@ def test_bundled_settings_use_short_labels():
     sections = [*QQ_SETTINGS_SECTIONS, *SETTINGS_SECTIONS]
     labels = [field["label"] for section in sections for field in section["fields"]]
     plugins = Path(__file__).parents[1] / "plugins"
-    for folder in ("capabilities/vision", "capabilities/stickers", "skills/bilibili_video",
+    for folder in ("capabilities/vision", "capabilities/stickers", "capabilities/voice_tts",
+                   "skills/bilibili_video",
                    "skills/dice", "skills/media_gen", "skills/web_search"):
         manifest = json.loads((plugins / folder / "plugin.json").read_text(encoding="utf-8"))
         labels.extend(field["label"] for field in manifest["settings"])
@@ -114,6 +115,58 @@ let fetch = async url => response(url === "/api/config" ?
 """
     subprocess.run([node, "-"], input=harness + script.read_text(encoding="utf-8") + checks,
                    encoding="utf-8", check=True, timeout=15)
+
+
+def test_voice_preview_uses_saved_settings_and_releases_audio():
+    manifest = Path(__file__).parents[1] / "plugins/capabilities/voice_tts/plugin.json"
+    run_web_ui_checks("const tts = " + manifest.read_text(encoding="utf-8") + r""";
+(async () => {
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  await tick();
+  $("#edit-form").append(h("button", {type:"submit"}));
+  const fields = $("#edit-fields");
+  const editor = $("#editor");
+  skillSettingsEditor({...tts, config:{}, enabled:false});
+  assert.ok(!fields.querySelector(".voice-preview"));
+  editor.close();
+  await tick();
+  skillSettingsEditor({...tts, config:{tts_mode:"fish"}, enabled:true, active:true});
+  assert.equal(fields.elements.tts_mode.localName, "select");
+  assert.equal(fields.elements.tts_mode.children.find(option => option.selected).value, "fish");
+  assert.equal(fields.elements.tts_format.children.length, 3);
+  assert.equal(fields.elements.tts_api_key.type, "password");
+  fields.elements.tts_api_key.value = "unsaved";
+  const area = fields.querySelector(".voice-preview");
+  const find = tag => [...area.descendants()].find(node => node.localName === tag);
+  const input = find("input"), play = find("button"), player = find("audio");
+  assert.equal(input.maxLength, 200);
+  assert.equal(play.type, "button");
+  assert.ok(player.hidden && player.controls);
+  input.value = "  早上好  ";
+  const requests = [], revoked = [];
+  let played = 0;
+  URL.createObjectURL = blob => "blob:" + blob;
+  URL.revokeObjectURL = url => revoked.push(url);
+  player.play = async () => { played++; };
+  player.pause = player.load = () => {};
+  fetch = async (url, opts) => {
+    requests.push([url, opts.method, JSON.parse(opts.body)]);
+    if (requests.length === 1) return {ok:false, status:400, json:async () => ({detail:"请填写接口地址"})};
+    return {ok:true, blob:async () => "audio" + requests.length};
+  };
+  await play.click({currentTarget:play});
+  assert.equal(find("small").textContent, "请填写接口地址");
+  assert.ok(!play.disabled && player.hidden);
+  await play.click({currentTarget:play});
+  assert.deepEqual(requests[1], ["/api/voice/preview", "POST", {text:"早上好"}]);
+  assert.ok(!player.hidden && player.src === "blob:audio2" && played === 1);
+  await play.click({currentTarget:play});
+  assert.deepEqual(revoked, ["blob:audio2"]);
+  editor.close();
+  await tick();
+  assert.deepEqual(revoked, ["blob:audio2", "blob:audio3"]);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+""")
 
 
 def test_stickers_omit_null_import_reason():

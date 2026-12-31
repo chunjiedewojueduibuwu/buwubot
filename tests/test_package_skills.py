@@ -17,7 +17,7 @@ def test_bundled_skill_build_is_repeatable_and_excludes_local_files(tmp_path):
     skills = module.package_skills(root, tmp_path)
     activities = module.package_activities(root, tmp_path)
     capabilities = module.package_capabilities(root, tmp_path)
-    assert (len(skills), len(capabilities), len(activities)) == (4, 3, 2)
+    assert (len(skills), len(capabilities), len(activities)) == (4, 4, 2)
     expected_skill_ids = sorted(
         Manifest.model_validate_json((d / 'plugin.json').read_text(encoding='utf-8')).id
         for d in (root / 'plugins' / 'skills').iterdir()
@@ -39,6 +39,11 @@ def test_bundled_skill_build_is_repeatable_and_excludes_local_files(tmp_path):
             manifest = Manifest.model_validate_json(archive.read('plugin.json'))
             assert manifest.plugin_type == 'capability'
             capability_ids.append(manifest.id)
+            if manifest.id == 'voice_tts':
+                assert package == tmp_path / 'capabilities/voice_tts-1.0.0.zip'
+                assert manifest.host_binding and manifest.name == '语音合成'
+                assert [(c.name, c.version) for c in manifest.provides] == [('audio.synthesize', 1)]
+                assert set(archive.namelist()) == {'plugin.json', 'README.md'}
             if manifest.id == 'asr':
                 assert package == tmp_path / 'capabilities/asr-1.0.0.zip'
                 assert manifest.host_binding and manifest.name == '语音识别'
@@ -54,7 +59,7 @@ def test_bundled_skill_build_is_repeatable_and_excludes_local_files(tmp_path):
                     "sticker_per_category": ("integer", 20, "每类上限"),
                 }
             assert set(archive.namelist()) == {*manifest.package_files, 'README.md'}
-    assert set(capability_ids) == {'vision', 'stickers', 'asr'}
+    assert set(capability_ids) == {'vision', 'stickers', 'asr', 'voice_tts'}
     assert sorted(capability_ids) == sorted(
         Manifest.model_validate_json(path.read_bytes()).id
         for path in (root / 'plugins/capabilities').glob('*/plugin.json'))

@@ -243,14 +243,15 @@ function notify(message, error = false) {
     toastExit = setTimeout(() => { toast.textContent = ""; }, 160);
   }, 3200);
 }
-async function api(path, method = "GET", body) {
+async function api(path, method = "GET", body, {audio = false, signal} = {}) {
   const scopePage = scopePages[path.split(/[?/]/)[0]];
   if (scopePage) {
     path += (path.includes("?") ? "&" : "?") + "conversation_id=" + encodeURIComponent(scopes[scopePage]);
   }
-  const response = await fetch("/api/" + path, {method, credentials:"same-origin",
+  const response = await fetch("/api/" + path, {method, credentials:"same-origin", signal,
     headers: method === "GET" ? {} : {"Content-Type":"application/json"},
     body: body === undefined ? undefined : JSON.stringify(body)});
+  if (response.ok && audio) return response.blob();
   let result;
   try { result = await response.json(); } catch { throw new Error("本机服务返回异常，请查看运行日志。"); }
   if (!response.ok) {
@@ -511,6 +512,20 @@ const pluginFieldHelp = {
     asr_python: {label:"解释器路径", placeholder:"语音环境的 Python 路径"},
     asr_model_dir: {label:"语音模型目录", placeholder:"包含 model.bin 的目录"},
   },
+  voice_tts: {
+    tts_mode: {label:"引擎模式", options:[
+      ["openai","OpenAI 兼容"], ["fish","Fish Audio / Fish-Speech"], ["gpt_sovits","GPT-SoVITS"]]},
+    tts_base_url: {label:"接口地址", placeholder:"服务前缀或完整接口地址",
+      hint:"支持本地 HTTP 或云端 HTTPS。仅填写可信地址。"},
+    tts_api_key: {label:"接口密钥", placeholder:"免鉴权服务可留空",
+      hint:"密钥会发往所填地址，切换服务时请核对或清除。"},
+    tts_model: {label:"语音模型", placeholder:"OpenAI 兼容服务的模型名"},
+    tts_voice: {label:"音色标识", placeholder:"音色名、参考 ID 或参考音频路径"},
+    tts_prompt_text: {label:"参考文本", placeholder:"GPT-SoVITS 参考音频的原文"},
+    tts_speed: {label:"语速倍率", placeholder:"0.5–2.0", hint:"默认 1.0，Fish 使用服务端语速。"},
+    tts_format: {label:"音频格式", options:[["mp3","MP3"], ["wav","WAV"], ["ogg","OGG"]],
+      hint:"选择引擎支持的格式，GPT-SoVITS 建议使用 WAV。"},
+  },
   bilibili_video: {
     allow_frames: {label:"画面识别", hint:"需启用「视觉理解」。"},
     allow_audio: {label:"语音转写", hint:"需启用「语音识别」。"},
@@ -544,6 +559,13 @@ function skillSettingsFields(item) {
   return item.settings.map(setting => {
     const {name, label, secret, type} = setting;
     const help = fields?.[name] || {};
+    const title = label && label.length <= 6 ? label : help.label || label;
+    if (help.options && !secret) {
+      const current = item.config[name] ?? setting.default;
+      const select = h("select", {name}, help.options.map(([key, text]) =>
+        h("option", {value:key, selected:key === current}, text)));
+      return labeledField(title, select, help);
+    }
     const saved = secret && configured.has(name);
     const input = h("input", {name, type:secret ? "password" : type === "boolean" ? "checkbox" : type === "integer" ? "number" : "text",
       ...(limits?.[name] ? {min:1, max:limits[name]} : {}),
@@ -552,7 +574,9 @@ function skillSettingsFields(item) {
       ...(type === "integer" ? {step:1, required:true} : {}),
       placeholder:saved ? "已保存，留空保留" : help.placeholder || (secret ? "尚未设置" : ""),
       autocomplete:secret ? "new-password" : "off"});
-    const title = label && label.length <= 6 ? label : help.label || label;
+    if (item.id === "voice_tts" && name === "tts_speed") {
+      Object.assign(input, {type:"number", min:0.5, max:2, step:"any", required:true});
+    }
     const row = labeledField(title, input, help);
     if (saved) row.append(h("label", {}, h("input", {type:"checkbox", name:"__clear_" + name}), "清除此凭证"));
     return row;
@@ -561,8 +585,68 @@ function skillSettingsFields(item) {
 function saveSkillSettings(item, changes) {
   return patchSettings(`skill-plugins/${encodeURIComponent(item.id)}/settings`, {revision:item.revision, changes});
 }
+function voicePreview() {
+  const controller = new AbortController();
+  const status = h("small", {role:"status"}, "使用已保存的设置，最多 200 字。");
+  const input = h("input", {type:"text", maxLength:200, value:"你好呀，我是小无。",
+    "aria-label":"试听短句", placeholder:"输入试听短句", onKeydown:event => {
+      if (event.key === "Enter" && !event.isComposing) {
+        event.preventDefault();
+        preview.click();
+      }
+    }});
+  const player = h("audio", {controls:true, hidden:true, "aria-label":"试听音频"});
+  let url;
+  function clearAudio() {
+    if (!url) return;
+    player.pause();
+    player.hidden = true;
+    player.removeAttribute("src");
+    player.load();
+    URL.revokeObjectURL(url);
+    url = null;
+  }
+  $("#editor").addEventListener("close", () => {
+    controller.abort();
+    clearAudio();
+  }, {once:true});
+  const preview = button("试听", async () => {
+    clearAudio();
+    status.className = "";
+    status.textContent = "正在合成…";
+    try {
+      const text = input.value.trim();
+      const blob = await api("voice/preview", "POST", text ? {text} : {},
+        {audio:true, signal:controller.signal});
+      if (controller.signal.aborted) return;
+      url = URL.createObjectURL(blob);
+      player.src = url;
+      player.hidden = false;
+      status.textContent = "使用已保存的设置。";
+      try { await player.play(); }
+      catch (error) {
+        if (controller.signal.aborted) return;
+        if (error.name === "NotAllowedError") status.textContent = "请点击播放器开始试听。";
+        else {
+          status.className = "warning";
+          status.textContent = "无法播放，请检查音频格式。";
+        }
+      }
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      status.className = "warning";
+      status.textContent = error.status ? error.message : "试听失败，请检查本机服务后重试。";
+    }
+  });
+  return h("section", {class:"field voice-preview", "aria-label":"语音试听"},
+    h("div", {class:"field-value"}, input, preview), status, player);
+}
 function skillSettingsEditor(item) {
-  showEditor(item.name+"设置",skillSettingsFields(item),form=>{
+  const fields = skillSettingsFields(item);
+  if (item.id === "voice_tts" && pluginType(item) === "capability" && item.enabled && item.active !== false) {
+    fields.push(voicePreview());
+  }
+  showEditor(item.name+"设置",fields,form=>{
     const changes={};
     for(const setting of item.settings) {
       const value=form.get(setting.name);

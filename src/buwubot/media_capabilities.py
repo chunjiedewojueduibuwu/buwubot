@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from pydantic import AnyHttpUrl, TypeAdapter
 
@@ -13,12 +14,19 @@ from .conversations import ConversationRef
 
 VISION = 'vision.understand'
 ASR = 'audio.transcribe'
+TTS = 'audio.synthesize'
+TTS_DEFAULTS = {
+    'tts_mode': 'openai', 'tts_base_url': '', 'tts_api_key': '', 'tts_model': '',
+    'tts_voice': '', 'tts_prompt_text': '', 'tts_speed': '1.0', 'tts_format': 'mp3',
+}
+TTS_MIME_TYPES = {'mp3': 'audio/mpeg', 'wav': 'audio/wav', 'ogg': 'audio/ogg'}
 ASR_WORKER = Path(__file__).with_name('asr_worker.py')
 STICKERS = 'reply.stickers'
 STICKER_LIMITS = {'sticker_total': 10000, 'sticker_per_category': 2000}
 HOST_CAPABILITIES = {
     (VISION, 1): dict.fromkeys(('vision_model', 'vision_base_url', 'vision_api_key'), 'string'),
     (ASR, 1): {'asr_python': 'string', 'asr_model_dir': 'string'},
+    (TTS, 1): dict.fromkeys(TTS_DEFAULTS, 'string'),
     (STICKERS, 1): dict.fromkeys(STICKER_LIMITS, 'integer'),
 }
 _HTTP_URL = TypeAdapter(AnyHttpUrl)
@@ -43,6 +51,38 @@ def vision_api_key(value: str) -> str:
     if not value.isascii() or not value.isprintable():
         raise ValueError('invalid vision API key')
     return value
+
+
+def normalize_tts_config(config):
+    """Validate both installed settings and direct calls to the host driver."""
+    values = {}
+    for key, default in TTS_DEFAULTS.items():
+        value = config.get(key, default)
+        if not isinstance(value, str) or not value.isprintable():
+            raise ValueError('invalid speech synthesis setting')
+        values[key] = value.strip()
+    values['tts_mode'] = values['tts_mode'].lower()
+    if values['tts_mode'] not in ('openai', 'fish', 'gpt_sovits'):
+        raise ValueError('invalid speech synthesis mode')
+    if values['tts_format'] not in TTS_MIME_TYPES:
+        raise ValueError('invalid speech synthesis format')
+    if not values['tts_api_key'].isascii():
+        raise ValueError('invalid speech synthesis API key')
+    speed = float(values['tts_speed'])
+    if not 0.5 <= speed <= 2.0:
+        raise ValueError('invalid speech synthesis speed')
+    values['tts_speed'] = str(speed)
+    if base := values['tts_base_url']:
+        # Reject ambiguous input before AnyHttpUrl can repair a missing authority.
+        parts = urlsplit(base)
+        if (not parts.hostname or '@' in parts.netloc or '\\' in base or '?' in base
+                or '#' in base or any(c.isspace() for c in base)):
+            raise ValueError('invalid speech synthesis base URL')
+        url = _HTTP_URL.validate_python(base, strict=True)
+        if not url.host or url.port == 0:
+            raise ValueError('invalid speech synthesis base URL')
+        values['tts_base_url'] = str(url).rstrip('/')
+    return values
 
 
 def validate_sticker_limits(overrides):
@@ -89,6 +129,20 @@ def vision_available(registry):
 
 def asr_available(registry):
     return registry is not None and registry.host_config(ASR) is not None
+
+
+def tts_available(registry) -> bool | None:
+    if registry is None or registry.host_config(TTS) is None:
+        return None
+    return True
+
+
+def tts_config(registry):
+    """Return a private host-only snapshot. Never pass its key to plugin subprocesses."""
+    config = registry.host_config(TTS) if registry is not None else None
+    if config is None:
+        return None
+    return {key: config.get(key, default) for key, default in TTS_DEFAULTS.items()}
 
 
 def asr_config(registry):

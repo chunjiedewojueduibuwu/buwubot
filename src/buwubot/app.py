@@ -30,6 +30,7 @@ from .skill_plugins import ActivityPlugins, SkillPlugins
 from .stickers import MediaStore, StickerService
 from .store import Store
 from .tools import ToolRegistry
+from .voice_tts import VoiceTTSService
 
 logger = logging.getLogger(__name__)
 # faulthandler keeps a file descriptor, not a Python reference. Keep it alive
@@ -55,6 +56,7 @@ def create_app(data_dir: Path | None = None, *, run_bot: bool = True, port: int 
             app.state.coordinator = Coordinator(store, None, settings, channels=channels)
             app.state.memory = MemoryService(store, settings, owner_relation_tags=owner_tags)
             app.state.media = MediaStore(store, directory / "media")
+            app.state.voice_tts = VoiceTTSService(directory)
             app.state.tools = ToolRegistry()
             catalog = app.state.plugin_catalog = PluginCatalog(store, app.state.coordinator.channels)
             app.state.skill_plugins = SkillPlugins(store, app.state.tools, directory / 'skills',
@@ -75,6 +77,7 @@ def create_app(data_dir: Path | None = None, *, run_bot: bool = True, port: int 
                     await app.state.bot.start()
                 yield
             finally:
+                await app.state.voice_tts.aclose()
                 if app.state.bot:
                     await app.state.bot.close()
                 store.close()
@@ -100,7 +103,7 @@ def create_app(data_dir: Path | None = None, *, run_bot: bool = True, port: int 
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Cache-Control"] = "no-store"
         response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; img-src 'self' data:; style-src 'self'; "
+            "default-src 'self'; img-src 'self' data:; media-src 'self' blob:; style-src 'self'; "
             "script-src 'self'; frame-ancestors 'none'; base-uri 'none'"
         )
         return response

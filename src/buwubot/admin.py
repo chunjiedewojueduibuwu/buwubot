@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .affect import EMOTIONS, AffectProfile, EmotionScores
@@ -22,7 +22,13 @@ from .config import WEB_CHAT, WEB_OWNER, Settings
 from .consolidation import MemoryConsolidation
 from .conversations import ConversationRef
 from .coordinator import WorkPaused
-from .media_capabilities import VISION, sticker_limits, stickers_available, vision_available
+from .media_capabilities import (
+    VISION,
+    sticker_limits,
+    stickers_available,
+    tts_config,
+    vision_available,
+)
 from .memory import KNOWLEDGE_SCOPE, MemoryProposal, core_scope
 from .memory_dynamics import DynamicsPolicy
 from .memory_maintenance import MaintenancePlan, MemoryMaintenance
@@ -32,12 +38,18 @@ from .plugin_catalog import DependencyConflict
 from .sticker_classification import classify
 from .stickers import LOCAL_STICKER_ACCOUNT, StickerService
 from .store import Conflict
+from .voice_tts import TTSServiceError, TTSUnavailable
 from .web_chat import chat_history
 
 
 class ChatInput(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     text: str = Field(min_length=1, max_length=6000)
+
+
+class VoicePreview(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    text: str = Field(default="你好呀，我是小无。", max_length=200)
 
 
 class ConfigPatch(BaseModel):
@@ -272,6 +284,21 @@ def register_admin(app: FastAPI):
             return await state.coordinator.commit(submit)
         except WorkPaused as exc:
             raise HTTPException(409, str(exc)) from None
+
+    @app.post('/api/voice/preview')
+    async def preview_voice(request: Request, body: VoicePreview | None = None):
+        state = request.app.state
+        config = tts_config(state.tools.capabilities)
+        if config is None:
+            raise HTTPException(404, '请先安装并启用语音合成插件。')
+        payload = body if body is not None else VoicePreview()
+        try:
+            result = await state.voice_tts.synthesize(payload.text, config)
+        except TTSServiceError as exc:
+            raise HTTPException(502, str(exc)) from None
+        except TTSUnavailable as exc:
+            raise HTTPException(400, str(exc)) from None
+        return Response(content=result.audio, media_type=result.mime_type)
 
     @app.get('/api/skill-plugins')
     async def skill_plugins(request: Request):
