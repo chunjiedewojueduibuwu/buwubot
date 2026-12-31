@@ -91,7 +91,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Manage-BuwuBot.ps1
 
 该机制仅在当前用户登录后启动管理服务，不修改 Windows 自动登录，不会删除数据，取消任务也不会终止当前正在运行的服务，也不负责启动外部 QQ 客户端或模型网关（SnowLuma 自动恢复可在管理页 **`活动范围 → QQ 聊天 → 内部设置`** 单独开启）。
 
-## 技能打包与视频语音环境准备
+## 插件打包与语音环境准备
 
 在项目根目录打包内置技能插件：
 
@@ -99,20 +99,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Manage-BuwuBot.ps1
 .\.venv\Scripts\python.exe scripts\package_skills.py
 ```
 
-命令生成以下两个安装包（单包大小须小于 8 MiB）：
+命令按类别生成 9 个安装包，单包上限为 8 MiB。
 
-- `dist/web_search-1.0.2.zip`
-- `dist/bilibili_video-1.2.2.zip`
+- `dist/skills/` 下有 4 个工具包，含 `bilibili_video-1.3.0.zip`。
+- `dist/capabilities/` 下有 3 个能力包，含 `asr-1.0.0.zip`。
+- `dist/activities/` 下有 2 个活动包。
 
-在管理页 **`技能插件`** 上传对应 `.zip` 文件（请勿上传整个项目源码压缩包），安装后默认停用。已安装的插件代码与配置保存在数据目录中，更新主程序源码不会自动替换已安装的技能版本。升级技能插件前请先备份数据并记录现有配置，覆盖安装新包后核对设置与启停状态。插件作为可信本机代码运行，只安装来自可信源的压缩包。
+在管理页「工具与能力」或「活动插件」上传对应的 `.zip` 文件。已安装的插件代码与配置保存在数据目录中，更新主程序源码不会自动替换已安装的插件版本。升级前请先备份数据并记录现有配置，移除旧包后安装新包，核对设置与启停状态。只安装来自可信源的压缩包。
 
-使用 `bilibili_video` 技能前需自行安装 FFmpeg，并确保启动 BuwuBot 的 PowerShell 环境可执行 `ffmpeg -version` 与 `ffprobe -version`（修改系统 `PATH` 后需重启终端与服务使环境变量生效）。若需开启音轨语音转写，请先运行准备脚本：
+仅使用 `bilibili_video` 读取公开字幕时无需额外环境。读取画面或音轨时需安装 FFmpeg，并确保启动 BuwuBot 的 PowerShell 环境可执行 `ffmpeg -version` 与 `ffprobe -version`。画面识别需要启用「视觉理解」。若需音轨转写且尚无语音环境，请运行准备脚本。
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Prepare-VideoAudio.ps1
 ```
 
-脚本会在源码目录下建立 `runtime\video-asr` 独立环境、安装固定版本 `faster-whisper==1.2.1` 并下载 `Systran/faster-whisper-tiny` 模型，完成后输出 Python 路径与模型目录。将两项路径填入视频插件设置即可启用语音转写；插件运行时只加载本地权重，不会在聊天过程中自动联网下载模型。若未准备语音环境，请先在插件设置中关闭 `读取音轨语音`。详细参数见[视频插件说明](../plugins/skills/bilibili_video/README.md)。
+脚本会在源码目录下建立 `runtime\video-asr` 独立环境、安装固定版本 `faster-whisper==1.2.1` 并下载 `Systran/faster-whisper-tiny` 模型。将输出的 Python 路径与模型目录填入[语音识别](../plugins/capabilities/asr/README.md)能力插件并启用。从视频插件 1.2.2 升级时可复用原路径。新版[视频插件](../plugins/skills/bilibili_video/README.md)只保留画面和语音开关。
 
 ## 升级、数据迁移与回退
 

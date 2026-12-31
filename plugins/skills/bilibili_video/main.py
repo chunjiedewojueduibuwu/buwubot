@@ -127,12 +127,6 @@ class SheetBuffer(FrameBuffer):
 
 
 class CachedSource(TimelineSource):
-    def __init__(self, folder, *, media, config=None):
-        config = config or {}
-        super().__init__(folder,media=media,asr_python=config.get('asr_python',''),
-            asr_model_dir=config.get('asr_model_dir',''),worker=Path(__file__).with_name('asr_worker.py'),
-            audio=config.get('allow_audio',True))
-
     async def _read(self, url, *, limit):
         path = self.folder / (hashlib.sha256(url.encode()).hexdigest() + '.response')
         # TimelineSource shares only validated captions across operations. Never
@@ -167,19 +161,25 @@ async def execute(request, *, root=Path('.')):
         request_id = arguments.pop('request_id', '')
         previous = arguments.pop('operation_id', '')
         tool = request['tool']
-        frames = request.get('config', {}).get('allow_frames', True)
         config = request.get('config', {})
-        audio = config.get('allow_audio',True)
-        if type(frames) is not bool or type(audio) is not bool:
-            raise ValueError('invalid frame setting')
+        allow_frames = config.get('allow_frames', True)
+        allow_audio = config.get('allow_audio', True)
+        if type(allow_frames) is not bool or type(allow_audio) is not bool:
+            raise ValueError('invalid media setting')
         integrations = request.get('context', {}).get('optional_capabilities', [])
-        frames = frames and any(cap.get('name') == 'vision.understand' and cap.get('version') == 1
-                                and cap.get('available') for cap in integrations)
-        for setting in ('asr_python','asr_model_dir'):
-            if not isinstance(config.get(setting,''),str):
-                raise TypeError('invalid audio setting')
-        def checkpoint(params, visual):
-            cache_config = [2, visual, audio, config.get('asr_python', ''), config.get('asr_model_dir', '')]
+        available = {cap['name']: cap for cap in integrations
+                     if cap.get('version') == 1 and cap.get('available') is True}
+        frames = allow_frames and 'vision.understand' in available
+        # Never fall back to the video plugin's pre-1.3 runtime settings.
+        speech = available.get('audio.transcribe', {}).get('config', {}) if allow_audio else {}
+        if not isinstance(speech, dict):
+            raise TypeError('invalid speech configuration')
+        python, model = speech.get('asr_python', ''), speech.get('asr_model_dir', '')
+        if not isinstance(python, str) or not isinstance(model, str):
+            raise TypeError('invalid speech paths')
+        audio = bool(python and model)
+
+        def checkpoint(params, cache_config=None):
             identity = json.dumps([tool, params, request_id, cache_config], sort_keys=True, allow_nan=False)
             return hashlib.sha256(identity.encode()).hexdigest()
 
@@ -200,7 +200,7 @@ async def execute(request, *, root=Path('.')):
                 # Preserve the request identity even if short-link resolution times out.
                 original = {'url': arguments['url'], 'part': arguments.get('part'),
                             'start_seconds': start, 'span_seconds': span}
-                operation = checkpoint(original, frames)
+                operation = checkpoint(original)
             resolved = await resolve_video_url(url)
             video = LearningSource.identity(resolved)
             if 'part' not in arguments:
@@ -213,11 +213,15 @@ async def execute(request, *, root=Path('.')):
             raise ValueError('unsupported video tool')
         elif 'batch' in arguments and (type(arguments['batch']) is not int or arguments['batch'] < 0):
             raise ValueError('invalid discovery batch')
-        operation = operation or checkpoint(arguments, frames)
-        # Resume the same interval in a separate cache if vision changed while it was pending.
-        if previous and previous != operation and previous != checkpoint(original or arguments, not frames):
+        # A pending request survives capability changes. Cached evidence is specific to the
+        # selected media and runtime. Older packages also used that cache key as operation_id.
+        params = original or arguments
+        operation = operation or checkpoint(params)
+        cache_key = checkpoint(params, [2, frames, allow_audio, python, model])
+        if previous and previous not in (operation, cache_key,
+                checkpoint(params, [2, not frames, allow_audio, python, model])):
             raise ValueError('operation does not match request')
-        folder = Path(root) / operation
+        folder = Path(root) / cache_key
         folder.mkdir(parents=True, exist_ok=True)
         os.utime(folder, None)
         cleanup(root, folder)
@@ -225,7 +229,7 @@ async def execute(request, *, root=Path('.')):
         if saved.is_file():
             return json.loads(saved.read_text(encoding='utf-8'))
         media = SheetBuffer() if frames else None
-        source = CachedSource(folder, media=media,config=config)
+        source = CachedSource(folder, media=media, audio=audio, asr_python=python, asr_model_dir=model)
         async with asyncio.timeout(18):
             if tool == 'video_discover':
                 data = {'candidates': await source.discover(), 'coverage': 'metadata_only'}

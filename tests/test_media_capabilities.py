@@ -20,6 +20,7 @@ from buwubot.app import create_app
 from buwubot.capabilities import CapabilityRegistry
 from buwubot.config import Settings
 from buwubot.coordinator import WorkPaused
+from buwubot.media_capabilities import ASR, asr_available, asr_config
 from buwubot.models import Completion, HealthModelClient, ModelClient, ModelUnavailable
 from buwubot.stickers import StickerCandidate
 
@@ -70,6 +71,18 @@ def test_sticker_capacity_inherits_then_overrides_legacy_limits(tmp_path):
         assert (legacy.sticker_total, legacy.sticker_per_category) == (4, 3)
 
 
+def test_asr_config_is_a_filtered_snapshot():
+    registry = CapabilityRegistry()
+    paths = {'asr_python': 'python', 'asr_model_dir': 'tiny'}
+    bind_media(registry, 'asr', configurations={'skill:asr': paths | {'unrelated': 'private'}})
+    snapshot = asr_config(registry)
+    assert snapshot == paths
+    snapshot.clear()
+    assert asr_config(registry) == paths
+    registry.replace({})
+    assert asr_config(registry) is None and not asr_available(registry)
+
+
 def incoming(mid):
     return forwarded_event(NOW) | {'message_id': mid, 'message': [
         {'type': 'image', 'data': {'file': 'fixture'}}, {'type': 'text', 'data': {'text': '你好'}}]}
@@ -77,6 +90,9 @@ def incoming(mid):
 
 async def test_text_chat_ignores_inbound_and_merged_images(tmp_path):
     store, engine, qq, models = build(tmp_path, lambda: NOW, capabilities=())
+    assert not asr_available(engine.capabilities) and asr_config(engine.capabilities) is None
+    assert not engine.capabilities.providers(ASR)
+    assert not {'asr_python', 'asr_model_dir'} & Settings().storage().keys()
     engine.media.acquire = AsyncMock(side_effect=AssertionError('unexpected download'))
     qq.forwarded = AsyncMock(return_value={'messages': [{'message': incoming(3)['message']}]})
     original = models.call
@@ -86,7 +102,9 @@ async def test_text_chat_ignores_inbound_and_merged_images(tmp_path):
         if role == 'chat':
             assert 'sticker_id' not in payload[0]['content']
             assert '表情包' not in payload[0]['content']
+            assert 'audio.transcribe' not in payload[0]['content']
             context = json.loads(payload[1]['content'][0]['text'])
+            assert not {'speech', 'audio_status', 'asr_python', 'asr_model_dir'} & context.keys()
             assert not {'stickers', 'image_analyses', 'image_coverage'} & context.keys()
         return await original(role, payload, **kwargs)
 

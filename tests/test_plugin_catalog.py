@@ -3,6 +3,7 @@
 import asyncio
 import io
 import json
+from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
@@ -13,7 +14,8 @@ from test_skill_plugins import package, setup
 from buwubot.app import create_app
 from buwubot.capabilities import HookRegistry
 from buwubot.config import WEB_CHAT
-from buwubot.skill_plugins import ActivityPlugins
+from buwubot.media_capabilities import ASR, asr_available, asr_config
+from buwubot.skill_plugins import ActivityPlugins, Manifest
 from buwubot.store import Store
 
 BASE = 'http://127.0.0.1:8765'
@@ -87,6 +89,76 @@ def test_vision_legacy_manifest_and_gateway_safeguards(tmp_path):
     with TestClient(create_app(tmp_path, run_bot=False), base_url=BASE) as client:
         config = client.app.state.tools.capabilities.host_config('vision.understand')
         assert config == {'vision_model': 'legacy'}
+
+
+@pytest.mark.parametrize('field', ['asr_python', 'asr_model_dir'])
+def test_asr_package_cannot_supply_runtime_paths(field):
+    with ZipFile(io.BytesIO(media_package('asr'))) as archive:
+        manifest = json.loads(archive.read('plugin.json'))
+    setting = next(item for item in manifest['settings'] if item['name'] == field)
+    setting['default'] = 'packaged-path'
+    with pytest.raises(ValueError, match='speech runtime paths'):
+        Manifest.model_validate(manifest)
+
+
+async def test_video_receives_only_live_asr_paths(tmp_path):
+    store, coordinator, tools, skills = setup(tmp_path)
+    registry = tools.capabilities
+    # Keep the actual video declarations, replacing network access with a context echo.
+    path = Path(__file__).parents[1] / 'plugins/skills/bilibili_video/plugin.json'
+    video = package(CONTEXT, **json.loads(path.read_bytes()))
+    empty = {'asr_python': '', 'asr_model_dir': ''}
+    paths = {'asr_python': str(tmp_path / '语音 环境/python.exe'),
+             'asr_model_dir': str(tmp_path / 'models/tiny')}
+
+    async def check(expected):
+        assert asr_available(registry) is (expected is not None)
+        assert asr_config(registry) == expected
+        result = await tools.invoke('video_read', {'url': 'https://www.bilibili.com/video/BV1234567890/'})
+        cap, = result['data']['optional_capabilities']
+        assert (cap['name'], cap['version']) == (ASR, 1)
+        assert cap['available'] is (expected is not None)
+        if expected is None:
+            assert 'config' not in cap and not cap['providers']
+        else:
+            assert cap['config'] == expected and cap['providers'] == ['skill:asr']
+        consumer = next(item for item in skills.list() if item['id'] == 'bilibili_video')
+        assert consumer['active'] and not consumer['blocked_by']
+        assert all('config' not in cap for cap in consumer['optional_capabilities'])
+
+    try:
+        await coordinator.commit(lambda: skills.install(video))
+        await coordinator.commit(lambda: skills.set_enabled('bilibili_video', True, expected_revision=1))
+        await check(None)
+        installed = await coordinator.commit(lambda: skills.install(media_package('asr')))
+        assert not installed['active'] and installed['config'] == empty
+        await check(None)
+        await coordinator.commit(lambda: skills.set_enabled('asr', True, expected_revision=1))
+        await check(empty)
+        for field in paths:
+            for invalid in (42, 'bad\x00path', 'bad\n', 'bad\tpath', 'bad\x7f'):
+                with pytest.raises(ValueError):
+                    await coordinator.commit(lambda field=field, invalid=invalid: skills.configure(
+                        'asr', {field: invalid}, expected_revision=2))
+        saved = await coordinator.commit(lambda: skills.configure(
+            'asr', {k: f' {v} ' for k, v in paths.items()}, expected_revision=2))
+        assert saved['config'] == paths
+        skills.catalog.refresh()
+        await check(paths)
+        other = skill('other', optional_capabilities=[{'name': ASR, 'version': 2}])
+        await coordinator.commit(lambda: skills.install(other))
+        await coordinator.commit(lambda: skills.set_enabled('other', True, expected_revision=1))
+        assert not (await tools.invoke('other_tool', {}))['data']['optional_capabilities']
+        await coordinator.commit(lambda: skills.set_enabled('asr', False, expected_revision=3))
+        await check(None)
+        await coordinator.commit(lambda: skills.set_enabled('asr', True, expected_revision=4))
+        await check(paths)
+        await coordinator.commit(lambda: skills.configure('asr', empty, expected_revision=5))
+        await check(empty)
+        await coordinator.commit(lambda: skills.uninstall('asr', expected_revision=6))
+        await check(None)
+    finally:
+        store.close()
 
 
 def skill(pid, **changes):

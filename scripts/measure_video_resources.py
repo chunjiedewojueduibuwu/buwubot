@@ -10,6 +10,7 @@ from pathlib import Path
 
 import psutil
 
+from buwubot.media_capabilities import ASR_WORKER, transcribe_audio
 from buwubot.stickers import MediaStore
 from buwubot.store import Store
 from buwubot.video_media import TimelineSource, run_media
@@ -67,7 +68,6 @@ async def main(args):
     output.mkdir(parents=True, exist_ok=True)
     python = project / 'runtime/video-asr/Scripts/python.exe'
     model = project / 'runtime/video-asr/models/tiny'
-    worker = root / 'plugins/skills/bilibili_video/asr_worker.py'
     fixture = project / '.tools/video-audio-sample-16k.wav'
     ffmpeg = shutil.which('ffmpeg')
     report = {'scope':'isolated local decode/ASR; no network, QQ or actual model API calls',
@@ -88,7 +88,7 @@ async def main(args):
         if record['outcome'] != 'success':
             raise RuntimeError('probe failed; checkpoint preserved')
         return result
-    if not all(path.is_file() for path in (python, model/'model.bin', worker, fixture)) or not ffmpeg:
+    if not all(path.is_file() for path in (python, model/'model.bin', ASR_WORKER, fixture)) or not ffmpeg:
         report['unavailable'] = 'prepared local speech runtime or fixture missing'
         checkpoint()
         return
@@ -96,8 +96,7 @@ async def main(args):
     media = MediaStore(store, output / 'media')
     folder = output / 'segments'
     folder.mkdir(exist_ok=True)
-    source = TimelineSource(folder, media=media, asr_python=str(python), asr_model_dir=str(model),
-                            worker=str(worker))
+    source = TimelineSource(folder, media=media, asr_python=str(python), asr_model_dir=str(model))
     report['weight_mib'] = round((model/'model.bin').stat().st_size / 2**20, 2)
     video = output / 'synthetic.mp4'
     try:
@@ -115,7 +114,7 @@ async def main(args):
             await phase(f'decode_cache_{start}', lambda start=start:source._decode(video, start, start+12))
             await phase(f'asr_cache_{start}', lambda audio=audio:source._transcribe(audio))
         async def interrupt():
-            task = asyncio.create_task(run_media(python, '-I', '-X', 'utf8', worker, audio, model))
+            task = asyncio.create_task(transcribe_audio(audio, asr_python=python, asr_model_dir=model))
             try:
                 async with asyncio.timeout(3):
                     while True:

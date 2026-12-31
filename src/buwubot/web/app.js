@@ -449,10 +449,13 @@ function pluginCard(item) {
   }
   const settings = !activity && !isStickerProvider(item) && item.settings?.length
     ? button("设置", () => skillSettingsEditor(item)) : null;
+  const learningSource = type === "tool" && item.provides?.some(
+    cap => cap.name === "learning.read" || cap.name === "learning.discover");
   return h("article", {class:"panel plugin"},
     h("div", {class:"panel-heading"}, h("h3", {}, name), pluginBadge(item)),
     h("div", {class:"plugin-meta"},
       h("span", {class:"badge plugin-type", "data-plugin-type":type}, icon(symbol), label),
+      learningSource && h("span", {class:"badge plugin-source", title:"可作为自主学习来源", "aria-label":"可作为自主学习来源"}, icon("book")),
       h("small", {}, [item.key, item.version && "v" + item.version, item.commands?.length ? "直通指令" : ""].filter(Boolean).join(" · "))),
     item.description && h("p", {}, item.description),
     !guard.toggle && guard.blocked.length > 0 && h("p", {class:"warning"}, guard.blocked.join("，")),
@@ -503,10 +506,13 @@ const pluginFieldHelp = {
     vision_api_key: {label:"接口密钥", placeholder:"留空复用主模型密钥",
       hint:"未设专用密钥时，主模型密钥会发往此网关。"},
   },
+  asr: {
+    asr_python: {label:"解释器路径", placeholder:"语音环境的 Python 路径"},
+    asr_model_dir: {label:"语音模型目录", placeholder:"包含 model.bin 的目录"},
+  },
   bilibili_video: {
     allow_frames: {label:"画面识别", hint:"需启用「视觉理解」。"},
-    asr_python: {label:"解释器路径", placeholder:"本地语音转写环境的 Python 路径"},
-    asr_model_dir: {label:"语音模型目录"},
+    allow_audio: {label:"语音转写", hint:"需启用「语音识别」。"},
   },
   dice: {
     default_sides: {label:"默认骰面", placeholder:"如 100 或 20"},
@@ -531,9 +537,12 @@ const pluginFieldHelp = {
 function skillSettingsFields(item) {
   const configured = new Set(item.secret_fields_set);
   const limits = isStickerProvider(item) ? {sticker_total:10000, sticker_per_category:2000} : null;
+  const legacyVideo = item.id === "bilibili_video" && item.settings.some(field => field.name === "asr_python");
+  const fields = legacyVideo ? {...pluginFieldHelp.asr, allow_frames:pluginFieldHelp.bilibili_video.allow_frames}
+    : pluginFieldHelp[item.id];
   return item.settings.map(setting => {
     const {name, label, secret, type} = setting;
-    const help = pluginFieldHelp[item.id]?.[name] || {};
+    const help = fields?.[name] || {};
     const saved = secret && configured.has(name);
     const input = h("input", {name, type:secret ? "password" : type === "boolean" ? "checkbox" : type === "integer" ? "number" : "text",
       ...(limits?.[name] ? {min:1, max:limits[name]} : {}),

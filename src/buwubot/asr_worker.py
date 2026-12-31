@@ -1,4 +1,4 @@
-"""Optional isolated CPU speech extractor; local weights only, no model downloads."""
+"""Standalone CPU speech extractor for isolated Python. Load local weights only."""
 
 import json
 import math

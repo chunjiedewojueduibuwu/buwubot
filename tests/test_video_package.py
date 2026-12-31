@@ -11,6 +11,11 @@ URL = 'https://www.bilibili.com/video/BV1234567890/'
 VISION = {'optional_capabilities': [{'name': 'vision.understand', 'version': 1, 'available': True}]}
 
 
+def speech_context(python='fixture', model='fixture'):
+    return {'optional_capabilities': [{'name': 'audio.transcribe', 'version': 1, 'available': True,
+             'config': {'asr_python': python, 'asr_model_dir': model}}]}
+
+
 @pytest.fixture
 def plugin():
     path = Path(__file__).parents[1] / 'plugins/skills/bilibili_video/main.py'
@@ -29,6 +34,7 @@ async def test_video_without_vision_keeps_audio_and_captions(plugin, tmp_path, m
 
     async def decode(self, *args):
         assert self.media is None and self.audio
+        assert (self.asr_python, self.asr_model_dir) == ('fixture', 'fixture')
         return [], tmp_path / 'test.wav'
 
     async def transcribe(*args):
@@ -46,12 +52,65 @@ async def test_video_without_vision_keeps_audio_and_captions(plugin, tmp_path, m
                'context': {'optional_capabilities': []}}
     result = await plugin.execute(request, root=tmp_path)
     assert result['data']['segment']['coverage'] == 'captions_only' and 'assets' not in result
-    request['config'] = {'asr_python': 'fixture', 'asr_model_dir': 'fixture'}
+    request['config'] = {'allow_audio': True, 'asr_python': 'legacy', 'asr_model_dir': 'legacy'}
+    assert await plugin.execute(request, root=tmp_path) == result
+    request['context'] = speech_context()
     result = await plugin.execute(request, root=tmp_path)
     material = result['data']['segment']
     assert material['coverage'] == 'timeline_audio' and material['captions']
     assert material['speech'][0]['start'] == 12 and material['speech'][0]['text'] == 'speech'
     assert not material['frames'] and material['visual_fps'] is None and 'assets' not in result
+    request['context'] = {'optional_capabilities': [
+        {'name': 'audio.transcribe', 'version': 1, 'available': False}]}
+    disabled = await plugin.execute(request, root=tmp_path)
+    assert disabled['data']['segment']['coverage'] == 'captions_only'
+    assert disabled['data']['source']['audio_status'] == 'not_read'
+
+
+@pytest.mark.parametrize('mode', ['absent', 'disabled', 'wrong_version', 'opt_out', 'unconfigured'])
+async def test_video_ignores_legacy_paths_without_live_speech(plugin, tmp_path, monkeypatch, mode):
+    context = speech_context()
+    caps = context['optional_capabilities']
+    if mode == 'absent':
+        caps.clear()
+    elif mode == 'disabled':
+        caps[0]['available'] = False
+    elif mode == 'wrong_version':
+        caps[0]['version'] = 2
+    elif mode == 'unconfigured':
+        caps[0]['config']['asr_python'] = ''
+    caps.extend(VISION['optional_capabilities'])
+
+    async def read(self, *args):
+        assert self.media is not None and not self.audio
+        assert self.asr_python != 'legacy'
+        raise plugin.SourceUnavailable('仅尝试读取画面')
+
+    monkeypatch.setattr(plugin.CachedSource, 'read_segment', read)
+    result = await plugin.execute({'tool': 'video_read', 'arguments': {'url': URL}, 'context': context,
+        'config': {'allow_audio': mode != 'opt_out', 'asr_python': 'legacy', 'asr_model_dir': 42}},
+        root=tmp_path)
+    assert result == {'state': 'failed', 'message': '仅尝试读取画面'}
+
+
+async def test_video_resumes_without_audio_after_asr_disabled(plugin, tmp_path, monkeypatch):
+    calls = []
+
+    async def read(self, url, part, start, span):
+        calls.append(self.audio)
+        if len(calls) == 1:
+            raise TimeoutError
+        return LearningSegment(url=url, video_id='BV1234567890', title='title', uploader='',
+            part=part, start_seconds=start, end_seconds=start + span, duration=60,
+            captions=[{'start': 0, 'end': 1, 'text': 'caption'}])
+
+    monkeypatch.setattr(plugin.CachedSource, 'read_segment', read)
+    request = {'tool': 'video_read', 'arguments': {'url': URL}, 'context': speech_context()}
+    first = await plugin.execute(request, root=tmp_path)
+    request['arguments']['operation_id'] = first['operation_id']
+    request['context'] = {}
+    result = await plugin.execute(request, root=tmp_path)
+    assert calls == [True, False] and result['data']['source']['audio_status'] == 'not_read'
 
 
 @pytest.mark.parametrize(('code', 'hint'), [
@@ -79,10 +138,11 @@ async def test_asr_nonzero_exit_classification(plugin, tmp_path, monkeypatch, co
     monkeypatch.setattr(plugin.asyncio, 'create_subprocess_exec', launch)
     monkeypatch.setattr(plugin.CachedSource, 'read_segment', read)
     result = await plugin.execute({'tool':'video_read', 'arguments':{'url':URL},
-        'config':{'asr_python':sys.executable, 'asr_model_dir':str(tmp_path)}}, root=tmp_path)
+        'context':speech_context(sys.executable, str(tmp_path))}, root=tmp_path)
     assert 'private path' not in json.dumps(result)
     if hint:
         assert result['state'] == 'failed' and hint in result['message']
+        assert '语音识别（asr）' in result['message']
         assert 'operation_id' not in result
     else:
         assert result['state'] == 'pending' and result['operation_id']

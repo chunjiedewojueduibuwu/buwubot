@@ -1,0 +1,13 @@
+{
+  "format_version": 1,
+  "kind": "capability",
+  "id": "asr",
+  "name": "语音识别",
+  "version": "1.0.0",
+  "description": "使用本地 Whisper 转写视频音轨与语音消息。",
+  "provides": [{"name": "audio.transcribe", "version": 1}],
+  "settings": [
+    {"name": "asr_python", "label": "解释器路径", "type": "string", "default": ""},
+    {"name": "asr_model_dir", "label": "语音模型目录", "type": "string", "default": ""}
+  ]
+}

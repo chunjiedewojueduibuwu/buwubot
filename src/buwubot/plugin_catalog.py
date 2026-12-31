@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from .capabilities import CapabilityRegistry, HookRegistry
 from .coordinator import require_coordinator
+from .media_capabilities import ASR, asr_config
 from .store import Conflict
 
 if TYPE_CHECKING:
@@ -212,20 +213,29 @@ class PluginCatalog:
                 elif enabled and not node.active:
                     self.guard(node.manifest.key, 'enable')
 
-    def integrations(self, manifest, *, destination=None, available_only=False):
+    def integrations(self, manifest, *, destination=None, for_subprocess=False):
         refs, capabilities = [], []
         for ref in manifest.optional_requires:
             node = self.nodes.get(ref.key)
             available = _problem(ref, node) is None
-            if available or not available_only:
+            if available or not for_subprocess:
                 refs.append(ref.model_dump() | {'key': ref.key, 'available': available,
                     'installed_version': node.manifest.version if node else None})
         for cap in manifest.optional_capabilities:
             bindings = self.capabilities.providers(cap.name, cap.version, destination=destination)
-            if bindings or not available_only:
-                capabilities.append(cap.model_dump() | {'available': bool(bindings),
-                    'providers': [b.provider for b in bindings],
-                    'handlers': {b.provider: b.handler for b in bindings if b.handler}})
+            speech = (cap.name, cap.version) == (ASR, 1)
+            if not bindings and for_subprocess and not speech:
+                continue
+            item = cap.model_dump() | {'available': bool(bindings),
+                'providers': [b.provider for b in bindings],
+                'handlers': {b.provider: b.handler for b in bindings if b.handler}}
+            if speech and for_subprocess:
+                # Only a live host binding can supply the local runtime, never a tool alias.
+                config = asr_config(self.capabilities)
+                item['available'] = config is not None
+                if config is not None:
+                    item['config'] = config
+            capabilities.append(item)
         return {'optional_requires': refs, 'optional_capabilities': capabilities}
 
     def describe(self, key):

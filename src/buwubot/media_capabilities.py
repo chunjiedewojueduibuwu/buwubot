@@ -1,6 +1,10 @@
 """Built-in drivers for declarative media packages. No package code runs in the host."""
 
+import asyncio
 import json
+import os
+import subprocess
+from pathlib import Path
 
 from pydantic import AnyHttpUrl, TypeAdapter
 
@@ -8,10 +12,13 @@ from .config import WEB_CHAT
 from .conversations import ConversationRef
 
 VISION = 'vision.understand'
+ASR = 'audio.transcribe'
+ASR_WORKER = Path(__file__).with_name('asr_worker.py')
 STICKERS = 'reply.stickers'
 STICKER_LIMITS = {'sticker_total': 10000, 'sticker_per_category': 2000}
 HOST_CAPABILITIES = {
     (VISION, 1): dict.fromkeys(('vision_model', 'vision_base_url', 'vision_api_key'), 'string'),
+    (ASR, 1): {'asr_python': 'string', 'asr_model_dir': 'string'},
     (STICKERS, 1): dict.fromkeys(STICKER_LIMITS, 'integer'),
 }
 _HTTP_URL = TypeAdapter(AnyHttpUrl)
@@ -78,6 +85,69 @@ def enqueue_collection(*, queue, library, bot_id, message, digest, analysis, sur
 
 def vision_available(registry):
     return registry is not None and registry.host_config(VISION) is not None
+
+
+def asr_available(registry):
+    return registry is not None and registry.host_config(ASR) is not None
+
+
+def asr_config(registry):
+    """Expose only the two paths needed by consumers of audio.transcribe v1."""
+    config = registry.host_config(ASR) if registry is not None else None
+    if config is None:
+        return None
+    return {key: config.get(key, '') for key in ('asr_python', 'asr_model_dir')}
+
+
+class ASRUnavailable(ValueError):
+    """The local speech runtime needs user configuration before retrying."""
+
+
+async def run_media_process(*arguments, timeout=15):
+    """Run a local decoder or speech worker and clean it up on timeout or cancellation."""
+    process = await asyncio.create_subprocess_exec(
+        *map(str, arguments), stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+    try:
+        output, _ = await asyncio.wait_for(process.communicate(), timeout)
+        if len(output) > 65536:
+            raise OSError('media process output too large')
+        return process.returncode, output
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+
+
+async def transcribe_audio(audio, *, asr_python, asr_model_dir):
+    """Transcribe a mono 16 kHz PCM WAV with the paths from asr_config(registry)."""
+    if not asr_python or not Path(asr_python).is_file():
+        raise ASRUnavailable('请在语音识别（asr）能力插件中配置 Python 解释器路径')
+    if not asr_model_dir or not (Path(asr_model_dir) / 'model.bin').is_file():
+        raise ASRUnavailable('请在语音识别（asr）能力插件中配置包含 model.bin 的语音模型目录')
+    try:
+        status, output = await run_media_process(
+            asr_python, '-I', '-X', 'utf8', ASR_WORKER, audio, asr_model_dir)
+    except (FileNotFoundError, PermissionError) as exc:
+        raise ASRUnavailable('请检查语音识别（asr）能力插件的解释器路径和执行权限') from exc
+    try:
+        result = json.loads(output)
+    except ValueError:
+        result = None
+    if not isinstance(result, dict):
+        raise OSError('语音转写未返回有效结果')
+    if status:
+        if result.get('error') == 'missing_dependency':
+            raise ASRUnavailable('请在语音识别（asr）能力插件配置的 Python 环境中安装或修复 numpy 和 faster-whisper 依赖')
+        if result.get('error') == 'invalid_model':
+            raise ASRUnavailable('请检查语音识别（asr）能力插件的模型目录，确保模型完整且 model.bin 不超过 100 MB')
+        raise OSError('语音转写暂不可用')
+    if (result.get('audio_status') not in ('transcribed', 'no_speech_detected')
+            or not isinstance(result.get('speech'), list)
+            or bool(result['speech']) != (result['audio_status'] == 'transcribed')):
+        raise OSError('语音转写未返回可确认的时间段')
+    return result
 
 
 def stickers_available(registry):

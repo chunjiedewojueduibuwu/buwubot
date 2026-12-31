@@ -107,7 +107,7 @@ class CapabilityRegistry:
         self._bindings = dict(bindings)
 
     def host_config(self, name, version=1):
-        """None means inactive. Host settings never enter a subprocess integration snapshot."""
+        """None means inactive. Only explicitly allowed fields may be shared with skills."""
         return self._host.get((name, version))
 
     def subscribe(self, event, name, handler, version=1):

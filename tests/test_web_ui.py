@@ -701,6 +701,17 @@ def test_async_views_and_conversation_isolation():
   assert.equal(savedKey.vision_api_key.value, "");
   assert.match(savedKey.vision_api_key.placeholder, /留空保留/);
   assert.equal(savedKey.__clear_vision_api_key.type, "checkbox");
+  const speechButton = cardSettings({kind:"capability", id:"asr", name:"语音识别", config:{},
+    settings:[{name:"asr_python", type:"string", label:"解释器路径"},
+      {name:"asr_model_dir", type:"string", label:"语音模型目录"}]});
+  await speechButton.click({currentTarget:speechButton});
+  const speechFields = $("#edit-fields").elements;
+  assert.ok(editor.open && speechFields.asr_python.autofocus);
+  assert.equal(speechFields.asr_python.parent.children[0], "解释器路径");
+  assert.match(speechFields.asr_python.placeholder, /Python/);
+  assert.equal(speechFields.asr_model_dir.parent.children[0], "语音模型目录");
+  assert.match(speechFields.asr_model_dir.placeholder, /model[.]bin/);
+  editor.close();
   for (const [id, name, type, placeholder] of [
     ["dice", "max_dice_count", "integer", "1–500"], ["web_search", "max_results", "integer", "1–10"],
     ["media_gen", "image_timeout", "integer", "15–300"], ["bilibili_video", "asr_python", "string", "Python"],

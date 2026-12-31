@@ -7,7 +7,6 @@ import math
 import os
 import re
 import shutil
-import subprocess
 import time
 import uuid
 from io import BytesIO
@@ -18,6 +17,7 @@ import httpx
 from PIL import Image, ImageDraw
 
 from .learning import LearningFrame, LearningSegment, LearningSource, SourceUnavailable
+from .media_capabilities import ASRUnavailable, run_media_process, transcribe_audio
 
 MAX_MEDIA_BYTES = 128 * 1024 * 1024
 INTERVAL_SECONDS = 12
@@ -46,37 +46,19 @@ def clean_streams(root, current):
                 pass  # An active decoder may still own this file on Windows.
 
 
-async def run_media(*arguments, timeout=15, asr=False):
-    process = await asyncio.create_subprocess_exec(*map(str,arguments),
-        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-        **({'creationflags':subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {}))
-    try:
-        output,_ = await asyncio.wait_for(process.communicate(),timeout)
-        if asr and process.returncode and len(output) <= 65536:
-            try:
-                report = json.loads(output)
-            except ValueError:
-                report = None
-            code = report.get('error') if isinstance(report, dict) else None
-            if code == 'missing_dependency':
-                raise SourceUnavailable('请在视频技能配置的 Python 环境中安装或修复 numpy 和 faster-whisper 依赖')
-            if code == 'invalid_model':
-                raise SourceUnavailable('请检查视频技能的本地语音模型目录，确保模型完整且 model.bin 不超过 100 MB')
-        if process.returncode or len(output) > 65536:
-            raise OSError('视频解码或转写暂不可用，保留片段进度')
-        return output
-    finally:
-        if process.returncode is None:
-            process.kill()
-            await process.wait()
+async def run_media(*arguments, timeout=15):
+    status, output = await run_media_process(*arguments, timeout=timeout)
+    if status:
+        raise OSError('视频解码暂不可用，保留片段进度')
+    return output
 
 
 class TimelineSource(LearningSource):
-    def __init__(self, folder, *, media, asr_python, asr_model_dir, worker, audio=True):
+    def __init__(self, folder, *, media, asr_python='', asr_model_dir='', worker=None, audio=True):
         super().__init__(media=media)
         self.folder = Path(folder)
-        self.asr_python, self.asr_model_dir, self.worker = asr_python, asr_model_dir, worker
+        # Installed 1.2.2 packages still pass worker. Always use the host's shared worker.
+        self.asr_python, self.asr_model_dir = asr_python, asr_model_dir
         self.audio = audio
 
     def _stream_folder(self, canonical, part):
@@ -254,8 +236,9 @@ class TimelineSource(LearningSource):
         if manifest.is_file():
             try:
                 decoded = json.loads(manifest.read_text())
-                if all(p.is_file() for p in frames) and (not decoded['has_audio'] or audio.is_file()):
-                    return frames, audio if decoded['has_audio'] else None
+                use_audio = self.audio and decoded['has_audio']
+                if all(p.is_file() for p in frames) and (not use_audio or audio.is_file()):
+                    return frames, audio if use_audio else None
             except (ValueError,KeyError,TypeError):
                 manifest.unlink(missing_ok=True)
         info = json.loads(await run_media(ffprobe,'-v','error','-protocol_whitelist','file',
@@ -281,18 +264,11 @@ class TimelineSource(LearningSource):
         result_path = audio.with_suffix('.speech')
         if result_path.is_file():
             return json.loads(result_path.read_text(encoding='utf-8'))
-        if not self.asr_python or not Path(self.asr_python).is_file():
-            raise SourceUnavailable('请在视频技能设置中配置本地语音转写环境的 Python 可执行文件')
-        if not self.asr_model_dir or not (Path(self.asr_model_dir)/'model.bin').is_file():
-            raise SourceUnavailable('请在视频技能设置中配置包含 model.bin 的本地语音模型目录')
         try:
-            output = await run_media(self.asr_python,'-I','-X','utf8',self.worker,
-                                     audio,self.asr_model_dir,asr=True)
-        except (FileNotFoundError, PermissionError) as exc:
-            raise SourceUnavailable('请检查视频技能的本地语音转写 Python 路径和执行权限') from exc
-        result = json.loads(output)
-        if result.get('audio_status') not in ('transcribed','no_speech_detected') or not isinstance(result.get('speech'),list):
-            raise OSError('语音转写未返回可确认的时间段，保留片段')
+            result = await transcribe_audio(audio, asr_python=self.asr_python,
+                                            asr_model_dir=self.asr_model_dir)
+        except ASRUnavailable as exc:
+            raise SourceUnavailable(str(exc)) from exc
         temporary = result_path.with_suffix('.tmp')
         temporary.write_text(json.dumps(result,ensure_ascii=False),encoding='utf-8')
         os.replace(temporary,result_path)
@@ -346,7 +322,7 @@ class TimelineSource(LearningSource):
                 'duration':duration,'stream':stream},ensure_ascii=False),encoding='utf-8')
             os.replace(temporary,cache/'metadata.json')
         paths,audio = await self._decode(path,start_seconds,end)
-        sound = await self._transcribe(audio) if audio else {
+        sound = await self._transcribe(audio) if self.audio and audio else {
             'audio_status':'no_audio_track' if self.audio else 'not_read','speech':[]}
         # ASR timestamps are relative to the decoded interval, not the full video.
         speech = [row | {'start':row['start']+start_seconds,'end':row['end']+start_seconds}

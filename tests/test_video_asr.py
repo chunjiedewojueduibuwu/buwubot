@@ -7,10 +7,12 @@ from types import SimpleNamespace
 
 import pytest
 
+from buwubot.media_capabilities import ASRUnavailable, transcribe_audio
+
 
 @pytest.fixture
 def worker():
-    path = Path(__file__).parents[1] / 'plugins/skills/bilibili_video/asr_worker.py'
+    path = Path(__file__).parents[1] / 'src/buwubot/asr_worker.py'
     spec = importlib.util.spec_from_file_location('video_asr_worker', path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -38,6 +40,35 @@ def fake_model(monkeypatch, segments):
             return iter(segments), SimpleNamespace(language='zh', language_probability=.95)
     monkeypatch.setitem(sys.modules, 'faster_whisper', SimpleNamespace(WhisperModel=Whisper))
     return calls
+
+
+async def test_transcribe_audio_uses_isolated_shared_worker(tmp_path, monkeypatch):
+    import asyncio
+
+    path, model = audio(tmp_path)
+    result = {'audio_status': 'transcribed', 'speech': [{'start': 0, 'end': 1, 'text': '你好'}]}
+
+    class Process:
+        returncode = 0
+
+        async def communicate(self):
+            return json.dumps(result, ensure_ascii=False).encode(), None
+
+    async def launch(*args, **options):
+        script = Path(__file__).parents[1] / 'src/buwubot/asr_worker.py'
+        assert args == (sys.executable, '-I', '-X', 'utf8', str(script), str(path), str(model))
+        assert options['stdin'] == options['stderr'] == asyncio.subprocess.DEVNULL
+        return Process()
+
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', launch)
+    assert await transcribe_audio(path, asr_python=sys.executable, asr_model_dir=str(model)) == result
+
+
+async def test_isolated_worker_rejects_empty_weights_before_loading_dependencies(tmp_path):
+    path, model = audio(tmp_path)
+    (model / 'model.bin').write_bytes(b'')
+    with pytest.raises(ASRUnavailable, match='model.bin'):
+        await transcribe_audio(path, asr_python=sys.executable, asr_model_dir=str(model))
 
 
 @pytest.mark.parametrize('code', ['missing_dependency', 'invalid_model', 'decode_failed'])

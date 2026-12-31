@@ -17,6 +17,7 @@ def test_bundled_skill_build_is_repeatable_and_excludes_local_files(tmp_path):
     skills = module.package_skills(root, tmp_path)
     activities = module.package_activities(root, tmp_path)
     capabilities = module.package_capabilities(root, tmp_path)
+    assert (len(skills), len(capabilities), len(activities)) == (4, 3, 2)
     expected_skill_ids = sorted(
         Manifest.model_validate_json((d / 'plugin.json').read_text(encoding='utf-8')).id
         for d in (root / 'plugins' / 'skills').iterdir()
@@ -38,13 +39,22 @@ def test_bundled_skill_build_is_repeatable_and_excludes_local_files(tmp_path):
             manifest = Manifest.model_validate_json(archive.read('plugin.json'))
             assert manifest.plugin_type == 'capability'
             capability_ids.append(manifest.id)
+            if manifest.id == 'asr':
+                assert package == tmp_path / 'capabilities/asr-1.0.0.zip'
+                assert manifest.host_binding and manifest.name == '语音识别'
+                assert [(c.name, c.version) for c in manifest.provides] == [('audio.transcribe', 1)]
+                assert {f.name: (f.type, f.default, f.label) for f in manifest.settings} == {
+                    'asr_python': ('string', '', '解释器路径'),
+                    'asr_model_dir': ('string', '', '语音模型目录'),
+                }
+                assert set(archive.namelist()) == {'plugin.json', 'README.md'}
             if manifest.id == "stickers":
                 assert {f.name: (f.type, f.default, f.label) for f in manifest.settings} == {
                     "sticker_total": ("integer", 200, "表情包上限"),
                     "sticker_per_category": ("integer", 20, "每类上限"),
                 }
             assert set(archive.namelist()) == {*manifest.package_files, 'README.md'}
-    assert {'vision', 'stickers'} <= set(capability_ids)
+    assert set(capability_ids) == {'vision', 'stickers', 'asr'}
     assert sorted(capability_ids) == sorted(
         Manifest.model_validate_json(path.read_bytes()).id
         for path in (root / 'plugins/capabilities').glob('*/plugin.json'))
@@ -55,8 +65,11 @@ def test_bundled_skill_build_is_repeatable_and_excludes_local_files(tmp_path):
             assert manifest.plugin_type == 'tool'
             expected = {'plugin.json', manifest.entrypoint, 'README.md', *manifest.files}
             if manifest.id == 'bilibili_video':
-                assert 'asr_worker.py' in archive.namelist()
-                assert ('vision.understand', 1) in {(c.name, c.version) for c in manifest.optional_capabilities}
+                assert manifest.version == '1.3.0' and 'asr_worker.py' not in archive.namelist()
+                assert {(c.name, c.version) for c in manifest.optional_capabilities} == {
+                    ('vision.understand', 1), ('audio.transcribe', 1)}
+                assert {f.name: (f.type, f.default) for f in manifest.settings} == {
+                    'allow_frames': ('boolean', True), 'allow_audio': ('boolean', True)}
                 assert {c.name: c.handler for c in manifest.provides} == {
                     'learning.read': 'video_read', 'learning.discover': 'video_discover'}
             assert set(archive.namelist()) == expected

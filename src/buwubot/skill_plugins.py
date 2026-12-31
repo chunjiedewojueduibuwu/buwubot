@@ -29,6 +29,7 @@ from .channels import builtin_channels
 from .config import Settings
 from .coordinator import require_coordinator
 from .media_capabilities import (
+    ASR,
     HOST_CAPABILITIES,
     STICKERS,
     VISION,
@@ -260,7 +261,11 @@ class Manifest(PluginManifest):
             return
         for field in self.settings:
             value = field.value(config.get(field.name, field.default))
-            if field.name == 'vision_base_url':
+            if self.provides[0].name == ASR:
+                if not value.isprintable():
+                    raise ValueError('invalid speech runtime path')
+                config[field.name] = value.strip()
+            elif field.name == 'vision_base_url':
                 config[field.name] = vision_base_url(value)
             elif field.name == 'vision_api_key':
                 config[field.name] = vision_api_key(value)
@@ -287,6 +292,8 @@ class Manifest(PluginManifest):
             # A package must never choose where to send the user's inherited gateway key.
             if any(f.name == 'vision_base_url' and f.default for f in self.settings):
                 raise ValueError('vision gateway must be configured by the user')
+            if cap.name == ASR and any(f.default for f in self.settings):
+                raise ValueError('speech runtime paths must be configured by the user')
             if cap.name == STICKERS:
                 validate_sticker_limits({f.name: f.default for f in self.settings})
             return self
@@ -743,7 +750,7 @@ class SkillPlugins(InstalledPlugins):
             return {'state': 'failed', 'message': message}
         request_obj['context'] = self.catalog.integrations(
             manifest, destination=request_obj.get('group_id') or tool_destination.get(),
-            available_only=True)
+            for_subprocess=True)
         request = json.dumps(request_obj, ensure_ascii=False, allow_nan=False).encode('utf-8')
         if len(request) > 128 * 1024:
             raise ValueError('plugin request exceeds 128 KiB')

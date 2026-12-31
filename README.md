@@ -118,14 +118,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Manage-BuwuBot.ps1
 - [搜索与网页读取](plugins/skills/web_search/README.md)：基于公开搜索 RSS 与静态网页提取，无需搜索密钥；不支持需要登录、验证码、动态渲染或 PDF 的页面。
 - [视觉理解](plugins/capabilities/vision/README.md)为来图、合并转发和视频画面提供识图能力。可单独设置多模态模型、接口地址和密钥。模型名留空时沿用后台辅助模型，后台辅助模型也留空则使用主模型。地址和密钥分别默认复用主模型配置，只填写地址会将主模型密钥发送到该网关。
 - [表情包库](plugins/capabilities/stickers/README.md)支持手动导入、分类、编辑和发送。启用视觉理解后还会识别精选导入的图片，并可自动收藏来图。两个能力均需单独安装和启用。升级后原有表情和图片文件仍保留，重新启用即可使用。
-- [B 站视频读取](plugins/skills/bilibili_video/README.md)可读取公开字幕。音轨转写和画面采样需要服务环境 `PATH` 中的 `ffmpeg` 和 `ffprobe`。画面还需启用视觉理解，音轨转写需先准备独立语音环境。
+- [B 站视频读取](plugins/skills/bilibili_video/README.md)可独立读取公开字幕，不访问评论、弹幕或私信，也不会开启自主学习。画面采样需启用视觉理解，音轨转写需启用语音识别。两项功能均需要服务环境 `PATH` 中的 `ffmpeg` 和 `ffprobe`。
 - [群内骰娘](plugins/skills/dice/README.md)：支持 `.r` / `.rd` / `.ra` / `.rh` 等标准指令实时直通回复（断线不补回），并支持自然语言聊天调用掷骰。
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Prepare-VideoAudio.ps1
-```
-
-脚本会创建独立语音虚拟环境并下载固定版本的 `faster-whisper-tiny` 模型，随后在视频插件设置中填入输出的 Python 路径与模型目录。若暂不使用语音转写，请先在插件设置中关闭 `读取音轨语音`。该插件仅读取公开视频，不访问评论、弹幕或私信，启用插件本身也不会开启 `learning_enabled`。
+- [语音识别](plugins/capabilities/asr/README.md)通过独立的本地 Whisper 环境转写音频。运行 `scripts/Prepare-VideoAudio.ps1` 准备环境后，将输出的 Python 路径与模型目录填入「语音识别」设置并启用。升级视频插件前可先记下旧版路径，直接复用原环境。
 
 ### 插件依赖与能力
 
@@ -135,9 +130,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Prepare-VideoAudio
 - `optional_requires` 使用同样的格式。缺少可选插件或版本不符时，插件仍可独立运行。
 - `provides` 和 `optional_capabilities` 按名称 `name` 与整数版本 `version`（默认 1）匹配。技能可用 `handler` 指定清单中已声明的工具。例如提供 `learning.read` v1 即可读取手动加入的资料，自动发现另需 `learning.discover` v1。
 - `files` 列出需要额外打包的文件。使用以插件目录为起点、用 `/` 分隔的相对路径，禁止上级目录和符号链接。打包脚本会自动加入 `plugin.json`、`README.md` 和技能的 `entrypoint`。
-- 视觉理解和表情包库使用已注册的本机媒体服务。此类能力清单省略 `entrypoint`，只能声明单个受支持的能力及其约定设置，不能同时声明工具、指令或脚本钩子。宿主不会从安装包导入 Python 代码。
+- 视觉理解、语音识别和表情包库使用已注册的本机媒体服务。此类能力清单省略 `entrypoint`，只能声明单个受支持的能力及其约定设置，不能同时声明工具、指令或脚本钩子。宿主不会从安装包导入 Python 代码。
 
 技能的工具和指令每次启动时都能从 JSON 请求的 `context.optional_requires` 和 `context.optional_capabilities` 读取当前可用的集成。前者含插件标识 `key` 和已安装版本 `installed_version`，后者含提供方列表 `providers` 和已声明的工具映射 `handlers`。有目标会话时只列出对应通道的活动能力。多个技能提供同一学习能力时，按 `skill:<id>` 字典序选取首个可用处理器。
+
+声明 `audio.transcribe` v1 的技能会收到该能力的可用状态。启用时，`config` 仅包含 `asr_python` 和 `asr_model_dir` 两项路径。未安装或停用时，`available` 为 `false`，不附带配置。
 
 若启动时依赖缺失或文件损坏，插件会保留启用设置并显示阻塞原因。修复文件后重启，或补装并启用缺失的依赖，即可恢复。
 

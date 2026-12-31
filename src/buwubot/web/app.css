@@ -480,6 +480,8 @@ input[type="checkbox"] { width: 17px; height: 17px; flex: none; accent-color: va
 .plugin-meta small { color: var(--ink-4); font-size: 12px; }
 .plugin-type { gap: 5px; padding: 2px 7px; color: var(--accent); background: var(--accent-soft); }
 .plugin-type svg { width: 14px; height: 14px; }
+.plugin-source { gap: 4px; padding: 2px 6px; color: var(--ink-2); background: var(--surface-3, var(--bg-2)); border: 1px solid var(--hairline); }
+.plugin-source svg { width: 13px; height: 13px; }
 .plugin .item-actions { padding-top: 16px; margin-top: auto; border-top: 1px solid var(--hairline); }
 .tag { display: inline-block; }
 .channel-identity { font-size: 13px; color: var(--ink-3); }
