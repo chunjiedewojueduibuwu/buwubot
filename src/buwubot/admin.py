@@ -1046,15 +1046,10 @@ def register_admin(app: FastAPI):
         state = request.app.state
         cfg, _ = state.store.settings()
         owner_id = cfg.owner_id
-        scopes = all_scopes(state) if conversation_id == "all" else [scope_key(state, conversation_id)]
+        all_mode = conversation_id == "all"
+        scopes = all_scopes(state) if all_mode else [scope_key(state, conversation_id)]
         where = "group_id IN (SELECT value FROM json_each(?))"
         keys = json.dumps(scopes)
-        total = state.store.rows(f"SELECT COUNT(*) FROM members WHERE {where}", (keys,))[0][0]
-        rows = state.store.rows(
-            f"SELECT * FROM members WHERE {where} "
-            "ORDER BY (user_id=? OR (?!='' AND user_id=?)) DESC, (user_id=?) DESC, group_id, user_id "
-            "LIMIT ? OFFSET ?",
-            (keys, WEB_OWNER, owner_id, owner_id, WEB_OWNER, limit, min(offset, total)))
         owner_name = ""
         if owner_id:
             found = state.store.rows(
@@ -1062,6 +1057,50 @@ def register_admin(app: FastAPI):
                 "ORDER BY (user_id=?) DESC, updated_at DESC LIMIT 1",
                 (WEB_OWNER, owner_id, WEB_OWNER))
             owner_name = found[0]["preferred_name"] if found else ""
+        if all_mode:
+            raw_rows = state.store.rows(
+                f"SELECT * FROM members WHERE {where} "
+                "ORDER BY (user_id=? OR (?!='' AND user_id=?)) DESC, (user_id=?) DESC, group_id, user_id",
+                (keys, WEB_OWNER, owner_id, owner_id, WEB_OWNER))
+            grouped: dict[str, dict] = {}
+            for row in raw_rows:
+                uid = row["user_id"]
+                is_owner = uid == WEB_OWNER or (bool(owner_id) and uid == owner_id)
+                person_key = WEB_OWNER if is_owner else uid
+                aliases = [a for a in json.loads(row["aliases"]) if a and a != "我"]
+                display = row["display_name"] or ""
+                if person_key not in grouped:
+                    grouped[person_key] = dict(row) | {
+                        "user_id": WEB_OWNER if is_owner else uid,
+                        "display_name": "" if (is_owner and display == "我") else display,
+                        "preferred_name": owner_name if is_owner else row["preferred_name"],
+                        "aliases": list(dict.fromkeys(aliases)),
+                        "is_owner": is_owner,
+                        "bound_owner": False,
+                        "scopes": [row["group_id"]],
+                    }
+                else:
+                    entry = grouped[person_key]
+                    if not entry["display_name"] and display and not (is_owner and display == "我"):
+                        entry["display_name"] = display
+                    if not entry["preferred_name"] and row["preferred_name"]:
+                        entry["preferred_name"] = row["preferred_name"]
+                    entry["aliases"] = list(dict.fromkeys([*entry["aliases"], *aliases]))
+                    if row["group_id"] not in entry["scopes"]:
+                        entry["scopes"].append(row["group_id"])
+            merged = list(grouped.values())
+            for entry in merged:
+                if not entry["display_name"]:
+                    entry["display_name"] = "我" if entry["is_owner"] else entry["user_id"]
+            total = len(merged)
+            items = merged[min(offset, total):min(offset, total) + limit]
+            return {"items": items, "total": total}
+        total = state.store.rows(f"SELECT COUNT(*) FROM members WHERE {where}", (keys,))[0][0]
+        rows = state.store.rows(
+            f"SELECT * FROM members WHERE {where} "
+            "ORDER BY (user_id=? OR (?!='' AND user_id=?)) DESC, (user_id=?) DESC, group_id, user_id "
+            "LIMIT ? OFFSET ?",
+            (keys, WEB_OWNER, owner_id, owner_id, WEB_OWNER, limit, min(offset, total)))
         items = []
         for row in rows:
             item = dict(row) | {"aliases": json.loads(row["aliases"])}
@@ -1071,6 +1110,7 @@ def register_admin(app: FastAPI):
                 item["preferred_name"] = owner_name
             item["is_owner"] = is_local_owner or is_bound_owner
             item["bound_owner"] = is_bound_owner
+            item["scopes"] = [item["group_id"]]
             items.append(item)
         return {"items": items, "total": total}
 

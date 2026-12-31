@@ -136,8 +136,9 @@ const date = (timestamp) => timestamp ? new Date(timestamp * 1000).toLocaleStrin
 function conversationChoices(includePublic = false) {
   const cfg = config.settings;
   const groups = [...new Set([cfg.group_id, ...(cfg.group_ids || [])].filter(Boolean))];
-  const choices = [["all", "全部会话"], ["web:private:local", "本地聊天"],
-    ...groups.map(id => ["group:" + id, "群 " + id])];
+  const choices = [["all", "全部会话"]];
+  if (page !== "members") choices.push(["web:private:local", "本地聊天"]);
+  choices.push(...groups.map(id => ["group:" + id, "群 " + id]));
   if (cfg.owner_private_enabled && cfg.owner_id) choices.push(["private:" + cfg.owner_id, "私聊 " + cfg.owner_id]);
   for (const id of cfg.private_ids || []) if (id !== cfg.owner_id) choices.push(["private:" + id, "私聊 " + id]);
   if (includePublic) choices.push(["knowledge:public", "公开学习知识"]);
@@ -1534,11 +1535,10 @@ async function renderRecords(seq, requestedOffset) {
       const isBoundOwner = Boolean(item.bound_owner || (ownerId && item.user_id === ownerId));
       const idCell = isLocalOwner
         ? h("div",{},h("span",{class:"inline-id"},h("strong",{},"主人")),
-            ownerId ? h("span",{class:"row-note"},"已绑定 " + ownerId)
-              : (allScopes ? h("span",{class:"row-note"},formatScope(item.group_id)) : null))
+            ownerId ? h("span",{class:"row-note"},"已绑定 " + ownerId) : null)
         : h("div",{},
             isBoundOwner ? h("span",{class:"inline-id"},item.user_id,h("span",{class:"badge"},"主人")) : item.user_id,
-            allScopes ? h("span",{class:"row-note"},formatScope(item.group_id)) : null);
+            allScopes ? h("span",{class:"row-note"},(item.scopes || [item.group_id]).map(formatScope).join(" · ")) : null);
       const nameCell = isBoundOwner
         ? h("span",{class:"muted"},item.preferred_name ? `同步自主人：${item.preferred_name}` : "同步自主人称呼")
         : memberNameEditor(item, allScopes, seq, nameInputs);
