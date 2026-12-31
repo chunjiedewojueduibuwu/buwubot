@@ -18,7 +18,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .affect import EMOTIONS, AffectProfile, EmotionScores
-from .config import WEB_CHAT, Settings
+from .config import WEB_CHAT, WEB_OWNER, Settings
 from .consolidation import MemoryConsolidation
 from .conversations import ConversationRef
 from .coordinator import WorkPaused
@@ -1044,22 +1044,49 @@ def register_admin(app: FastAPI):
     def members(request: Request, conversation_id: str | None = None,
                 offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200)):
         state = request.app.state
+        cfg, _ = state.store.settings()
+        owner_id = cfg.owner_id
         scopes = all_scopes(state) if conversation_id == "all" else [scope_key(state, conversation_id)]
         where = "group_id IN (SELECT value FROM json_each(?))"
         keys = json.dumps(scopes)
         total = state.store.rows(f"SELECT COUNT(*) FROM members WHERE {where}", (keys,))[0][0]
         rows = state.store.rows(
-            f"SELECT * FROM members WHERE {where} ORDER BY group_id,user_id LIMIT ? OFFSET ?",
-            (keys, limit, min(offset, total)))
-        items = [dict(row) | {"aliases": json.loads(row["aliases"])} for row in rows]
+            f"SELECT * FROM members WHERE {where} "
+            "ORDER BY (user_id=? OR (?!='' AND user_id=?)) DESC, (user_id=?) DESC, group_id, user_id "
+            "LIMIT ? OFFSET ?",
+            (keys, WEB_OWNER, owner_id, owner_id, WEB_OWNER, limit, min(offset, total)))
+        owner_name = ""
+        if owner_id:
+            found = state.store.rows(
+                "SELECT preferred_name FROM members WHERE user_id IN (?,?) AND preferred_name!='' "
+                "ORDER BY (user_id=?) DESC, updated_at DESC LIMIT 1",
+                (WEB_OWNER, owner_id, WEB_OWNER))
+            owner_name = found[0]["preferred_name"] if found else ""
+        items = []
+        for row in rows:
+            item = dict(row) | {"aliases": json.loads(row["aliases"])}
+            is_local_owner = item["user_id"] == WEB_OWNER
+            is_bound_owner = bool(owner_id) and item["user_id"] == owner_id
+            if (is_local_owner or is_bound_owner) and not item.get("preferred_name") and owner_name:
+                item["preferred_name"] = owner_name
+            item["is_owner"] = is_local_owner or is_bound_owner
+            item["bound_owner"] = is_bound_owner
+            items.append(item)
         return {"items": items, "total": total}
 
     @app.patch("/api/members/{user_id}")
     async def update_member(user_id: str, body: MemberPatch, request: Request):
         state = request.app.state
+        cfg, _ = state.store.settings()
+        owner_id = cfg.owner_id
+        sync_owner = bool(owner_id) and user_id in (WEB_OWNER, owner_id) and (
+            body.group_id is None or user_id == WEB_OWNER)
         where = "user_id=?"
         params = [body.preferred_name, user_id]
-        if body.group_id is not None:
+        if sync_owner:
+            where = "user_id IN (?,?)"
+            params = [body.preferred_name, WEB_OWNER, owner_id]
+        elif body.group_id is not None:
             if body.group_id == "all":
                 raise HTTPException(422, "请指定单个会话或省略 group_id")
             where += " AND group_id=?"

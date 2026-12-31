@@ -1527,11 +1527,23 @@ async function renderRecords(seq, requestedOffset) {
   } else if(resource==="members") {
     const allScopes = scopes.members === "all";
     const nameInputs = new Map();
+    const ownerId = config?.settings?.owner_id || "";
     headings=["用户标识","当前昵称",allScopes ? "全局称呼" : "本会话称呼","昵称历史"];
-    rows=result.items.map(item=>[
-      h("div",{},item.user_id,allScopes ? h("span",{class:"row-note"},formatScope(item.group_id)) : null),
-      item.display_name || item.nickname || "—", memberNameEditor(item, allScopes, seq, nameInputs),
-      (item.aliases || []).join("、") || "—"]);
+    rows=result.items.map(item=>{
+      const isLocalOwner = item.user_id === "web:local";
+      const isBoundOwner = Boolean(item.bound_owner || (ownerId && item.user_id === ownerId));
+      const idCell = isLocalOwner
+        ? h("div",{},h("span",{class:"inline-id"},h("strong",{},"主人")),
+            ownerId ? h("span",{class:"row-note"},"已绑定 " + ownerId)
+              : (allScopes ? h("span",{class:"row-note"},formatScope(item.group_id)) : null))
+        : h("div",{},
+            isBoundOwner ? h("span",{class:"inline-id"},item.user_id,h("span",{class:"badge"},"主人")) : item.user_id,
+            allScopes ? h("span",{class:"row-note"},formatScope(item.group_id)) : null);
+      const nameCell = isBoundOwner
+        ? h("span",{class:"muted"},item.preferred_name ? `同步自主人：${item.preferred_name}` : "同步自主人称呼")
+        : memberNameEditor(item, allScopes, seq, nameInputs);
+      return [idCell, item.display_name || item.nickname || "—", nameCell, (item.aliases || []).join("、") || "—"];
+    });
     setContent(memoryHeader(), table(headings, rows, "暂无成员", true), pager(result.total ?? rows.length, nextOffset));
     return nextOffset;
   } else {
