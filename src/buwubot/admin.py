@@ -49,7 +49,7 @@ class ChatInput(BaseModel):
 
 class VoicePreview(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    text: str = Field(default="你好呀，我是小无。", max_length=200)
+    text: str = Field(default="你好呀，语音试听正常。", max_length=200)
 
 
 class ConfigPatch(BaseModel):

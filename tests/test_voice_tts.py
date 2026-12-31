@@ -277,7 +277,7 @@ def test_voice_preview(client):
         assert result.headers['content-type'] == 'audio/wav'
         assert 'content-disposition' not in result.headers
         assert "media-src 'self' blob:" in result.headers['content-security-policy']
-    assert requests == ['你好呀，我是小无。', '早安']
+    assert requests == ['你好呀，语音试听正常。', '早安']
     failure = client.post(PREVIEW, json={'text': '失败'})
     assert failure.status_code == 502 and 'private message' not in failure.text
     assert '500' in failure.json()['detail']

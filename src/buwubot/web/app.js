@@ -588,7 +588,7 @@ function saveSkillSettings(item, changes) {
 function voicePreview() {
   const controller = new AbortController();
   const status = h("small", {role:"status"}, "使用已保存的设置，最多 200 字。");
-  const input = h("input", {type:"text", maxLength:200, value:"你好呀，我是小无。",
+  const input = h("input", {type:"text", maxLength:200, value:"你好呀，语音试听正常。",
     "aria-label":"试听短句", placeholder:"输入试听短句", onKeydown:event => {
       if (event.key === "Enter" && !event.isComposing) {
         event.preventDefault();
