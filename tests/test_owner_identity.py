@@ -11,7 +11,7 @@ from buwubot.store import Store
 def _setup(tmp_path, *, owner_id="20001", group_id="10001", group_ids=()):
     store = Store(tmp_path / "bot.db")
     cfg = Settings(
-        persona="小无",
+        persona="助手",
         group_id=group_id,
         group_ids=list(group_ids),
         owner_id=owner_id,
@@ -36,7 +36,7 @@ def test_owner_identity_alignment_with_and_without_qq_owner(tmp_path):
         assert qq_group.recall_subjects(["20001"]) == {WEB_OWNER, "20001"}
         assert qq_group.recall_subjects(["30001"]) == {"30001"}
 
-        pure_local = Settings(persona="小无").scoped(WEB_CHAT)
+        pure_local = Settings(persona="助手").scoped(WEB_CHAT)
         assert pure_local.is_owner_user(WEB_OWNER) is True
         assert pure_local.recall_subjects([WEB_OWNER]) == {WEB_OWNER}
     finally:
