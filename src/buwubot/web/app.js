@@ -138,7 +138,7 @@ function conversationChoices(includePublic = false) {
   const groups = [...new Set([cfg.group_id, ...(cfg.group_ids || [])].filter(Boolean))];
   const choices = [["all", "全部会话"], ["web:private:local", "本地聊天"],
     ...groups.map(id => ["group:" + id, "群 " + id])];
-  if (cfg.owner_private_enabled && cfg.owner_id) choices.push(["private:" + cfg.owner_id, "主号私聊 " + cfg.owner_id]);
+  if (cfg.owner_private_enabled && cfg.owner_id) choices.push(["private:" + cfg.owner_id, "私聊 " + cfg.owner_id]);
   for (const id of cfg.private_ids || []) if (id !== cfg.owner_id) choices.push(["private:" + id, "私聊 " + id]);
   if (includePublic) choices.push(["knowledge:public", "公开学习知识"]);
   if (!choices.some(([id]) => id === scopes[page])) scopes[page] = "all";
