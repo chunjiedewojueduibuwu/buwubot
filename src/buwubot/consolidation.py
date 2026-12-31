@@ -169,6 +169,7 @@ class MemoryConsolidation:
             "SELECT id,revision,content,tags,epoch FROM memories WHERE group_id=? AND persona_id=? AND tier='core' AND deleted=0",
             ('persona:core:'+cfg.persona_id,cfg.persona_id))]
         snapshot['owner_qq']=cfg.owner_id
+        snapshot['owner_id']=cfg.owner_for(cfg.group_id)
         snapshot['owner_teaching_messages']=[{key:value for key,value in
             (message_context(message) | {'text':direct_message_text(message),'quoted_context':[
                 {'id':q.id,'user_id':q.user_id,'is_bot':q.user_id==cfg.self_id,'text':q.text[:600]}
@@ -176,7 +177,8 @@ class MemoryConsolidation:
             if key in {'id','user_id','group_id','time','text','reply_to','addressing','quoted_context'}} for mid in sorted({
             mid for item in snapshot['records'] for mid in item['source_message_ids']})
             if (message:=self.memory.archive.get(mid)) and not message.recalled
-            and message.user_id==cfg.owner_id and direct_message_text(message).strip()]
+            and message.group_id == cfg.group_id and cfg.is_owner_user(message.user_id)
+            and direct_message_text(message).strip()]
         if teaching_ids is not None:
             snapshot['teaching_only']=True
         snapshot['memory_epoch'] = max([snapshot['memory_epoch'],*[item['epoch'] for item in snapshot['core_records']]])

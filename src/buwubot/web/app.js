@@ -649,7 +649,7 @@ async function loadChannels(plugin) {
       const remaining=groups.filter(x=>x!==id);
       await save({group_id:remaining[0]||"",group_ids:remaining.slice(1)});await refresh();notify("已移除群聊授权。");
     },"danger")]);
-  if(cfg.owner_id) rows.push(["QQ 私聊",h("div",{},h("strong",{},cfg.owner_id),h("small",{class:"row-note"},"主号")),h("span",{class:cfg.owner_private_enabled?"badge":"muted"},cfg.owner_private_enabled?"已授权":"未授权"),
+  if(cfg.owner_id) rows.push(["QQ 私聊",h("span",{class:"inline-id"},h("strong",{},cfg.owner_id),h("span",{class:"badge"},"主人")),h("span",{class:cfg.owner_private_enabled?"badge":"muted"},cfg.owner_private_enabled?"已授权":"未授权"),
     button(cfg.owner_private_enabled?"关闭":"允许",async()=>{if(dirty)throw new Error("请先保存 QQ 设置，再修改会话授权。");await save({owner_private_enabled:!cfg.owner_private_enabled});await refresh();})]);
   for(const id of (cfg.private_ids || []).filter(x=>x!==cfg.owner_id)) rows.push(["QQ 私聊",id,h("span",{class:"badge"},"已授权"),button("移除",async()=>{
     if(dirty)throw new Error("请先保存 QQ 设置，再修改会话授权。");

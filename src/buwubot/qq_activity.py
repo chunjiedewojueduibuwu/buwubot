@@ -9,7 +9,7 @@ QQ_SETTINGS_SECTIONS = [
          {'key': 'qq_enabled', 'label': '聊天开关', 'type': 'checkbox'},
          {'key': 'qq_provider', 'label': '接入程序', 'options': [['napcat', 'NapCat'], ['snowluma', 'SnowLuma']]},
          {'key': 'self_id', 'label': '机器人 QQ'},
-         {'key': 'owner_id', 'label': '主号 QQ'},
+         {'key': 'owner_id', 'label': '主人QQ', 'hint': '将此 QQ 号与本体主人绑定，沿用本地聊天的主人身份。'},
          {'key': 'qq_url', 'label': '服务地址', 'type': 'url'},
          {'key': 'qq_ws_url', 'label': '推送地址', 'placeholder': 'ws:// 或 wss://'},
          {'key': 'qq_token', 'label': '服务令牌', 'type': 'password'},

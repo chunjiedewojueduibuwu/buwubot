@@ -16,7 +16,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_serializer
 
 from .affect import EmotionScores
-from .config import Settings
+from .config import WEB_CHAT, WEB_OWNER, Settings
 from .consolidation import MemoryConsolidation
 from .conversations import (
     ConversationRef,
@@ -41,6 +41,8 @@ from .schedule import SHANGHAI
 from .store import Conflict, Store
 
 KNOWLEDGE_SCOPE = "knowledge:public"
+MEMBER_CONTEXT_LIMIT = 100
+MEMBER_CONTEXT_CHARS = 16000
 SHARED_MEMORY_TIERS = ('recent', 'long_term', 'important', 'secondary', 'feeling')
 logger = logging.getLogger(__name__)
 
@@ -308,8 +310,9 @@ class MemoryService:
         return result
 
     def expression_habits(self, *, subjects, selected_ids=None) -> list[dict]:
+        owner_present = any(self.settings.is_owner_user(uid) for uid in subjects)
         return [item for item in self.core_model_context() if item.get('growth_kind') == 'habit'
-                and (item['applicability'] != 'owner_relationship' or self.settings.owner_id in subjects)
+                and (item['applicability'] != 'owner_relationship' or owner_present)
                 and (selected_ids is None or item['id'] in selected_ids)]
 
     def growth_context(self, *, now=None, include_core=True) -> list[dict]:
@@ -357,7 +360,8 @@ class MemoryService:
         return len(refs)>=(1 if teaching else 2) and all((source:=get_source(ref['source_id']))
             and source['revision']==ref['source_revision'] and
             (((not teaching) and (source['subject_id'],source['persona_id'])==(item['subject_id'],item['persona_id']))
-             or (teaching and source['subject_id']==self.settings.owner_id and source['persona_id'] is None))
+             or (teaching and source['persona_id'] is None
+                 and self.settings.is_owner_user(source['subject_id'], group_id=source['group_id'])))
             and (item['tier']=='core' or source['group_id']==item['group_id']) for ref in refs)
 
     def growth_cooldowns(self, *, now=None):
@@ -374,16 +378,16 @@ class MemoryService:
         topics=[tag for tag in p.tags if not tag.startswith(('persona_growth:','owner_teaching:'))]
         if (p.teaching_scope not in {'owner','general'} or p.tier!='core' or not parents
                 or p.persona_id!=cfg.persona_id or p.subject_id
-                or not cfg.owner_id or cfg.owner_id!=self.settings.owner_id
+                or cfg.owner_id!=self.settings.owner_id
                 or not cfg.allows_conversation(p.source_group_id or '')
                 or not topics or not set(topics)<=({'日常说话','与群友','场景参照','表情与图片'} | self.owner_relation_tags)
                 or (p.teaching_scope=='general' and bool(self.owner_relation_tags & set(topics)))
                 or [t for t in p.tags if t.startswith('persona_growth:')]!=['persona_growth:habit']
                 or [t for t in p.tags if t.startswith('owner_teaching:')]!=['owner_teaching:'+p.teaching_scope]):
             raise ValueError('teaching requires scoped owner expression evidence')
-        if (any(not s or s['tier']!='recent' or s['group_id']!=p.source_group_id or
-                (s['subject_id'],s['persona_id'])!=(cfg.owner_id,None) for s in parents)
-                or len({(s['subject_id'],s['persona_id']) for s in parents})!=1):
+        if any(not s or s['tier'] != 'recent' or s['group_id'] != p.source_group_id
+               or s['persona_id'] is not None
+               or not cfg.is_owner_user(s['subject_id'], group_id=s['group_id']) for s in parents):
             raise ValueError('teaching cannot combine different identities')
         evidence={self.archive.canonical_id(mid) for s in parents for mid in s['source_message_ids']}
         selected={self.archive.canonical_id(mid) for mid in p.teaching_source_ids}
@@ -392,7 +396,8 @@ class MemoryService:
         for mid in selected:
             message=self.archive.get(mid)
             if (not message or message.recalled or message.group_id!=p.source_group_id
-                    or message.user_id!=cfg.owner_id or not direct_message_text(message).strip()):
+                    or not cfg.is_owner_user(message.user_id, group_id=message.group_id)
+                    or not direct_message_text(message).strip()):
                 raise ValueError('teaching source is not a current owner message')
             if self.teaching_message_used(mid):
                 raise ValueError('teaching source was already applied')
@@ -907,6 +912,7 @@ class MemoryService:
 
     async def retrieve(self, query: str, *, subjects: list[str] | None = None,
                        latency_budget: float | None = None, use_model: bool = False) -> list[dict]:
+        lookup_subjects = sorted(self.settings.recall_subjects(subjects)) if subjects else None
         terms = query
         graph_query = None
         recall_now = time.time()
@@ -1021,14 +1027,14 @@ class MemoryService:
             if not scope_current():
                 return []
             candidates = [item for scope in scopes for item in self.search_text(
-                lookup_terms, group_id=scope, subjects=subjects if scope != KNOWLEDGE_SCOPE else None)]
+                lookup_terms, group_id=scope, subjects=lookup_subjects if scope != KNOWLEDGE_SCOPE else None)]
             if v2:
                 # Trigram FTS cannot match an entire unsegmented Chinese question as a phrase.
                 clues=' '.join(sorted(clue_terms(lookup_terms,self.settings.aliases)))
                 merged={item['id']:item for item in candidates}
                 for scope in scopes:
                     for item in self.search_text(clues,group_id=scope,
-                            subjects=subjects if scope!=KNOWLEDGE_SCOPE else None):merged[item['id']]=item
+                            subjects=lookup_subjects if scope!=KNOWLEDGE_SCOPE else None):merged[item['id']]=item
                 candidates=list(merged.values())
             if self.index:
                 try:
@@ -1283,6 +1289,51 @@ class MemoryService:
                 epoch = min(epoch, receipt_epoch)
         return epoch
 
+    def member_directory(self, *, participants=(), query=""):
+        """Bound the model's name lookup without widening the scope of message evidence."""
+        cfg = self.settings
+        rows = self.archive.members_across([cfg.group_id, *cfg.conversation_keys])
+        priority = set(participants)
+        if cfg.owner_id:
+            priority.add(cfg.owner_id)
+        if cfg.group_id == WEB_CHAT and cfg.owner_id:
+            owner_name = next((r["global_alias"] for r in rows if r["user_id"] == cfg.owner_id), "")
+            if owner_name:
+                for row in rows:
+                    if row["user_id"] == WEB_OWNER:
+                        row["global_alias"] = owner_name
+        text = query[:4000].casefold()
+
+        def rank(row):
+            names = (row["display_name"], row["global_alias"], *row["aliases"])
+            mentioned = any(name and name.casefold() in text for name in names)
+            return (row["user_id"] not in priority, not mentioned,
+                    row["group_id"] != cfg.group_id, -row["updated_at"], row["user_id"])
+
+        result = []
+        remaining = MEMBER_CONTEXT_CHARS
+        for row in sorted(rows, key=rank):
+            item = {"user_id": row["user_id"], "display_name": row["display_name"][:128],
+                    "current": row["group_id"] == cfg.group_id,
+                    "aliases": [name[:128] for name in row["aliases"][-12:]]}
+            if row["global_alias"]:
+                item["global_alias"] = row["global_alias"]
+            size = len(json.dumps(item, ensure_ascii=False)) + 2
+            if size > remaining:
+                break
+            result.append(item)
+            remaining -= size
+            if len(result) >= MEMBER_CONTEXT_LIMIT:
+                break
+        return result
+
+    def _extraction_members(self, messages):
+        directory = self.member_directory(participants=(m["user_id"] for m in messages),
+                                          query=" ".join(m["text"] for m in messages))
+        return {"members": [row for row in directory if row["current"]],
+                "known_members": [row for row in directory if not row["current"]],
+                "owner_id": self.settings.owner_for(self.settings.group_id)}
+
     def _proposal_input(self, messages, context_ids, review_feedback, preserve_chat_mood):
         if not messages or not self.models:
             return None
@@ -1292,7 +1343,7 @@ class MemoryService:
         if not messages:
             return None
         epoch = self.forward_epoch(messages)
-        members = self.archive.members(self.settings.group_id)
+        members = self._extraction_members([vars(m) for m in messages])
         existing = self.search_text(" ".join(m.text for m in messages)[-2000:],
                                     group_id=self.settings.group_id,
                                     subjects=list({m.user_id for m in messages}))
@@ -1304,10 +1355,9 @@ class MemoryService:
                 "quoted_messages": [message_context(m) for m in self.archive.quoted(messages, settings=self.settings)],
                 "quote_references": [{"source_id": m.id, "quoted_source_id": q.id, "quoted_user_id": q.user_id}
                                      for m in messages for q in self.archive.quoted([m], limit=1, settings=self.settings)],
-                "members": members, "existing": existing,
+                **members, "existing": existing,
                 "current_persona_id": self.settings.persona_id,
                 "self_id": self.settings.self_id,
-                "owner_id": self.settings.owner_id,
                 "context_only_ids":context_ids or [],
                 "review_feedback":review_feedback,
                 "allow_feeling_proposals":not preserve_chat_mood,
@@ -1515,7 +1565,7 @@ class MemoryService:
                 [Message(**raw) for raw in sources], settings=self.settings)],
             "self_id": self.settings.self_id, "current_persona_id": self.settings.persona_id,
             "protected_persona": self.settings.persona, "protected_core": self.core_context(),
-            "members": self.archive.members(self.settings.group_id),
+            **self._extraction_members(sources),
             "validation_feedback": validation_feedback,
         }
 

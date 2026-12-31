@@ -462,6 +462,33 @@ class MessageArchive:
         rows = self.store.rows("SELECT * FROM members WHERE group_id=?", (group_id,))
         return [dict(row) | {"aliases": json.loads(row["aliases"])} for row in rows]
 
+    def members_across(self, scopes, *, current_group_id: str | None = None) -> list[dict]:
+        """Merge only the supplied scopes. The first scope is preferred unless specified."""
+        keys = list(dict.fromkeys(scopes))
+        if not keys:
+            return []
+        rows = self.store.rows(
+            "SELECT * FROM members WHERE group_id IN (SELECT value FROM json_each(?)) "
+            "ORDER BY (group_id=?) DESC, updated_at DESC, group_id, user_id",
+            (json.dumps(keys), current_group_id or keys[0]))
+        members = {}
+        for row in rows:
+            uid = row["user_id"]
+            if uid not in members:
+                members[uid] = dict(row) | {"aliases": {}}
+            entry = members[uid]
+            if entry["display_name"] in ("", uid) and row["display_name"]:
+                entry["display_name"] = row["display_name"]
+            if not entry["preferred_name"]:
+                entry["preferred_name"] = row["preferred_name"]
+            for name in json.loads(row["aliases"]):
+                entry["aliases"][name] = None
+        for entry in members.values():
+            entry["aliases"] = list(entry["aliases"])
+            # The global name editor stores preferred_name on the existing membership rows.
+            entry["global_alias"] = entry["preferred_name"]
+        return list(members.values())
+
     def set_preferred_name(self, group_id: str, user_id: str, preferred_name: str):
         with self.store.transaction() as db:
             db.execute("INSERT INTO members(group_id,user_id,display_name,aliases,updated_at,preferred_name) "

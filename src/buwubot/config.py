@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, m
 from .memory_dynamics import DAY, DynamicsPolicy
 
 WEB_CHAT = "web:private:local"
+WEB_OWNER = "web:local"
 WEB_ASSISTANT = "web:assistant"
 
 
@@ -224,7 +225,9 @@ class Settings(BaseModel):
 
     @property
     def enabled_groups(self) -> list[str]:
-        return list(dict.fromkeys([*([self.group_id] if self.group_id else []), *self.group_ids]))
+        # Scoped copies also use group_id for the local inbox and private chats.
+        primary = [self.group_id] if self.group_id.isdigit() else []
+        return list(dict.fromkeys([*primary, *self.group_ids]))
 
     @model_validator(mode="after")
     def separate_owner_authorization(self):
@@ -250,11 +253,30 @@ class Settings(BaseModel):
     def bot_identity(self, key: str) -> str:
         return WEB_ASSISTANT if key == WEB_CHAT else self.self_id
 
+    def owner_for(self, key: str) -> str:
+        """Native author ID for this channel. Keep stored evidence in its original namespace."""
+        if key == WEB_CHAT:
+            return WEB_OWNER
+        if key.isdigit() or key.startswith("private:"):
+            return self.owner_id
+        return ""
+
+    def is_owner_user(self, user_id: str, *, group_id: str | None = None) -> bool:
+        return bool(user_id) and user_id == self.owner_for(self.group_id if group_id is None else group_id)
+
+    def recall_subjects(self, subjects) -> set[str]:
+        """Expand only a real speaker's identity, never an alias found in the directory."""
+        result = set(subjects)
+        if self.owner_id and any(self.is_owner_user(uid) for uid in result):
+            result.update((WEB_OWNER, self.owner_id))
+        return result
+
     def scoped(self, key: str):
         # Internal snapshot only: legacy group_id column also holds private:<QQ> scopes.
         if not self.allows_conversation(key):
             raise ValueError("conversation is not enabled")
-        return self.model_copy(update={"group_id": key, "self_id": self.bot_identity(key)})
+        return self.model_copy(update={"group_id": key, "group_ids": self.enabled_groups,
+                                       "self_id": self.bot_identity(key)})
 
     @field_validator("bedtime", "reboot_wakeup", "continuous_wakeup", "morning_cutoff")
     @classmethod

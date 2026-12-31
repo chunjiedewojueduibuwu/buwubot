@@ -403,6 +403,7 @@ class BotEngine:
         memory = copy(self.memory)
         memory.settings = settings
         return hashlib.sha256(json.dumps([settings.persona_fingerprint, memory.core_model_context(), INPUT_POLICY_VERSION,
+            settings.owner_id, settings.conversation_keys,
             'quoted-media-context-v2-forward-batches',
             [settings.chat_gateway_url, settings.chat_models],
             vision_available(self.capabilities), stickers_available(self.capabilities),
@@ -1853,6 +1854,8 @@ class BotEngine:
         subjects = {item["user_id"] for item in targets if item.get("user_id")}
         if owner_id:
             subjects.add(owner_id)
+        if memory.settings.group_id == WEB_CHAT:
+            subjects = memory.settings.recall_subjects(subjects)
         habits = memory.expression_habits(subjects=subjects, selected_ids=selected_ids)
         if owner_id:
             chat = memory.archive.context(memory.settings)
@@ -1872,12 +1875,14 @@ class BotEngine:
             user_ids.update(item["addressing"]["mentioned_user_ids"])
         now = self.clock()
         group_id = memory.settings.group_id
+        members = memory.member_directory(participants=user_ids, query=query)
+        names = {row["user_id"]: row["global_alias"] for row in members if row.get("global_alias")}
         enrichment = await self._enrich_inbound(group_id, targets)
         additions = await self.hooks.run("reply.context", {
             "group_id": group_id, "targets": targets, "quoted_messages": quotes, **enrichment})
         optional = {key: value for key, value in {
             **enrichment, "plugin_context": additions,
-            "later_chat": later, "member_names": memory.archive.preferred_names(group_id, user_ids),
+            "later_chat": later, "members": members, "member_names": names,
             "active_expression_habits": habits,
             "persona_growth": memory.growth_context(now=now.timestamp(), include_core=False),
         }.items() if value}
@@ -2805,7 +2810,7 @@ class BotEngine:
         teaching_ids=[]
         for index in payload['applied']:
             proposal=MemoryProposal.model_validate(payload['proposals'][index])
-            if proposal.subject_id==memory.settings.owner_id and '表达偏好' in proposal.tags:
+            if memory.settings.is_owner_user(proposal.subject_id) and '表达偏好' in proposal.tags:
                 rows=self.store.rows('SELECT memory_id FROM memory_applied WHERE proposal_key=?',
                     (memory.proposal_key(proposal),))
                 if rows and (item:=memory.get(rows[0]['memory_id'])) and item['tier']=='recent':

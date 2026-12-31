@@ -485,6 +485,7 @@ input[type="checkbox"] { width: 17px; height: 17px; flex: none; accent-color: va
 .plugin .item-actions { padding-top: 16px; margin-top: auto; border-top: 1px solid var(--hairline); }
 .tag { display: inline-block; }
 .channel-identity { font-size: 13px; color: var(--ink-3); }
+.inline-id { display: inline-flex; align-items: center; gap: 8px; }
 
 /* Data views */
 .table-wrap { overflow: auto; padding: 0; border-radius: var(--radius-md); }

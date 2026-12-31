@@ -5,7 +5,7 @@ import re
 import uuid
 
 from .channels import ChannelError
-from .config import WEB_ASSISTANT, WEB_CHAT
+from .config import WEB_ASSISTANT, WEB_CHAT, WEB_OWNER
 from .conversations import Message, MessageArchive
 
 
@@ -37,7 +37,7 @@ class LocalWebChannel:
     def incoming(text: str, now: float) -> Message:
         mid = "web:" + uuid.uuid4().hex
         return Message(
-            id=mid, message_id=mid, group_id=WEB_CHAT, user_id="web:local",
+            id=mid, message_id=mid, group_id=WEB_CHAT, user_id=WEB_OWNER,
             self_id=WEB_ASSISTANT, time=now, display_name="我", nickname="我",
             text=text, segments=[{"type": "text", "data": {"text": text}}],
             called=True, source_provider="web",
