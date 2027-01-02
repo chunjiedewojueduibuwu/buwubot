@@ -411,6 +411,44 @@ function pluginBadge(item) {
   const tone = {"运行中":"ok", "已启用":"ok", "受阻":"warn"}[label] || "";
   return h("span", {class:"badge"}, statusDot(tone), label);
 }
+const capabilityNames = {
+  "audio.synthesize":"语音合成", "audio.transcribe":"语音识别",
+  "vision.understand":"视觉理解", "reply.stickers":"表情包库",
+};
+async function openCapability(cap) {
+  const editor = $("#editor");
+  if (editor.open) await dismiss(editor);
+  if (location.hash !== "#capabilities") history.pushState(null, "", "#capabilities");
+  await navigate(cap);
+}
+function capabilityHints(item, targets = new Map()) {
+  const extra = [];
+  for (const cap of item.optional_capabilities || []) {
+    // Message delivery and learning sources come from activities and tools.
+    if (["message.private.send", "message.forward.read", "learning.read", "learning.discover"].includes(cap.name)) continue;
+    const target = cap.version === 1 && targets.get(cap.name);
+    const label = Object.hasOwn(capabilityNames, cap.name) ? capabilityNames[cap.name] : cap.name;
+    const name = cap.version === 1 ? label : label + " v" + cap.version;
+    const fallback = target?.fallback ? "，" + target.fallback : "";
+    const purpose = isStickerProvider(item) && cap.name === "vision.understand" ? "自动识图入库" : "";
+    const message = cap.available ? `已连接${name}能力` + (purpose ? "，可" + purpose : "")
+      : `${purpose}需安装并启用「${name}」能力插件（当前未就绪${fallback}）`;
+    const jump = cap.available ? null : button("前往能力插件", () => openCapability(cap));
+    if (jump) jump.setAttribute("aria-label", "前往能力插件，查看" + name);
+    const hint = h("div", {class:"capability-hint full"},
+      h("small", {class:cap.available ? "" : "warning"}, statusDot(cap.available ? "ok" : "warn"), message),
+      jump);
+    if (target) {
+      target.row.append(hint);
+      targets.delete(cap.name);
+    } else extra.push(hint);
+  }
+  // Older packages may have the setting but no dependency status.
+  for (const [name, {row}] of targets) {
+    row.append(h("small", {}, `需启用「${capabilityNames[name]}」能力插件。`));
+  }
+  return extra;
+}
 async function refreshPluginList() {
   // An installation may finish after the user has started editing another view.
   if (Object.hasOwn(pluginPages, page)) await refresh();
@@ -465,7 +503,7 @@ function pluginCard(item) {
     h("div", {class:"item-actions"}, toggle, settings, remove));
 }
 
-async function renderPlugins(seq) {
+async function renderPlugins(seq, capabilityTarget) {
   const type = pluginPages[page];
   const activity = type === "activity";
   const resource = activity ? "activity-plugins" : "skill-plugins";
@@ -496,8 +534,17 @@ async function renderPlugins(seq) {
     h("div", {class:"header-actions"},
       h("button", {type:"button", onClick:() => file.click()}, "选择文件"),
       h("button", {type:"submit", class:"primary"}, "安装")));
-  setContent(upload, items.length ? h("div", {class:"plugin-list"}, items.map(pluginCard))
+  const cards = items.map(pluginCard);
+  setContent(upload, items.length ? h("div", {class:"plugin-list"}, cards)
     : empty("暂无" + pluginTypes[type].label + "插件"));
+  if (type === "capability" && capabilityTarget) {
+    const index = items.findIndex(item => item.provides?.some(cap =>
+      cap.name === capabilityTarget.name && cap.version === capabilityTarget.version));
+    const target = cards[index] || upload;
+    target.tabIndex = -1;
+    target.focus({preventScroll:true});
+    target.scrollIntoView({block:"center"});
+  }
 }
 // Plugin manifests have a fixed schema. Keep UI-only examples and units here.
 // Older installed packages may still include full instructions in their labels.
@@ -528,8 +575,8 @@ const pluginFieldHelp = {
       hint:"选择引擎支持的格式，GPT-SoVITS 建议使用 WAV。"},
   },
   bilibili_video: {
-    allow_frames: {label:"画面识别", hint:"需启用「视觉理解」。"},
-    allow_audio: {label:"语音转写", hint:"需启用「语音识别」。"},
+    allow_frames: {label:"画面识别", capability:"vision.understand"},
+    allow_audio: {label:"语音转写", capability:"audio.transcribe"},
   },
   dice: {
     default_sides: {label:"默认骰面", placeholder:"如 100 或 20"},
@@ -557,7 +604,7 @@ function skillSettingsFields(item) {
   const legacyVideo = item.id === "bilibili_video" && item.settings.some(field => field.name === "asr_python");
   const fields = legacyVideo ? {...pluginFieldHelp.asr, allow_frames:pluginFieldHelp.bilibili_video.allow_frames}
     : pluginFieldHelp[item.id];
-  return item.settings.map(setting => {
+  const rows = item.settings.map(setting => {
     const {name, label, secret, type} = setting;
     const help = fields?.[name] || {};
     const title = label && label.length <= 6 ? label : help.label || label;
@@ -582,6 +629,12 @@ function skillSettingsFields(item) {
     if (saved) row.append(h("label", {}, h("input", {type:"checkbox", name:"__clear_" + name}), "清除此凭证"));
     return row;
   });
+  const targets = new Map();
+  item.settings.forEach(({name}, i) => {
+    const capability = fields?.[name]?.capability;
+    if (capability) targets.set(capability, {row:rows[i]});
+  });
+  return rows.concat(capabilityHints(item, targets));
 }
 function saveSkillSettings(item, changes) {
   return patchSettings(`skill-plugins/${encodeURIComponent(item.id)}/settings`, {revision:item.revision, changes});
@@ -692,8 +745,16 @@ function activitySettingsForm(plugin) {
   setHeaderActions(saveButton());
   const initial = plugin.enabled_setting ? {[plugin.enabled_setting]:plugin.enabled} : {};
   const form=configForm((changes,revision)=>saveActivityConfig(plugin,changes,revision), initial);
-  for(const section of plugin.settings_sections) form.append(configSection(section.title,section.description,
-    section.fields.map(item => field(item.key, item.label, item.type, item))));
+  const targets = new Map();
+  for (const section of plugin.settings_sections) {
+    const rows = section.fields.map(item => {
+      const row = field(item.key, item.label, item.type, item);
+      if (item.capability) targets.set(item.capability, {row, fallback:item.fallback});
+      return row;
+    });
+    form.append(configSection(section.title, section.description, rows));
+  }
+  form.append(...capabilityHints(plugin, targets));
   const toggle = form.elements[plugin.enabled_setting];
   if (toggle) {
     const reason = pluginGuards(plugin).toggle;
@@ -1542,6 +1603,7 @@ async function importCuratedStickers(files) {
 }
 function stickerSettingsForm(item) {
   if (!item?.settings?.length) return panel(h("p", {}, "当前表情包插件没有可修改的设置。"),
+    item && capabilityHints(item),
     h("a", {class:"action", href:"#capabilities"}, "管理能力"));
   const form = configForm(changes => saveSkillSettings(item, changes), item.config, "表情包设置已保存。");
   form.append(configSection("自动收集上限", "精选库不受限制。", skillSettingsFields(item)));
@@ -1755,7 +1817,7 @@ const loadMemories = () => ["memories","memory-settings"].includes(page) && refr
 const loadStickers = () => page === "stickers" && refresh({viewOnly:true});
 const loadRecords = () => ["members","records"].includes(page) && refresh({viewOnly:true});
 
-async function refresh({force = true, viewOnly = false, nextOffset = offset} = {}) {
+async function refresh({force = true, viewOnly = false, nextOffset = offset, capabilityTarget} = {}) {
   const seq = ++navSeq;
   clearTimeout(chatTimer);
   releaseChatVoices();
@@ -1795,7 +1857,7 @@ async function refresh({force = true, viewOnly = false, nextOffset = offset} = {
     else if (["config","persona","runtime","retrieval"].includes(page)) await loadConfig(page, seq);
     else if (["memories","memory-settings"].includes(page)) nextOffset = await renderMemories(seq, nextOffset);
     else if (page === "stickers") nextOffset = await renderStickers(seq, nextOffset);
-    else if (Object.hasOwn(pluginPages, page)) await renderPlugins(seq);
+    else if (Object.hasOwn(pluginPages, page)) await renderPlugins(seq, capabilityTarget);
     else if (page.startsWith("activity-")) await loadActivity();
     else nextOffset = await renderRecords(seq, nextOffset);
     if (seq !== navSeq) return;
@@ -1813,7 +1875,7 @@ async function refresh({force = true, viewOnly = false, nextOffset = offset} = {
     }
   }
 }
-async function navigate() {
+async function navigate(capabilityTarget) {
   if (location.hash === "#main") {
     history.replaceState(null, "", "#" + page);
     $("#main").focus();
@@ -1858,7 +1920,7 @@ async function navigate() {
     setContent(memoryViews.some(([id]) => id === page) && pageTabs(page, memoryViews),
       h("p", {class:"hint"}, "正在加载…"));
   }
-  await refresh({force: false});
+  await refresh({force: false, capabilityTarget});
 }
 $(".skip").addEventListener("click", event => {
   event.preventDefault();

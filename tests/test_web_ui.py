@@ -40,6 +40,7 @@ class Node {
   isConnected = true;
   prepend(...values) { this.children.unshift(...values); }
   scrollTo(options) { this.lastScroll = options; }
+  scrollIntoView(options) { this.scrolledIntoView = options; }
   requestSubmit() { this.submit({preventDefault(){}}); }
   append(...values) {
     for (const child of values) if (child instanceof Node) child.parent = this;
@@ -107,7 +108,10 @@ const window = new Node();
 window.matchMedia = () => new Node();
 window.setInterval = handler => { window.poll = handler; };
 const location = {hash:"#records"};
-const history = {replaceState: (_, __, hash) => { location.hash = hash; }};
+const history = {
+  replaceState: (_, __, hash) => { location.hash = hash; },
+  pushState: (_, __, hash) => { location.hash = hash; },
+};
 const response = data => ({ok:true, json:async () => data});
 const settings = {group_ids:[], aliases:[], persona_name:"助手", active_poll_seconds:60};
 let fetch = async url => response(url === "/api/config" ?
@@ -196,14 +200,26 @@ def test_qq_voice_setting_uses_activity_form():
 (async () => {
   await new Promise(resolve => setImmediate(resolve));
   config.settings.qq_voice_mode = "on_request";
-  const form = activitySettingsForm({id:"qq", settings_sections:[
-    {title:"消息回复", fields:[voiceSetting]}
-  ]});
+  const qq = {id:"qq", settings_sections:[{title:"消息回复", fields:[voiceSetting]}],
+    optional_capabilities:[{name:"audio.synthesize", version:1, available:false, providers:[]}]};
+  const form = activitySettingsForm(qq);
   const strategy = form.elements.qq_voice_mode;
   assert.equal(strategy.localName, "select");
   assert.deepEqual(strategy.children.map(option => option.value), ["off", "on_request", "auto"]);
   assert.equal(strategy.children.find(option => option.selected).value, "on_request");
-  assert.match(voiceSetting.hint, /安装并启用.*语音合成/);
+  const hint = strategy.closest(".field").querySelector(".capability-hint");
+  assert.ok(hint.querySelector(".warning").children.includes(
+    "需安装并启用「语音合成」能力插件（当前未就绪，发语音将自动回落文字）"));
+  const jump = hint.children.find(n => n.children.includes("前往能力插件"));
+  assert.equal(jump.type, "button");
+  qq.optional_capabilities[0] = {...qq.optional_capabilities[0], available:true, providers:["skill:voice"]};
+  const ready = activitySettingsForm(qq).elements.qq_voice_mode.closest(".field");
+  const labels = [...ready.descendants()].flatMap(n => n.children).filter(v => typeof v === "string");
+  assert.ok(labels.includes("已连接语音合成能力"));
+  assert.doesNotMatch(labels.join(""), /安装并启用|前往能力插件/);
+  const legacy = activitySettingsForm({...qq, optional_capabilities:[]});
+  assert.ok(!legacy.querySelector(".capability-hint"));
+  assert.ok([...legacy.descendants()].some(n => n.children.includes("需启用「语音合成」能力插件。")));
   const changes = [];
   fetch = async (url, opts) => {
     changes.push([url, opts.method, JSON.parse(opts.body).changes]);
@@ -213,6 +229,62 @@ def test_qq_voice_setting_uses_activity_form():
   form.isConnected = false;
   await form.submit({preventDefault(){}});
   assert.deepEqual(changes, [["/api/plugins/qq/settings", "PATCH", {qq_voice_mode:"auto"}]]);
+  fetch = async () => response({items:[]});
+  await jump.click({currentTarget:jump});
+  assert.equal(location.hash, "#capabilities");
+  assert.equal(page, "capabilities");
+  assert.ok($("#content").querySelector(".install").focused);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+""")
+
+
+def test_optional_capability_hints_in_tool_and_sticker_settings():
+    plugins = Path(__file__).parents[1] / "plugins"
+    manifests = [
+        json.loads((plugins / folder / "plugin.json").read_text(encoding="utf-8"))
+        for folder in ("skills/bilibili_video", "capabilities/stickers")
+    ]
+    run_web_ui_checks("const [video, stickers] = " + json.dumps(manifests) + r""";
+(async () => {
+  await new Promise(resolve => setImmediate(resolve));
+  const labels = node => [...node.descendants()].flatMap(n => n.children)
+    .filter(v => typeof v === "string").join(" ");
+  const jump = node => [...node.descendants()].find(n => n.children.includes("前往能力插件"));
+  $("#edit-form").append(h("button", {type:"submit"}));
+  for (const cap of video.optional_capabilities) cap.available = cap.name === "audio.transcribe";
+  skillSettingsEditor({...video, config:{}});
+  const fields = $("#edit-fields").elements;
+  assert.match(labels(fields.allow_audio.closest(".field")), /已连接语音识别能力/);
+  assert.ok(!jump(fields.allow_audio.closest(".field")));
+  const frames = fields.allow_frames.closest(".field");
+  assert.match(labels(frames), /需安装并启用「视觉理解」能力插件/);
+  const provider = version => ({kind:"capability", installed:true, enabled:false, id:"provider" + version,
+    provides:[{name:"vision.understand", version}]});
+  fetch = async () => response({items:[provider(2), provider(1)]});
+  assert.ok($("#editor").open);
+  await jump(frames).click({currentTarget:jump(frames)});
+  assert.ok(!$("#editor").open);
+  assert.equal(location.hash, "#capabilities");
+  const cards = $("#content").querySelector(".plugin-list").children;
+  assert.ok(!cards[0].focused && cards[1].focused && cards[1].scrolledIntoView);
+
+  const library = {...stickers, config:{}};
+  library.optional_capabilities[0].available = false;
+  const form = stickerSettingsForm(library);
+  assert.match(labels(form), /自动识图入库需安装并启用「视觉理解」能力插件/);
+  assert.equal(jump(form).type, "button");
+  library.optional_capabilities[0].available = true;
+  const ready = stickerSettingsForm(library);
+  assert.match(labels(ready), /已连接视觉理解能力/);
+  assert.ok(!jump(ready));
+
+  const other = {...video, id:"other", config:{}, optional_capabilities:[
+    {name:"audio.transcribe", version:1, available:false},
+    {name:"message.private.send", version:1, available:false},
+  ]};
+  const fieldsOnly = panel(skillSettingsFields(other));
+  assert.match(labels(fieldsOnly), /需安装并启用「语音识别」能力插件/);
+  assert.doesNotMatch(labels(fieldsOnly), /message\.private\.send/);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """)
 
