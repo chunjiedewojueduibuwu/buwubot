@@ -18,7 +18,6 @@ TTS = 'audio.synthesize'
 TTS_DEFAULTS = {
     'tts_mode': 'openai', 'tts_base_url': '', 'tts_api_key': '', 'tts_model': '',
     'tts_voice': '', 'tts_prompt_text': '', 'tts_speed': '1.0', 'tts_format': 'mp3',
-    'qq_voice_mode': 'off',
 }
 TTS_MIME_TYPES = {'mp3': 'audio/mpeg', 'wav': 'audio/wav', 'ogg': 'audio/ogg'}
 ASR_WORKER = Path(__file__).with_name('asr_worker.py')
@@ -67,8 +66,6 @@ def normalize_tts_config(config):
         raise ValueError('invalid speech synthesis mode')
     if values['tts_format'] not in TTS_MIME_TYPES:
         raise ValueError('invalid speech synthesis format')
-    if values['qq_voice_mode'] not in ('off', 'on_request', 'auto'):
-        raise ValueError('invalid QQ voice mode')
     if not values['tts_api_key'].isascii():
         raise ValueError('invalid speech synthesis API key')
     speed = float(values['tts_speed'])

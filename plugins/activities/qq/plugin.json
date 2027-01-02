@@ -6,6 +6,7 @@
   "version": "1.0.0",
   "description": "通过 OneBot v11 接入已授权的 QQ 群聊和私聊。",
   "channel_id": "qq",
+  "optional_capabilities": [{"name": "audio.synthesize", "version": 1}],
   "provides": [
     {"name": "message.private.send", "version": 1},
     {"name": "message.forward.read", "version": 1}

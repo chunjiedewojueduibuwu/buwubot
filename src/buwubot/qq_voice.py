@@ -41,19 +41,24 @@ def record_digest(record):
 
 
 class QQVoice:
-    def __init__(self, get_config, synthesize, *, timeout):
-        self.get_config, self.synthesize, self.timeout = get_config, synthesize, timeout
+    def __init__(self, get_tts_config, synthesize, *, get_mode, timeout):
+        self.get_mode = get_mode
+        self.get_tts_config = get_tts_config
+        self.synthesize = synthesize
+        self.timeout = timeout
 
     def request(self, payload, segments):
         try:
-            config = self.get_config()
+            mode = self.get_mode()
+            if mode not in ('on_request', 'auto'):
+                return None
+            config = self.get_tts_config()
         except Exception:  # noqa: BLE001
             return None
-        if not config or config.get('qq_voice_mode', 'off') == 'off':
+        if config is None:
             return None
         if not segments or any(part.get('type') != 'text' for part in segments):
             return None
-        mode = config['qq_voice_mode']
         source = _request_text(payload)
         if _DECLINE.search(source):
             return None
@@ -80,7 +85,7 @@ class QQVoice:
         except asyncio.CancelledError:
             if asyncio.current_task().cancelling():
                 raise
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
             # This optional step must never consume a delivery attempt or expose provider errors.
-            logger.debug('QQ voice synthesis failed; falling back to text.', exc_info=True)
+            logger.debug('QQ voice synthesis failed (%s). Sending text.', type(exc).__name__)
         return None

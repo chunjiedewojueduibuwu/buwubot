@@ -76,6 +76,7 @@ BuwuBot 是一个运行在本机的 QQ AI 聊天与分层记忆框架。你可�
 1. 进入左侧 **`活动范围 → QQ 聊天`**：
    - 在 **`内部设置`** 标签页选择 `QQ 接入程序`（NapCat 或 SnowLuma），填入 `机器人 QQ 号`、`主号 QQ`（可选，例如 `123456`）、`接入服务地址`（默认 `http://127.0.0.1:3000`）、`实时事件推送地址`（默认 `ws://127.0.0.1:3001`）以及两者对应的访问令牌（建议为本机 OneBot 接口设置强随机令牌，例如 `your-onebot-token`；未单独填写推送令牌时默认复用服务访问令牌）。
    - SnowLuma 的 `自动恢复 SnowLuma 连接` 默认关闭；如需开启，须指向已完成初始化且仅监听本机回环 HTTP、关闭全局自动加载的目录并填写控制台密码。
+   - 如需语音回复，请先安装并启用「语音合成」，再在「连接与回复 → 消息回复」中选择[语音策略](plugins/activities/qq/README.md)。默认关闭，可选按明确请求发送或自动发送短回复。
    - 核对无误后勾选 `启用 QQ 聊天` 并保存。
    - 切回 **`会话授权`** 标签页，添加允许收发的群号（如 `654321`）或私聊 QQ 号。若填入了 `主号 QQ`，需在此页面单独点击 `允许` 才会开放主号私聊。
 2. 返回 **`设置` → `本体运行与心跳`**：勾选 `允许运行` 并保存配置。
@@ -121,7 +122,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Manage-BuwuBot.ps1
 - [B 站视频读取](plugins/skills/bilibili_video/README.md)可独立读取公开字幕，不访问评论、弹幕或私信，也不会开启自主学习。画面采样需启用视觉理解，音轨转写需启用语音识别。两项功能均需要服务环境 `PATH` 中的 `ffmpeg` 和 `ffprobe`。
 - [群内骰娘](plugins/skills/dice/README.md)：支持 `.r` / `.rd` / `.ra` / `.rh` 等标准指令实时直通回复（断线不补回），并支持自然语言聊天调用掷骰。
 - [语音识别](plugins/capabilities/asr/README.md)通过独立的本地 Whisper 环境转写音频。运行 `scripts/Prepare-VideoAudio.ps1` 准备环境后，将输出的 Python 路径与模型目录填入「语音识别」设置并启用。升级视频插件前可先记下旧版路径，直接复用原环境。
-- [语音合成](plugins/capabilities/voice_tts/README.md)启用后，可在本地聊天的助手回复下点击「语音播放」。QQ 群聊和私聊共用 `qq_voice_mode`，默认关闭（`off`）。选择 `on_request` 仅在明确要求发语音时朗读最多 300 字的回复，选择 `auto` 自动发送 80 字以内的短回复。超长、合成失败或语音被明确拒收时发送原文。
+- [语音合成](plugins/capabilities/voice_tts/README.md)提供 `audio.synthesize` v1，支持设置页试听和本地聊天助手回复的按需播放。
 
 ### 插件依赖与能力
 

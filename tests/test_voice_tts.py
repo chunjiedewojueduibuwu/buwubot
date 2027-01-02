@@ -14,7 +14,7 @@ from buwubot import voice_tts
 from buwubot.affect import EMOTIONS, AffectProfile
 from buwubot.app import create_app
 from buwubot.config import WEB_CHAT, Settings
-from buwubot.media_capabilities import TTS, tts_available, tts_config
+from buwubot.media_capabilities import TTS, normalize_tts_config, tts_available, tts_config
 from buwubot.qq import QQAdapter
 from buwubot.skill_plugins import Manifest
 from buwubot.voice_tts import (
@@ -49,13 +49,9 @@ def test_tts_manifest_defaults_and_binding():
     assert {s.name: s.default for s in manifest.settings} == {
         'tts_mode': 'openai', 'tts_base_url': '', 'tts_api_key': '', 'tts_model': '',
         'tts_voice': '', 'tts_prompt_text': '', 'tts_speed': '1.0', 'tts_format': 'mp3',
-        'qq_voice_mode': 'off',
     }
-    legacy = [field for field in raw['settings'] if field['name'] != 'qq_voice_mode']
-    old = Manifest.model_validate(raw | {'settings': legacy})
-    assert old.settings == manifest.settings
+    assert all(field['name'] != 'qq_voice_mode' for field in raw['settings'])
     for name, change in [
-        ('qq_voice_mode', {'default': 'auto'}), ('qq_voice_mode', {'default': 'on_request'}),
         ('tts_api_key', {'secret': False}), ('tts_api_key', {'default': 'packaged'}),
         ('tts_base_url', {'default': BASE}), ('tts_voice', {'secret': True}),
         ('tts_speed', {'default': 'nan'}), ('tts_mode', {'default': 'unknown'}),
@@ -82,7 +78,7 @@ def test_tts_install_configure_disable_uninstall(client):
             'revision': item['revision'], 'changes': changes})
 
     for field, invalid in {
-        'qq_voice_mode': ['sometimes', '', True],
+        'qq_voice_mode': ['off', 'auto', 'on_request'],
         'tts_mode': ['other', ''],
         'tts_base_url': ['file:///speech', 'ftp://localhost', 'not a url', 'http://',
                          'https:example.org', 'http://host:0', 'http://host:99999',
@@ -111,7 +107,6 @@ def test_tts_install_configure_disable_uninstall(client):
         assert item['config'] == {
             'tts_mode': mode.lower(), 'tts_base_url': base, 'tts_model': 'm', 'tts_voice': '音色',
             'tts_prompt_text': '你好', 'tts_speed': str(float(speed)), 'tts_format': fmt,
-            'qq_voice_mode': 'off',
         }
         snapshot = tts_config(registry)
         assert snapshot == item['config'] | {'tts_api_key': 'demo-key'}
@@ -368,6 +363,52 @@ def test_voice_preview(client):
     assert '500' in failure.json()['detail']
 
 
+def test_qq_voice_mode_saved_through_activity_settings(client):
+    endpoint = '/api/plugins/qq/settings'
+    cfg = client.get('/api/config').json()
+    assert cfg['settings']['qq_voice_mode'] == 'off'
+    qq = next(item for item in client.get('/api/plugins').json()['items'] if item['id'] == 'qq')
+    field = next(f for section in qq['settings_sections'] for f in section['fields']
+                 if f['key'] == 'qq_voice_mode')
+    assert [value for value, _ in field['options']] == ['off', 'on_request', 'auto']
+    assert '语音合成' in field['hint']
+    for invalid in ('always', True, ''):
+        result = client.patch(endpoint, json={
+            'revision': cfg['revision'], 'changes': {'qq_voice_mode': invalid}})
+        assert result.status_code == 422
+    for mode in ('on_request', 'auto', 'off'):
+        result = client.patch(endpoint, json={
+            'revision': cfg['revision'], 'changes': {'qq_voice_mode': mode}})
+        assert result.status_code == 200
+        cfg = client.get('/api/config').json()
+        assert cfg['settings']['qq_voice_mode'] == mode
+        assert client.app.state.coordinator.settings.qq_voice_mode == mode
+
+
+def test_legacy_voice_manifest_and_config_on_restart(tmp_path):
+    with TestClient(create_app(tmp_path, run_bot=False), base_url=BASE) as client:
+        enable_media(client, 'voice_tts')
+        legacy = {'name': 'qq_voice_mode', 'label': 'QQ语音策略', 'type': 'string', 'default': 'off'}
+        with client.app.state.store.transaction() as db:
+            db.execute("UPDATE skill_plugins SET manifest=json_insert(manifest, '$.settings[#]', "
+                       "json(?)), config=json_set(config, '$.qq_voice_mode', 'auto', "
+                       "'$.tts_voice', 'demo') WHERE id='voice_tts'", (json.dumps(legacy),))
+
+    with TestClient(create_app(tmp_path, run_bot=False), base_url=BASE) as client:
+        state = client.app.state
+        item = client.get('/api/skill-plugins').json()['items'][0]
+        assert item['active'] and item['config']['tts_voice'] == 'demo'
+        assert 'qq_voice_mode' not in item['config']
+        assert all(field['name'] != 'qq_voice_mode' for field in item['settings'])
+        assert 'qq_voice_mode' not in tts_config(state.tools.capabilities)
+        assert normalize_tts_config({'qq_voice_mode': 'obsolete'}) == normalize_tts_config({})
+        assert state.coordinator.settings.qq_voice_mode == 'off'
+        result = client.patch(PLUGIN + '/settings', json={
+            'revision': item['revision'], 'changes': {'tts_speed': '1.1'}})
+        assert result.status_code == 200 and result.json()['config']['tts_voice'] == 'demo'
+        assert 'qq_voice_mode' not in result.json()['config']
+
+
 def configure_index(client, base):
     enable_media(client, 'voice_tts')
     item = client.get('/api/skill-plugins').json()['items'][0]
@@ -451,7 +492,7 @@ def test_local_chat_voice_uses_only_sent_assistant_text(client):
 
 
 @pytest.mark.parametrize('mode,source,scenario,expect_voice', [
-    (None, '请发语音', 'disabled', False),
+    ('auto', '请发语音', 'disabled', False),
     ('off', '请发语音', 'normal', False),
     ('on_request', '语音识别怎么用', 'normal', False),
     ('on_request', '请用语音回复我', 'normal', True),
@@ -461,6 +502,7 @@ def test_local_chat_voice_uses_only_sent_assistant_text(client):
     ('auto', '早', 'exception', False),
     ('auto', '早', 'rejected', False),
     ('auto', '早', 'deactivate', False),
+    ('auto', '早', 'turn_off', False),
     ('auto', '早', 'uncertain', True),
 ])
 async def test_qq_voice_delivery(tmp_path, mode, source, scenario, expect_voice):
@@ -486,14 +528,14 @@ async def test_qq_voice_delivery(tmp_path, mode, source, scenario, expect_voice)
         state = app.state
         coordinator, plugins = state.coordinator, state.skill_plugins
         cfg = Settings(qq_enabled=True, runtime_enabled=True, self_id='11', group_id='123',
-                       private_ids=['22'])
+                       private_ids=['22'], qq_voice_mode=mode)
         coordinator.settings = cfg
         coordinator.qq = QQAdapter(cfg, client=http)
         coordinator.qq.connected = True
         await coordinator.commit(lambda: plugins.install(media_package('voice_tts')))
-        if mode:
+        if scenario != 'disabled':
             await coordinator.commit(lambda: plugins.configure('voice_tts', {
-                'tts_mode': 'indextts2', 'tts_base_url': BASE, 'qq_voice_mode': mode,
+                'tts_mode': 'indextts2', 'tts_base_url': BASE,
             }, expected_revision=1))
             await coordinator.commit(lambda: plugins.set_enabled('voice_tts', True, expected_revision=2))
 
@@ -502,6 +544,8 @@ async def test_qq_voice_delivery(tmp_path, mode, source, scenario, expect_voice)
             if scenario == 'deactivate':
                 await coordinator.commit(lambda: plugins.set_enabled(
                     'voice_tts', False, expected_revision=3))
+            if scenario == 'turn_off':
+                coordinator.settings = cfg.model_copy(update={'qq_voice_mode': 'off'})
             if scenario == 'timeout':
                 raise httpx.ReadTimeout('timeout')
             if scenario == 'exception':
@@ -526,7 +570,7 @@ async def test_qq_voice_delivery(tmp_path, mode, source, scenario, expect_voice)
         assert coordinator.queue.get(jid)['state'] == 'succeeded'
         assert len(sent) == (2 if scenario == 'rejected' else 1)
         assert bool(syntheses) == (expect_voice or scenario in {
-            'timeout', 'exception', 'deactivate', 'rejected'})
+            'timeout', 'exception', 'deactivate', 'turn_off', 'rejected'})
         if syntheses:
             assert len(syntheses) == 1
             assert syntheses[0]['emo_vector'] == indextts2_style(AffectProfile())[0]

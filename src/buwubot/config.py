@@ -111,6 +111,7 @@ class Settings(BaseModel):
     runtime_enabled: bool = False
     qq_enabled: bool = False
     qq_provider: Literal["napcat", "snowluma"] = "napcat"
+    qq_voice_mode: Literal["off", "on_request", "auto"] = "off"
     group_id: str = ""
     group_ids: list[str] = Field(default_factory=list)
     private_ids: list[str] = Field(default_factory=list)

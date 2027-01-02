@@ -48,7 +48,8 @@ async def test_voice_cold_start_releases_chat_worker_and_preserves_batch(tmp_pat
         await release.wait()
         raise TimeoutError
 
-    engine.coordinator.qq_voice = QQVoice(lambda: {'qq_voice_mode': 'auto'}, slow_voice, timeout=5)
+    engine.coordinator.qq_voice = QQVoice(
+        lambda: {'tts_mode': 'openai'}, slow_voice, get_mode=lambda: 'auto', timeout=5)
     worker = asyncio.current_task()
     engine._workers.append(worker)
     try:

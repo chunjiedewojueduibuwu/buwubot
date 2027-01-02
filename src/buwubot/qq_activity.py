@@ -32,6 +32,11 @@ QQ_SETTINGS_SECTIONS = [
     {"title": '消息回复',
      "description": '',
      "fields": [
+         {'key': 'qq_voice_mode', 'label': '语音策略',
+          'options': [['off', '关闭（默认）'], ['on_request', '仅按明确请求发送'],
+                      ['auto', '短回复自动发送']],
+          'hint': '请先安装并启用「语音合成」能力插件。群聊和私聊共用此设置。'
+                  '按请求最多 300 字，自动模式最多 80 字。超长或合成不可用时发送原文。'},
          {'key': 'history_reply_hours', 'label': '离线回复时限', 'type': 'number'},
          {'key': 'qq_ambient_reply_delay_seconds', 'label': '话题观察时长',
           'hint': '仅适用于未直接呼叫机器人的话题。', 'type': 'number'},

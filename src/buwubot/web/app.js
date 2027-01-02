@@ -526,9 +526,6 @@ const pluginFieldHelp = {
     tts_speed: {label:"语速倍率", placeholder:"0.5–2.0", hint:"默认 1.0，Fish 使用服务端语速。"},
     tts_format: {label:"音频格式", options:[["mp3","MP3"], ["wav","WAV"], ["ogg","OGG"]],
       hint:"选择引擎支持的格式，GPT-SoVITS 建议使用 WAV。"},
-    qq_voice_mode: {label:"QQ语音策略", options:[
-      ["off","关闭（默认）"], ["on_request","仅按明确请求发送"], ["auto","短回复自动发送"]],
-      hint:"仅影响 QQ 群聊和私聊。按请求最多 300 字，自动模式最多 80 字。超长或合成失败时发送原文。"},
   },
   bilibili_video: {
     allow_frames: {label:"画面识别", hint:"需启用「视觉理解」。"},

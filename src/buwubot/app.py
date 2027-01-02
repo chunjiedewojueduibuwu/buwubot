@@ -70,6 +70,7 @@ def create_app(data_dir: Path | None = None, *, run_bot: bool = True, port: int 
             app.state.coordinator.qq_voice = QQVoice(
                 partial(tts_config, app.state.tools.capabilities),
                 partial(synthesize_with_mood, app.state.voice_tts, memory=app.state.memory),
+                get_mode=lambda: app.state.coordinator.settings.qq_voice_mode,
                 timeout=VOICE_TIMEOUT,
             )
             app.state.stickers = StickerService(

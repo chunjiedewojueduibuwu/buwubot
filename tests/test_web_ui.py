@@ -135,10 +135,7 @@ def test_voice_preview_uses_saved_settings_and_releases_audio():
   assert.equal(fields.elements.tts_mode.children.find(option => option.selected).value, "fish");
   assert.ok(fields.elements.tts_mode.children.some(option => option.value === "indextts2"));
   assert.equal(fields.elements.tts_format.children.length, 3);
-  const strategy = fields.elements.qq_voice_mode;
-  assert.equal(strategy.localName, "select");
-  assert.deepEqual(strategy.children.map(option => option.value), ["off", "on_request", "auto"]);
-  assert.equal(strategy.children.find(option => option.selected).value, "off");
+  assert.equal(fields.elements.qq_voice_mode, undefined);
   assert.equal(fields.elements.tts_api_key.type, "password");
   fields.elements.tts_api_key.value = "unsaved";
   const area = fields.querySelector(".voice-preview");
@@ -186,6 +183,36 @@ def test_voice_preview_uses_saved_settings_and_releases_audio():
   editor.close();
   await tick();
   assert.deepEqual(revoked, ["blob:audio2", "blob:audio3"]);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+""")
+
+
+def test_qq_voice_setting_uses_activity_form():
+    from buwubot.qq_activity import QQ_SETTINGS_SECTIONS
+
+    field = next(f for section in QQ_SETTINGS_SECTIONS for f in section['fields']
+                 if f['key'] == 'qq_voice_mode')
+    run_web_ui_checks("const voiceSetting = " + json.dumps(field) + r""";
+(async () => {
+  await new Promise(resolve => setImmediate(resolve));
+  config.settings.qq_voice_mode = "on_request";
+  const form = activitySettingsForm({id:"qq", settings_sections:[
+    {title:"消息回复", fields:[voiceSetting]}
+  ]});
+  const strategy = form.elements.qq_voice_mode;
+  assert.equal(strategy.localName, "select");
+  assert.deepEqual(strategy.children.map(option => option.value), ["off", "on_request", "auto"]);
+  assert.equal(strategy.children.find(option => option.selected).value, "on_request");
+  assert.match(voiceSetting.hint, /安装并启用.*语音合成/);
+  const changes = [];
+  fetch = async (url, opts) => {
+    changes.push([url, opts.method, JSON.parse(opts.body).changes]);
+    return response(config);
+  };
+  strategy.value = "auto";
+  form.isConnected = false;
+  await form.submit({preventDefault(){}});
+  assert.deepEqual(changes, [["/api/plugins/qq/settings", "PATCH", {qq_voice_mode:"auto"}]]);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """)
 

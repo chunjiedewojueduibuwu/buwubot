@@ -262,6 +262,7 @@ class Manifest(PluginManifest):
         if not self.host_binding:
             return
         if self.provides[0].name == TTS:
+            config.pop('qq_voice_mode', None)
             config.update(normalize_tts_config({
                 f.name: f.value(config.get(f.name, f.default)) for f in self.settings
             }))
@@ -292,10 +293,10 @@ class Manifest(PluginManifest):
                 return self  # Installed v1 packages predating capacity settings.
             if cap.name == VISION and fields is not None and len(self.settings) == 1:
                 fields = {'vision_model': 'string'}  # Installed v1 packages without gateway settings.
-            if cap.name == TTS and fields and not any(f.name == 'qq_voice_mode' for f in self.settings):
-                # Existing v1 installations can opt in without reinstalling or losing settings.
-                self.settings.append(Setting(name='qq_voice_mode', label='QQ语音策略',
-                                             type='string', default='off'))
+            if cap.name == TTS and fields and len(self.settings) == len(fields) + 1:
+                # Older v1 manifests included QQ policy. Keep their synthesis settings editable.
+                self.settings = [f for f in self.settings if not (
+                    f.name == 'qq_voice_mode' and f.type == 'string' and not f.secret)]
             if (fields is None or len(self.settings) != len(fields)
                     or {f.name: f.type for f in self.settings} != fields
                     or any(f.secret != (f.name in {'vision_api_key', 'tts_api_key'})
@@ -310,8 +311,6 @@ class Manifest(PluginManifest):
                 defaults = normalize_tts_config({f.name: f.default for f in self.settings})
                 if defaults['tts_base_url']:
                     raise ValueError('speech synthesis URL must be configured by the user')
-                if defaults['qq_voice_mode'] != 'off':
-                    raise ValueError('QQ voice delivery must be enabled by the user')
                 for field in self.settings:
                     field.default = defaults[field.name]
             if cap.name == STICKERS:

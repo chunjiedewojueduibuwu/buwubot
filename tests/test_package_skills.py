@@ -42,6 +42,8 @@ def test_bundled_skill_build_is_repeatable_and_excludes_local_files(tmp_path):
             if manifest.id == 'voice_tts':
                 assert package == tmp_path / 'capabilities/voice_tts-1.0.0.zip'
                 assert manifest.host_binding and manifest.name == '语音合成'
+                raw = json.loads(archive.read('plugin.json'))
+                assert all(field['name'] != 'qq_voice_mode' for field in raw['settings'])
                 assert [(c.name, c.version) for c in manifest.provides] == [('audio.synthesize', 1)]
                 assert set(archive.namelist()) == {'plugin.json', 'README.md'}
             if manifest.id == 'asr':
@@ -86,6 +88,10 @@ def test_bundled_skill_build_is_repeatable_and_excludes_local_files(tmp_path):
             manifest = ActivityManifest.model_validate_json(archive.read('plugin.json'))
             activity_ids.append(manifest.id)
             assert manifest.kind == 'activity'
+            if manifest.id == 'qq':
+                assert not manifest.requires
+                assert ('audio.synthesize', 1) in {
+                    (c.name, c.version) for c in manifest.optional_capabilities}
             if manifest.id == 'learning':
                 assert manifest.name == '自主学习' and not manifest.requires
                 assert [(c.name, c.version) for c in manifest.optional_capabilities] == [
