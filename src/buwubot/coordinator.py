@@ -14,6 +14,7 @@ from .channels import ChannelError, ChannelRegistry, SendUncertain, builtin_chan
 from .config import Settings
 from .conversations import ConversationRef, MessageArchive
 from .initiative import initiative_valid
+from .qq_voice import QQVoice, record_digest
 from .store import Store
 
 _committing = ContextVar("buwubot_committing", default=False)
@@ -376,6 +377,7 @@ class Coordinator:
         self.lock = asyncio.Lock()
         self.allowed = allowed or (lambda: True)
         self.send_allowed = self._channel_ready
+        self.qq_voice: QQVoice | None = None
         self.draft_fingerprint: Callable[[], str] | None = None
         store.connection.executescript("""
             CREATE TABLE IF NOT EXISTS outgoing(
@@ -582,6 +584,16 @@ class Coordinator:
     async def send(self, jid: str, segments: list[dict], *, now: float | None = None,
                    greeting: bool = False):
         now = now if now is not None else time.time()
+        request = await self._send_checked(jid, segments, now, greeting)
+        if request is not None:
+            # Never wait for a cold model under the commit lock. Recheck the job, recall,
+            # destination, persona and current plugin settings before sending anything.
+            started = time.monotonic()
+            record = await self.qq_voice.record(*request)
+            await self._send_checked(jid, segments, now + (time.monotonic() - started), greeting,
+                                     prepared=(request, record))
+
+    async def _send_checked(self, jid, segments, now, greeting, *, prepared=None):
         async with self.lock:
             job = self.queue.get(jid)
             if not job or delivery_terminal(job['state']):
@@ -675,6 +687,17 @@ class Coordinator:
             if (self.channels.supports(ref, "standalone_video") and len(segments) == 1
                     and segments[0].get("type") == "video"):
                 reply_id = None
+            record = None
+            if (self.qq_voice and ref.channel_id == "qq"
+                    and job["kind"] in {"reply", "delivery", "tool"}):
+                request = self.qq_voice.request(payload, segments)
+                if request and prepared is None:
+                    return request
+                if prepared and request == prepared[0]:
+                    record = prepared[1]
+            # Keep a verifiable receipt while in flight, then archive the original text.
+            receipt = ([{"type": "record", "digest": record_digest(record), "transcript": segments}]
+                       if record else segments)
             with self.store.transaction() as db:
                 updated = db.execute(
                     "UPDATE jobs SET state='running',attempts=attempts+? WHERE id=? "
@@ -686,9 +709,21 @@ class Coordinator:
                 db.execute("INSERT INTO outgoing VALUES(?,?,?,?,?,'inflight',NULL) "
                            "ON CONFLICT(job_id) DO UPDATE SET segments=excluded.segments,"
                            "reply_id=excluded.reply_id,started_at=excluded.started_at,status='inflight'",
-                           (jid, group, reply_id, json.dumps(segments, ensure_ascii=False), now))
+                           (jid, group, reply_id, json.dumps(receipt, ensure_ascii=False), now))
             try:
-                result = await channel.send(group, segments, reply_id)
+                if record:
+                    try:
+                        # A OneBot record must stand alone, without even a reply segment.
+                        result = await channel.send(group, [record], None)
+                    except SendUncertain:
+                        raise
+                    except ChannelError:
+                        with self.store.transaction() as db:
+                            db.execute("UPDATE outgoing SET segments=? WHERE job_id=?",
+                                       (json.dumps(segments, ensure_ascii=False), jid))
+                        result = await channel.send(group, segments, reply_id)
+                else:
+                    result = await channel.send(group, segments, reply_id)
             except SendUncertain:
                 with self.store.transaction() as db:
                     db.execute("UPDATE outgoing SET status='uncertain' WHERE job_id=?", (jid,))
@@ -712,8 +747,12 @@ class Coordinator:
             job = self.queue.get(jid)
             payload = job["payload"]
             outgoing = db.execute("SELECT * FROM outgoing WHERE job_id=?", (jid,)).fetchone()
+            segments = json.loads(outgoing["segments"]) if outgoing else []
+            if len(segments) == 1 and segments[0].get("type") == "record" and "transcript" in segments[0]:
+                segments = segments[0]["transcript"]
+                db.execute("UPDATE outgoing SET segments=? WHERE job_id=?",
+                           (json.dumps(segments, ensure_ascii=False), jid))
             if job["kind"] in {"reply", "tool", "initiative", "delivery"} and payload.get("persona_id") and outgoing:
-                segments = json.loads(outgoing["segments"])
                 text = "\n".join(str(s.get("data", {}).get("text", ""))
                                  for s in segments if s.get("type") == "text").strip()
                 if text:
@@ -774,7 +813,11 @@ class Coordinator:
             reply = next((str(p.get("data", {}).get("id")) for p in parts
                           if p.get("type") == "reply"), None)
             body = [p for p in parts if p.get("type") != "reply"]
-            if reply == outgoing["reply_id"] and body == expected:
+            if len(expected) == 1 and expected[0].get("type") == "record" and expected[0].get("digest"):
+                if (reply is None and len(body) == 1 and body[0].get("type") == "record"
+                        and record_digest(body[0]) == expected[0]["digest"]):
+                    matches.append(str(row["message_id"]))
+            elif reply == outgoing["reply_id"] and body == expected:
                 matches.append(str(row["message_id"]))
         if len(matches) == 1:
             self._sent(outgoing["job_id"], matches[0])

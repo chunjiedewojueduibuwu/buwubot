@@ -7,6 +7,7 @@ import uuid
 from .channels import ChannelError
 from .config import WEB_ASSISTANT, WEB_CHAT, WEB_OWNER
 from .conversations import Message, MessageArchive
+from .voice_tts import TTSUnavailable, prepare_speech_text
 
 
 def _sticker_id(part: dict) -> str | None:
@@ -44,7 +45,27 @@ class LocalWebChannel:
         )
 
 
-def chat_history(store, limit: int) -> list[dict]:
+def _readable_text(parts: list[dict]) -> str:
+    # Never synthesize display placeholders such as [图片].
+    text = ''.join(p['data']['text'] for p in parts if p.get('type') == 'text')
+    try:
+        prepare_speech_text(text)
+    except TTSUnavailable:
+        return ''
+    return text
+
+
+def chat_voice_text(store, message_id: str) -> str | None:
+    if not message_id.startswith('outgoing:'):
+        return None
+    rows = store.rows(
+        "SELECT segments FROM outgoing WHERE job_id=? AND group_id=? AND status='sent'",
+        (message_id.removeprefix('outgoing:'), WEB_CHAT),
+    )
+    return _readable_text(json.loads(rows[0]['segments'])) if rows else None
+
+
+def chat_history(store, limit: int, *, voice_enabled: bool = False) -> list[dict]:
     # Expose only display text, sticker IDs and receipt state, never native segments.
     rows = store.rows("""
         SELECT id, time, 'user' AS role, json_extract(payload, '$.text') AS body,
@@ -63,6 +84,8 @@ def chat_history(store, limit: int) -> list[dict]:
         if item["role"] == "assistant":
             parts = json.loads(body)
             item["text"] = MessageArchive._outgoing_text(parts)
+            if voice_enabled and _readable_text(parts):
+                item["can_voice"] = True
             for part in parts:
                 if digest := _sticker_id(part):
                     item["sticker_id"] = digest

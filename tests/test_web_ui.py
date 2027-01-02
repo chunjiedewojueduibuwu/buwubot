@@ -135,6 +135,10 @@ def test_voice_preview_uses_saved_settings_and_releases_audio():
   assert.equal(fields.elements.tts_mode.children.find(option => option.selected).value, "fish");
   assert.ok(fields.elements.tts_mode.children.some(option => option.value === "indextts2"));
   assert.equal(fields.elements.tts_format.children.length, 3);
+  const strategy = fields.elements.qq_voice_mode;
+  assert.equal(strategy.localName, "select");
+  assert.deepEqual(strategy.children.map(option => option.value), ["off", "on_request", "auto"]);
+  assert.equal(strategy.children.find(option => option.selected).value, "off");
   assert.equal(fields.elements.tts_api_key.type, "password");
   fields.elements.tts_api_key.value = "unsaved";
   const area = fields.querySelector(".voice-preview");
@@ -182,6 +186,61 @@ def test_voice_preview_uses_saved_settings_and_releases_audio():
   editor.close();
   await tick();
   assert.deepEqual(revoked, ["blob:audio2", "blob:audio3"]);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+""")
+
+
+def test_chat_voice_button_load_pause_replay_and_dispose():
+    run_web_ui_checks(r"""
+(async () => {
+  await new Promise(resolve => setImmediate(resolve));
+  page = "chat";
+  const items = [
+    {id:"web:1", role:"user", text:"你好", can_voice:true},
+    {id:"outgoing:1", role:"assistant", text:"你好呀", can_voice:true},
+    {id:"outgoing:2", role:"assistant", text:"没有语音"}
+  ];
+  let calls = 0, revoked;
+  URL.createObjectURL = () => "blob:reply";
+  URL.revokeObjectURL = url => { revoked = url; };
+  fetch = async (url, opts) => {
+    if (url === "/api/chat/messages") return response({items, can_send:true});
+    assert.equal(url, "/api/chat/messages/outgoing%3A1/voice");
+    assert.equal(opts.method, "POST");
+    assert.deepEqual(JSON.parse(opts.body), {});
+    if (++calls === 1) return {ok:false, status:502, json:async () => ({detail:"合成失败"})};
+    return {ok:true, blob:async () => "ok"};
+  };
+  await refresh({viewOnly:true});
+  const rows = $("#content").querySelector(".chat-log").children;
+  assert.deepEqual(rows.map(row => !!row.querySelector(".chat-voice")), [false, true, false]);
+  assert.equal(rows[1].querySelector(".bubble").children[0], "你好呀");
+  const voice = rows[1].querySelector(".chat-voice");
+  const [toggle, audio, status] = voice.children;
+  assert.ok(toggle.children.includes("语音播放"));
+  assert.equal(audio.localName, "audio");
+  assert.ok(audio.hidden && audio.controls);
+  const playEvent = audio.play, pauseEvent = audio.pause;
+  audio.play = async () => { audio.paused = false; playEvent(); };
+  audio.pause = () => { audio.paused = true; pauseEvent(); };
+  audio.load = () => {};
+  const click = () => toggle.click({currentTarget:toggle});
+  const pending = click();
+  assert.ok(toggle.disabled && toggle.textContent === "正在合成…");
+  await pending;
+  assert.equal(status.textContent, "合成失败");
+  assert.ok(!toggle.disabled && audio.hidden);
+  await click();
+  assert.ok(!audio.hidden && audio.src === "blob:reply" && !audio.paused);
+  assert.equal(toggle.textContent, "暂停播放");
+  await click();
+  assert.ok(audio.paused && toggle.textContent === "语音播放");
+  await click();
+  assert.ok(!audio.paused && calls === 2);
+  delete items[1].can_voice;
+  await refresh({viewOnly:true});
+  assert.ok(audio.paused && revoked === "blob:reply");
+  assert.ok(!$("#content").querySelector(".chat-voice"));
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """)
 

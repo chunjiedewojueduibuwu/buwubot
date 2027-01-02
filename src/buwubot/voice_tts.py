@@ -4,6 +4,8 @@ import asyncio
 import hashlib
 import json
 import re
+import time
+from copy import copy
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -16,6 +18,7 @@ from .affect import AffectProfile
 from .media_capabilities import TTS_MIME_TYPES, normalize_tts_config
 
 MAX_AUDIO_BYTES = 10 * 1024 * 1024
+MAX_SPEECH_CHARS = 300
 TIMEOUT = 90
 UNLOAD_TIMEOUT = 10
 _ENDPOINTS = {
@@ -53,7 +56,7 @@ def prepare_speech_text(text: str) -> str:
     text = re.sub(r'(?:https?://|www\.)[^\s<>()，。！？、；]+', ' ', text, flags=re.IGNORECASE)
     text = re.sub(r'(?m)^\s*(?:[-+*]|\d+[.)])\s+', '', text)
     text = re.sub(r'[`*_~#>|<\[\]]', '', text)
-    clean = ' '.join(text.split())[:300].strip()
+    clean = ' '.join(text.split())[:MAX_SPEECH_CHARS].strip()
     if not clean:
         raise TTSUnavailable('清理后没有可朗读的文字，请输入试听文本。')
     return clean
@@ -261,6 +264,16 @@ class VoiceTTSService:
             except OSError:
                 raise TTSServiceError('语音缓存读写失败，请检查数据目录。') from None
         return SpeechResult(path, digest, TTS_MIME_TYPES[fmt], len(audio), cached, clean, audio)
+
+
+async def synthesize_with_mood(service: VoiceTTSService, text: str, config: dict, memory) -> SpeechResult:
+    if config['tts_mode'] != 'indextts2':
+        return await service.synthesize(text, config)
+    memory = copy(memory)
+    memory.settings, _ = memory.store.settings()
+    current = memory.mood.view(now=time.time()) or {}
+    affect = AffectProfile(emotions=current.get('emotions') or {}, arousal=current.get('arousal'))
+    return await service.synthesize(text, config, affect=affect)
 
 
 async def synthesize_speech(text: str, *, data_dir: Path, config: dict,

@@ -5,6 +5,7 @@ import faulthandler
 import logging
 import os
 from contextlib import asynccontextmanager
+from functools import partial
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -16,8 +17,10 @@ from .admin import register_admin
 from .channels import ChannelRegistry
 from .coordinator import Coordinator
 from .engine import BotEngine
+from .media_capabilities import tts_config
 from .memory import MemoryService
 from .plugin_catalog import PluginCatalog
+from .qq_voice import QQVoice
 from .runtime import InstanceLock
 from .site_config import (
     load_local_env,
@@ -30,7 +33,8 @@ from .skill_plugins import ActivityPlugins, SkillPlugins
 from .stickers import MediaStore, StickerService
 from .store import Store
 from .tools import ToolRegistry
-from .voice_tts import VoiceTTSService
+from .voice_tts import TIMEOUT as VOICE_TIMEOUT
+from .voice_tts import VoiceTTSService, synthesize_with_mood
 
 logger = logging.getLogger(__name__)
 # faulthandler keeps a file descriptor, not a Python reference. Keep it alive
@@ -63,6 +67,11 @@ def create_app(data_dir: Path | None = None, *, run_bot: bool = True, port: int 
                                                    media=app.state.media, catalog=catalog)
             app.state.activity_plugins = ActivityPlugins(store, directory / 'activities', catalog=catalog)
             catalog.refresh()
+            app.state.coordinator.qq_voice = QQVoice(
+                partial(tts_config, app.state.tools.capabilities),
+                partial(synthesize_with_mood, app.state.voice_tts, memory=app.state.memory),
+                timeout=VOICE_TIMEOUT,
+            )
             app.state.stickers = StickerService(
                 store, settings, app.state.media,
                 capabilities=catalog.capabilities,
@@ -77,9 +86,9 @@ def create_app(data_dir: Path | None = None, *, run_bot: bool = True, port: int 
                     await app.state.bot.start()
                 yield
             finally:
-                await app.state.voice_tts.aclose()
                 if app.state.bot:
                     await app.state.bot.close()
+                await app.state.voice_tts.aclose()
                 store.close()
 
     app = FastAPI(title=site_cfg["app_title"], lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)

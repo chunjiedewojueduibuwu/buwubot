@@ -1,3 +1,4 @@
+import asyncio
 import json
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -8,6 +9,7 @@ from test_engine import build
 from buwubot.channels import ChannelError, SendUncertain
 from buwubot.coordinator import MAX_JOB_RETRIES
 from buwubot.models import Completion
+from buwubot.qq_voice import QQVoice
 
 
 def setup_reply(tmp_path):
@@ -35,6 +37,39 @@ def setup_reply(tmp_path):
     engine.models = models
     engine.memory.models = models
     return store, engine, qq, jid, models
+
+
+async def test_voice_cold_start_releases_chat_worker_and_preserves_batch(tmp_path):
+    store, engine, qq, jid, _ = setup_reply(tmp_path)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_voice(text, config):
+        started.set()
+        await release.wait()
+        raise TimeoutError
+
+    engine.coordinator.qq_voice = QQVoice(lambda: {'qq_voice_mode': 'auto'}, slow_voice, timeout=5)
+    worker = asyncio.current_task()
+    engine._workers.append(worker)
+    try:
+        job = engine.queue.claim(engine.clock().timestamp(), kinds=['reply'])
+        async with asyncio.timeout(3):
+            await engine.process(job)
+            await started.wait()
+            assert not qq.sent and not engine._job_allowed(job)
+            assert await engine.coordinator.commit(lambda: True)
+            delivery = next(task for task in engine._workers if task.get_name() == 'bot-qq-voice')
+            release.set()
+            await delivery
+        assert len(qq.sent) == 1
+        assert qq.sent[0][1] == [{'type': 'text', 'data': {'text': '来啦'}}]
+        assert engine.queue.get(jid)['state'] == 'pending'
+        assert not engine._voice_pending
+    finally:
+        engine._workers.remove(worker)
+        release.set()
+        await asyncio.gather(*engine._workers, return_exceptions=True)
+        store.close()
 
 
 async def test_exhausted_delivery_stops_parent_and_cannot_restart(tmp_path):

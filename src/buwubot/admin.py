@@ -26,6 +26,7 @@ from .media_capabilities import (
     VISION,
     sticker_limits,
     stickers_available,
+    tts_available,
     tts_config,
     vision_available,
 )
@@ -38,8 +39,8 @@ from .plugin_catalog import DependencyConflict
 from .sticker_classification import classify
 from .stickers import LOCAL_STICKER_ACCOUNT, StickerService
 from .store import Conflict
-from .voice_tts import TTSLocalOnly, TTSServiceError, TTSUnavailable
-from .web_chat import chat_history
+from .voice_tts import TTSLocalOnly, TTSServiceError, TTSUnavailable, synthesize_with_mood
+from .web_chat import chat_history, chat_voice_text
 
 
 class ChatInput(BaseModel):
@@ -265,7 +266,8 @@ def register_admin(app: FastAPI):
         state = request.app.state
         # Read receipts and outstanding jobs from the same snapshot.
         with state.store.transaction():
-            items = chat_history(state.store, limit)
+            enabled = bool(tts_available(state.tools.capabilities))
+            items = chat_history(state.store, limit, voice_enabled=enabled)
         return {"items": items, "can_send": bool(state.bot and state.bot.local_chat_allowed())}
 
     @app.post("/api/chat/messages", status_code=202)
@@ -285,28 +287,39 @@ def register_admin(app: FastAPI):
         except WorkPaused as exc:
             raise HTTPException(409, str(exc)) from None
 
-    @app.post('/api/voice/preview')
-    async def preview_voice(request: Request, body: VoicePreview | None = None):
-        state = request.app.state
+    def voice_config(state):
         config = tts_config(state.tools.capabilities)
         if config is None:
             raise HTTPException(404, '请先安装并启用语音合成插件。')
-        payload = body if body is not None else VoicePreview()
+        return config
+
+    async def voice_response(state, text, config):
         try:
-            if config['tts_mode'] == 'indextts2':
-                memory = copy(state.memory)
-                memory.settings, _ = state.store.settings()
-                current = memory.mood.view(now=time.time()) or {}
-                affect = AffectProfile(emotions=current.get('emotions') or {},
-                                       arousal=current.get('arousal'))
-                result = await state.voice_tts.synthesize(payload.text, config, affect=affect)
-            else:
-                result = await state.voice_tts.synthesize(payload.text, config)
+            result = await synthesize_with_mood(state.voice_tts, text, config, state.memory)
         except TTSServiceError as exc:
             raise HTTPException(502, str(exc)) from None
         except TTSUnavailable as exc:
             raise HTTPException(400, str(exc)) from None
+        except Exception:  # noqa: BLE001
+            raise HTTPException(502, '语音合成失败，请稍后重试。') from None
         return Response(content=result.audio, media_type=result.mime_type)
+
+    @app.post('/api/chat/messages/{message_id}/voice')
+    async def chat_voice(request: Request, message_id: str):
+        state = request.app.state
+        config = voice_config(state)
+        text = chat_voice_text(state.store, message_id)
+        if text is None:
+            raise HTTPException(404, '仅可播放本地聊天中已发送的助手回复。')
+        if not text:
+            raise HTTPException(400, '这条回复没有可朗读的文字。')
+        return await voice_response(state, text, config)
+
+    @app.post('/api/voice/preview')
+    async def preview_voice(request: Request, body: VoicePreview | None = None):
+        state = request.app.state
+        payload = body if body is not None else VoicePreview()
+        return await voice_response(state, payload.text, voice_config(state))
 
     @app.post('/api/voice/unload')
     async def unload_voice(request: Request):

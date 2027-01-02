@@ -4,7 +4,7 @@
   "id": "voice_tts",
   "name": "语音合成",
   "version": "1.0.0",
-  "description": "将回复文本合成为语音，支持云端与本地 TTS 服务及 IndexTTS2 情绪联动。",
+  "description": "本地聊天可点按播放，支持 IndexTTS2 情绪联动。QQ 语音默认关闭（off），可选按明确请求发送（on_request）或自动发送短回复（auto）。",
   "provides": [{"name": "audio.synthesize", "version": 1}],
   "settings": [
     {"name": "tts_mode", "label": "引擎模式", "type": "string", "default": "openai"},
@@ -14,6 +14,7 @@
     {"name": "tts_voice", "label": "音色标识", "type": "string", "default": ""},
     {"name": "tts_prompt_text", "label": "参考文本", "type": "string", "default": ""},
     {"name": "tts_speed", "label": "语速倍率", "type": "string", "default": "1.0"},
-    {"name": "tts_format", "label": "音频格式", "type": "string", "default": "mp3"}
+    {"name": "tts_format", "label": "音频格式", "type": "string", "default": "mp3"},
+    {"name": "qq_voice_mode", "label": "QQ语音策略", "type": "string", "default": "off"}
   ]
 }

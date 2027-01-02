@@ -1,6 +1,7 @@
 """Exercise the installed binding and HTTP adapter without an external speech service."""
 
 import asyncio
+import base64
 import json
 import re
 
@@ -12,7 +13,9 @@ from media_plugins import ROOT, enable_media, media_package
 from buwubot import voice_tts
 from buwubot.affect import EMOTIONS, AffectProfile
 from buwubot.app import create_app
+from buwubot.config import WEB_CHAT, Settings
 from buwubot.media_capabilities import TTS, tts_available, tts_config
+from buwubot.qq import QQAdapter
 from buwubot.skill_plugins import Manifest
 from buwubot.voice_tts import (
     TTSServiceError,
@@ -46,8 +49,13 @@ def test_tts_manifest_defaults_and_binding():
     assert {s.name: s.default for s in manifest.settings} == {
         'tts_mode': 'openai', 'tts_base_url': '', 'tts_api_key': '', 'tts_model': '',
         'tts_voice': '', 'tts_prompt_text': '', 'tts_speed': '1.0', 'tts_format': 'mp3',
+        'qq_voice_mode': 'off',
     }
+    legacy = [field for field in raw['settings'] if field['name'] != 'qq_voice_mode']
+    old = Manifest.model_validate(raw | {'settings': legacy})
+    assert old.settings == manifest.settings
     for name, change in [
+        ('qq_voice_mode', {'default': 'auto'}), ('qq_voice_mode', {'default': 'on_request'}),
         ('tts_api_key', {'secret': False}), ('tts_api_key', {'default': 'packaged'}),
         ('tts_base_url', {'default': BASE}), ('tts_voice', {'secret': True}),
         ('tts_speed', {'default': 'nan'}), ('tts_mode', {'default': 'unknown'}),
@@ -74,6 +82,7 @@ def test_tts_install_configure_disable_uninstall(client):
             'revision': item['revision'], 'changes': changes})
 
     for field, invalid in {
+        'qq_voice_mode': ['sometimes', '', True],
         'tts_mode': ['other', ''],
         'tts_base_url': ['file:///speech', 'ftp://localhost', 'not a url', 'http://',
                          'https:example.org', 'http://host:0', 'http://host:99999',
@@ -102,6 +111,7 @@ def test_tts_install_configure_disable_uninstall(client):
         assert item['config'] == {
             'tts_mode': mode.lower(), 'tts_base_url': base, 'tts_model': 'm', 'tts_voice': '音色',
             'tts_prompt_text': '你好', 'tts_speed': str(float(speed)), 'tts_format': fmt,
+            'qq_voice_mode': 'off',
         }
         snapshot = tts_config(registry)
         assert snapshot == item['config'] | {'tts_api_key': 'demo-key'}
@@ -390,6 +400,144 @@ def test_index_preview_uses_current_mood(client):
     assert set(bodies[1]) == {
         'model', 'input', 'voice', 'speed', 'response_format', 'emo_vector', 'emo_alpha',
     }
+
+
+def test_local_chat_voice_uses_only_sent_assistant_text(client):
+    state = client.app.state
+    endpoint = '/api/chat/messages'
+
+    def insert(group, parts, status='sent'):
+        jid = state.coordinator.queue.enqueue(
+            'reply', {'group_id': group}, dedupe_key=group + status + json.dumps(parts),
+            priority=0, source_time=1)
+        with state.store.transaction() as db:
+            db.execute('INSERT INTO outgoing(job_id,group_id,segments,started_at,status) '
+                       'VALUES(?,?,?,1,?)', (jid, group, json.dumps(parts), status))
+        return f'{endpoint}/outgoing:{jid}/voice'
+
+    parts = [{'type': 'text', 'data': {'text': '早上好'}}]
+    url = insert(WEB_CHAT, parts)
+    denied = client.post(url, json={})
+    assert denied.status_code == 404 and '启用' in denied.json()['detail']
+    assert 'can_voice' not in client.get(endpoint).json()['items'][0]
+    configure_index(client, BASE)
+    bodies = []
+
+    def handle(request):
+        bodies.append(json.loads(request.content))
+        if bodies[-1]['input'] == '失败':
+            return httpx.Response(503)
+        return httpx.Response(200, content=MP3)
+
+    state.voice_tts._client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    for target in (endpoint + '/web:1/voice', insert('123', parts), insert(WEB_CHAT, parts, 'failed')):
+        denied = client.post(target, json={})
+        assert denied.status_code == 404 and '助手' in denied.json()['detail']
+    for segments in ([{'type': 'image', 'data': {}}],
+                     [{'type': 'text', 'data': {'text': 'https://example.org'}}]):
+        empty = client.post(insert(WEB_CHAT, segments), json={})
+        assert empty.status_code == 400 and '可朗读' in empty.json()['detail']
+    assert not bodies
+    items = client.get(endpoint).json()['items']
+    assert [item['text'] for item in items if item.get('can_voice')] == ['早上好']
+    for _ in range(2):
+        result = client.post(url, json={'text': '不能指定朗读内容'})
+        assert result.status_code == 200 and result.content == MP3
+        assert result.headers['content-type'] == 'audio/mpeg'
+    assert len(bodies) == 1 and bodies[0]['input'] == '早上好'
+    assert bodies[0]['emo_vector'] == indextts2_style(AffectProfile())[0]
+    failed = client.post(insert(WEB_CHAT, [{'type': 'text', 'data': {'text': '失败'}}]), json={})
+    assert failed.status_code == 502 and '语音服务' in failed.json()['detail']
+
+
+@pytest.mark.parametrize('mode,source,scenario,expect_voice', [
+    (None, '请发语音', 'disabled', False),
+    ('off', '请发语音', 'normal', False),
+    ('on_request', '语音识别怎么用', 'normal', False),
+    ('on_request', '请用语音回复我', 'normal', True),
+    ('auto', '早', 'private', True),
+    ('auto', '早', 'long', False),
+    ('auto', '早', 'timeout', False),
+    ('auto', '早', 'exception', False),
+    ('auto', '早', 'rejected', False),
+    ('auto', '早', 'deactivate', False),
+    ('auto', '早', 'uncertain', True),
+])
+async def test_qq_voice_delivery(tmp_path, mode, source, scenario, expect_voice):
+    app = create_app(tmp_path, run_bot=False)
+    sent, syntheses = [], []
+
+    def onebot(request):
+        body = json.loads(request.content)
+        if request.url.path.endswith('history'):
+            return httpx.Response(200, json={'data': {'messages': [
+                {'user_id': '11', 'message_id': 5, 'time': 101, 'message': sent[0]['message']},
+            ]}})
+        sent.append(body)
+        if len(sent) == 1:
+            if scenario == 'rejected':
+                return httpx.Response(200, json={'retcode': 100, 'status': 'failed'})
+            if scenario == 'uncertain':
+                return httpx.Response(500)
+        return httpx.Response(200, json={'data': {'message_id': 5}})
+
+    async with (app.router.lifespan_context(app),
+                httpx.AsyncClient(transport=httpx.MockTransport(onebot)) as http):
+        state = app.state
+        coordinator, plugins = state.coordinator, state.skill_plugins
+        cfg = Settings(qq_enabled=True, runtime_enabled=True, self_id='11', group_id='123',
+                       private_ids=['22'])
+        coordinator.settings = cfg
+        coordinator.qq = QQAdapter(cfg, client=http)
+        coordinator.qq.connected = True
+        await coordinator.commit(lambda: plugins.install(media_package('voice_tts')))
+        if mode:
+            await coordinator.commit(lambda: plugins.configure('voice_tts', {
+                'tts_mode': 'indextts2', 'tts_base_url': BASE, 'qq_voice_mode': mode,
+            }, expected_revision=1))
+            await coordinator.commit(lambda: plugins.set_enabled('voice_tts', True, expected_revision=2))
+
+        async def speech(request):
+            syntheses.append(json.loads(request.content))
+            if scenario == 'deactivate':
+                await coordinator.commit(lambda: plugins.set_enabled(
+                    'voice_tts', False, expected_revision=3))
+            if scenario == 'timeout':
+                raise httpx.ReadTimeout('timeout')
+            if scenario == 'exception':
+                raise RuntimeError('provider error')
+            return httpx.Response(200, content=MP3)
+
+        state.voice_tts._client = httpx.AsyncClient(transport=httpx.MockTransport(speech))
+        group = 'private:22' if scenario == 'private' else '123'
+        text = '好' * 81 if scenario == 'long' else '早上好'
+        parts = [{'type': 'text', 'data': {'text': text}}]
+        payload = {'group_id': group, 'reply_id': '4', 'reply_source_id': 'target',
+                   'messages': [{'id': 'target', 'message_id': '4', 'text': source}],
+                   'persona_id': cfg.persona_id, 'segments': parts}
+        jid = coordinator.queue.enqueue('reply', payload, dedupe_key='voice', priority=0,
+                                        source_time=1)
+        async with asyncio.timeout(5):
+            await coordinator.send(jid, parts, now=100)
+            if scenario == 'uncertain':
+                pending = state.store.rows('SELECT segments FROM outgoing WHERE job_id=?', (jid,))
+                assert 'base64://' not in pending[0]['segments']
+                await coordinator.recover()
+        assert coordinator.queue.get(jid)['state'] == 'succeeded'
+        assert len(sent) == (2 if scenario == 'rejected' else 1)
+        assert bool(syntheses) == (expect_voice or scenario in {
+            'timeout', 'exception', 'deactivate', 'rejected'})
+        if syntheses:
+            assert len(syntheses) == 1
+            assert syntheses[0]['emo_vector'] == indextts2_style(AffectProfile())[0]
+        if expect_voice or scenario == 'rejected':
+            file = 'base64://' + base64.b64encode(MP3).decode('ascii')
+            assert sent[0]['message'] == [{'type': 'record', 'data': {'file': file}}]
+        if not expect_voice:
+            assert sent[-1]['message'] == [{'type': 'reply', 'data': {'id': '4'}}, *parts]
+        receipt = state.store.rows('SELECT * FROM outgoing WHERE job_id=?', (jid,))[0]
+        assert receipt['status'] == 'sent' and json.loads(receipt['segments']) == parts
+        assert receipt['qq_message_id'] == '5'
 
 
 @pytest.mark.parametrize('origin', [BASE, 'http://localhost:9090', 'http://[::1]:8880'])

@@ -356,6 +356,10 @@ body[data-page="chat"] #content { flex: 1; min-height: 0; grid-template-rows: mi
 .mine .bubble { background: #30231d; border-radius: 16px 4px 16px 16px; }
 .thumbnail { padding: 0; display: block; background: var(--surface-inset); border: 0; cursor: zoom-in; overflow: hidden; max-width: 100%; }
 .chat-sticker { display: block; object-fit: contain; width: min(160px, 40vw); height: min(160px, 40vw); }
+.chat-voice { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; width: min(350px, 100%); }
+.chat-voice button { min-height: 32px; padding: 4px 10px; border-radius: 16px; color: var(--ink-2); }
+.chat-voice audio { flex: 1 1 190px; min-width: 0; height: 34px; }
+.chat-voice small:empty { display: none; }
 .jump { position: absolute; bottom: 10px; left: 50%; margin-left: -44px; border-radius: 20px; box-shadow: 0 4px 18px #0005; }
 .chat-note { display: flex; align-items: center; gap: 6px; padding: 8px var(--pad); color: var(--ink-3); font-size: 13px; }
 .typing { width: 5px; height: 5px; background: var(--accent); box-shadow: 8px 0 var(--accent), 16px 0 var(--accent); margin-right: 18px; border-radius: 50%; animation: breathe 1s ease-in-out infinite alternate; }

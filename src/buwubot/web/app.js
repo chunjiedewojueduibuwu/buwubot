@@ -526,6 +526,9 @@ const pluginFieldHelp = {
     tts_speed: {label:"语速倍率", placeholder:"0.5–2.0", hint:"默认 1.0，Fish 使用服务端语速。"},
     tts_format: {label:"音频格式", options:[["mp3","MP3"], ["wav","WAV"], ["ogg","OGG"]],
       hint:"选择引擎支持的格式，GPT-SoVITS 建议使用 WAV。"},
+    qq_voice_mode: {label:"QQ语音策略", options:[
+      ["off","关闭（默认）"], ["on_request","仅按明确请求发送"], ["auto","短回复自动发送"]],
+      hint:"仅影响 QQ 群聊和私聊。按请求最多 300 字，自动模式最多 80 字。超长或合成失败时发送原文。"},
   },
   bilibili_video: {
     allow_frames: {label:"画面识别", hint:"需启用「视觉理解」。"},
@@ -1040,6 +1043,70 @@ function mediaPreview(id, alt, className) {
 }
 
 let chatDraft = "", chatTimer;
+const chatVoices = new Map();
+function releaseChatVoices(keep = new Set()) {
+  for (const [id, voice] of chatVoices) {
+    if (keep.has(id)) continue;
+    voice.controller.abort();
+    if (voice.url) {
+      voice.player.pause();
+      voice.player.removeAttribute("src");
+      voice.player.load();
+      URL.revokeObjectURL(voice.url);
+    }
+    chatVoices.delete(id);
+  }
+}
+function chatVoice(id) {
+  // Reuse the player even when the sliding history window moves this row.
+  if (chatVoices.has(id)) return chatVoices.get(id).node;
+  const controller = new AbortController();
+  const error = h("small", {class:"warning", role:"status"});
+  const player = h("audio", {controls:true, hidden:true, "aria-label":"助手回复语音",
+    onPlay:() => {
+      for (const other of chatVoices.values()) {
+        if (other.player !== player && other.url) other.player.pause();
+      }
+      error.textContent = "";
+      toggle.textContent = "暂停播放";
+    },
+    onPause:() => { toggle.textContent = "语音播放"; },
+    onEnded:() => { toggle.textContent = "语音播放"; },
+    onError:() => { error.textContent = "无法播放，请检查音频格式。"; }});
+  const toggle = button("语音播放", async () => {
+    if (voice.url && !player.paused) {
+      player.pause();
+      return;
+    }
+    error.textContent = "";
+    if (!voice.url) {
+      toggle.textContent = "正在合成…";
+      try {
+        const blob = await api(`chat/messages/${encodeURIComponent(id)}/voice`, "POST", {},
+          {audio:true, signal:controller.signal});
+        if (controller.signal.aborted) return;
+        voice.url = URL.createObjectURL(blob);
+        player.src = voice.url;
+        player.hidden = false;
+      } catch (e) {
+        if (!controller.signal.aborted) error.textContent = e.status ? e.message : "语音加载失败，请重试。";
+        return;
+      } finally {
+        toggle.textContent = "语音播放";
+      }
+    }
+    try { await player.play(); }
+    catch (e) {
+      if (!controller.signal.aborted) error.textContent = e.name === "NotAllowedError"
+        ? "请点击播放器开始播放。" : "无法播放，请检查音频格式。";
+    }
+  });
+  toggle.title = "朗读回复，最多 300 字";
+  const node = h("div", {class:"chat-voice"}, toggle, player, error);
+  const voice = {node, player, controller};
+  chatVoices.set(id, voice);
+  return node;
+}
 async function loadChat(seq) {
   const persona = config.settings.persona_name || "本地助手";
   const log = h("div", {class:"chat-log", role:"log", "aria-label":"聊天记录", tabIndex:0});
@@ -1099,7 +1166,8 @@ async function loadChat(seq) {
     return h("article", {class:"chat-message" + (mine ? " mine" : "")},
       h("small", {title:date(item.time)}, mine ? "我" : persona, h("time", {}, time), state || null),
       h("div", {class:"bubble"}, item.sticker_id && item.text === "[图片]" ? null : item.text,
-        item.sticker_id ? mediaPreview(item.sticker_id, "表情包", "chat-sticker") : null));
+        item.sticker_id ? mediaPreview(item.sticker_id, "表情包", "chat-sticker") : null),
+      item.role === "assistant" && item.can_voice ? chatVoice(item.id) : null);
   }
   let request = 0, previous = null;
   function renderStream(items) {
@@ -1108,6 +1176,7 @@ async function loadChat(seq) {
     const top = log.scrollTop;
     const keys = items.map(item => JSON.stringify(item));
     if (previous && keys.length === previous.length && keys.every((key, i) => key === previous[i])) return;
+    releaseChatVoices(new Set(items.filter(item => item.can_voice).map(item => item.id)));
     if (!items.length) {
       log.replaceChildren(h("div", {class:"chat-welcome"}, icon("chat"), h("h2", {}, persona),
         h("p", {}, "聊天记录保存在本机。")));
@@ -1692,6 +1761,7 @@ const loadRecords = () => ["members","records"].includes(page) && refresh({viewO
 async function refresh({force = true, viewOnly = false, nextOffset = offset} = {}) {
   const seq = ++navSeq;
   clearTimeout(chatTimer);
+  releaseChatVoices();
   for (const control of document.querySelectorAll(".pager button:enabled")) {
     control.dataset.pending = "true";
     control.disabled = true;

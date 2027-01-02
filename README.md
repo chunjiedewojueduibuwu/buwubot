@@ -121,6 +121,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Manage-BuwuBot.ps1
 - [B 站视频读取](plugins/skills/bilibili_video/README.md)可独立读取公开字幕，不访问评论、弹幕或私信，也不会开启自主学习。画面采样需启用视觉理解，音轨转写需启用语音识别。两项功能均需要服务环境 `PATH` 中的 `ffmpeg` 和 `ffprobe`。
 - [群内骰娘](plugins/skills/dice/README.md)：支持 `.r` / `.rd` / `.ra` / `.rh` 等标准指令实时直通回复（断线不补回），并支持自然语言聊天调用掷骰。
 - [语音识别](plugins/capabilities/asr/README.md)通过独立的本地 Whisper 环境转写音频。运行 `scripts/Prepare-VideoAudio.ps1` 准备环境后，将输出的 Python 路径与模型目录填入「语音识别」设置并启用。升级视频插件前可先记下旧版路径，直接复用原环境。
+- [语音合成](plugins/capabilities/voice_tts/README.md)启用后，可在本地聊天的助手回复下点击「语音播放」。QQ 群聊和私聊共用 `qq_voice_mode`，默认关闭（`off`）。选择 `on_request` 仅在明确要求发语音时朗读最多 300 字的回复，选择 `auto` 自动发送 80 字以内的短回复。超长、合成失败或语音被明确拒收时发送原文。
 
 ### 插件依赖与能力
 
@@ -130,7 +131,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Manage-BuwuBot.ps1
 - `optional_requires` 使用同样的格式。缺少可选插件或版本不符时，插件仍可独立运行。
 - `provides` 和 `optional_capabilities` 按名称 `name` 与整数版本 `version`（默认 1）匹配。技能可用 `handler` 指定清单中已声明的工具。例如提供 `learning.read` v1 即可读取手动加入的资料，自动发现另需 `learning.discover` v1。
 - `files` 列出需要额外打包的文件。使用以插件目录为起点、用 `/` 分隔的相对路径，禁止上级目录和符号链接。打包脚本会自动加入 `plugin.json`、`README.md` 和技能的 `entrypoint`。
-- 视觉理解、语音识别和表情包库使用已注册的本机媒体服务。此类能力清单省略 `entrypoint`，只能声明单个受支持的能力及其约定设置，不能同时声明工具、指令或脚本钩子。宿主不会从安装包导入 Python 代码。
+- 视觉理解、语音识别、语音合成和表情包库使用已注册的本机媒体服务。此类能力清单省略 `entrypoint`，只能声明单个受支持的能力及其约定设置，不能同时声明工具、指令或脚本钩子。宿主不会从安装包导入 Python 代码。
 
 技能的工具和指令每次启动时都能从 JSON 请求的 `context.optional_requires` 和 `context.optional_capabilities` 读取当前可用的集成。前者含插件标识 `key` 和已安装版本 `installed_version`，后者含提供方列表 `providers` 和已声明的工具映射 `handlers`。有目标会话时只列出对应通道的活动能力。多个技能提供同一学习能力时，按 `skill:<id>` 字典序选取首个可用处理器。
 

@@ -202,6 +202,7 @@ class BotEngine:
         self._tool_pause_until = 0.0
         self._tasks = []
         self._workers = []
+        self._voice_pending: set[str] = set()
         self._direct_command_tasks: dict[asyncio.Task, str] = {}
         self._direct_handled_ids: set[str] = set()
         self._reader = None
@@ -317,6 +318,8 @@ class BotEngine:
         return self.channels.resolve(ref) is not None
 
     def _job_allowed(self, job):
+        if job["kind"] in {"scan", "reply"} and job["payload"].get("group_id") in self._voice_pending:
+            return False
         return (job_enabled(self.capabilities, job["kind"]) and
                 (job["kind"] not in CHANNEL_JOBS or self._send_allowed(job["payload"].get("group_id"))))
 
@@ -2015,6 +2018,8 @@ class BotEngine:
         if self.clock().timestamp() < job['payload'].get('observation_until', 0):
             self.queue.finish(job['id'], 'pending', ready_at=job['payload']['observation_until'])
             return
+        if 'response_batches' in job['payload'] and self._start_voice_delivery(job['id'], job['payload']):
+            return
         if await self.coordinator.continue_response(job['id'],now=self.clock().timestamp()):
             return
         payload = self.queue.get(job['id'])["payload"]
@@ -2152,6 +2157,42 @@ class BotEngine:
             if len(batches) > 1:
                 payload.update(segments=batches[0], response_batches=batches)
                 self.queue.payload(jid, payload)
+        if not self._start_voice_delivery(jid, payload):
+            await self._send_response(jid, payload)
+
+    def _start_voice_delivery(self, jid, payload):
+        # Keep the sole chat worker free during cold starts. The existing job stays
+        # running and the coordinator still owns all receipt and recovery decisions.
+        voice = self.coordinator.qq_voice
+        group = payload.get('group_id')
+        if (not voice or not group or group in self._voice_pending
+                or asyncio.current_task() not in self._workers
+                or ConversationRef.from_key(group).channel_id != 'qq'):
+            return False
+        batches = payload.get('response_batches', [payload.get('segments', [])])
+        if not batches or not voice.request(payload, batches[0]):
+            return False
+
+        async def deliver():
+            try:
+                await self._send_response(jid, payload)
+            except Exception:  # noqa: BLE001
+                job = self.queue.get(jid)
+                if job and job['state'] == 'running':
+                    self.queue.defer(jid, '语音回复发送异常，等待重试', now=self.clock().timestamp())
+
+        def finished(task):
+            # Cancellation during reconfiguration may precede the first coroutine step.
+            self._voice_pending.discard(group)
+            self._workers.remove(task)
+
+        self._voice_pending.add(group)
+        task = asyncio.create_task(deliver(), name='bot-qq-voice')
+        self._workers.append(task)
+        task.add_done_callback(finished)
+        return True
+
+    async def _send_response(self, jid, payload):
         now = self.clock().timestamp()
         if 'response_batches' in payload:
             await self.coordinator.continue_response(jid, now=now)
