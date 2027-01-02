@@ -62,7 +62,7 @@ def normalize_tts_config(config):
             raise ValueError('invalid speech synthesis setting')
         values[key] = value.strip()
     values['tts_mode'] = values['tts_mode'].lower()
-    if values['tts_mode'] not in ('openai', 'fish', 'gpt_sovits'):
+    if values['tts_mode'] not in ('openai', 'fish', 'gpt_sovits', 'indextts2'):
         raise ValueError('invalid speech synthesis mode')
     if values['tts_format'] not in TTS_MIME_TYPES:
         raise ValueError('invalid speech synthesis format')

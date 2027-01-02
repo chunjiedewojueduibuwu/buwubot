@@ -4,7 +4,7 @@
   "id": "voice_tts",
   "name": "语音合成",
   "version": "1.0.0",
-  "description": "将回复文本合成为语音，支持云端与本地 TTS 服务。",
+  "description": "将回复文本合成为语音，支持云端与本地 TTS 服务及 IndexTTS2 情绪联动。",
   "provides": [{"name": "audio.synthesize", "version": 1}],
   "settings": [
     {"name": "tts_mode", "label": "引擎模式", "type": "string", "default": "openai"},

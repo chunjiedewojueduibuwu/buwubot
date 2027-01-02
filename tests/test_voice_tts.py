@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from media_plugins import ROOT, enable_media, media_package
 
 from buwubot import voice_tts
+from buwubot.affect import EMOTIONS, AffectProfile
 from buwubot.app import create_app
 from buwubot.media_capabilities import TTS, tts_available, tts_config
 from buwubot.skill_plugins import Manifest
@@ -17,12 +18,14 @@ from buwubot.voice_tts import (
     TTSServiceError,
     TTSUnavailable,
     VoiceTTSService,
+    indextts2_style,
     prepare_speech_text,
     synthesize_speech,
 )
 
 PLUGIN = '/api/skill-plugins/voice_tts'
 PREVIEW = '/api/voice/preview'
+UNLOAD = '/api/voice/unload'
 BASE = 'http://127.0.0.1:8880'
 MP3 = b'ID3\x04\x00\x00\x00\x00\x00\x00'
 WAV = b'RIFF\x24\x00\x00\x00WAVEfmt '
@@ -88,6 +91,7 @@ def test_tts_install_configure_disable_uninstall(client):
         ('OpenAI', BASE + '/v1', '0.5', 'mp3'),
         ('FISH', 'https://voice.example.org', '2', 'ogg'),
         ('gpt_sovits', 'http://localhost:9880', '1.250', 'wav'),
+        ('IndexTTS2', BASE + '/v1', '1', 'wav'),
     ]:
         saved = update(tts_mode=mode, tts_base_url=' ' + base + '/ ', tts_api_key='demo-key',
                        tts_model=' m ', tts_voice=' 音色 ', tts_prompt_text=' 你好 ',
@@ -115,6 +119,77 @@ def test_tts_install_configure_disable_uninstall(client):
     removed = client.request('DELETE', PLUGIN, params={'revision': disabled['revision']}, json={})
     assert removed.json() == {'removed': True}
     assert not client.get('/api/skill-plugins').json()['items']
+
+
+@pytest.mark.parametrize('emotion,channels', [
+    ('happy', {0}), ('excited', {0}), ('proud', {0}), ('angry', {1}), ('sad', {2, 5}),
+    ('worried', {3, 5}), ('surprised', {6}), ('curious', {6}), ('awkward', {3, 7}),
+])
+def test_index_emotion_channels(emotion, channels):
+    vector, alpha, rate = indextts2_style(AffectProfile(emotions={emotion: 1.0}))
+    assert len(vector) == 8 and {i for i, score in enumerate(vector) if score} == channels
+    assert all(0 <= score <= 0.7 for score in vector) and 0 < alpha <= 0.7
+    if emotion in ('sad', 'worried'):
+        assert 0.92 <= rate < 1
+    if emotion == 'excited':
+        assert 1 < rate <= 1.08
+    if emotion == 'awkward':
+        assert 0 < vector[3] < vector[7]
+    if emotion == 'worried':
+        assert vector[3] < vector[5]
+    if emotion == 'curious':
+        assert vector[6] < indextts2_style(AffectProfile(emotions={'surprised': 1.0}))[0][6]
+
+
+def test_index_style_bounds_and_neutral_fallback():
+    neutral, _, rate = indextts2_style(AffectProfile())
+    assert neutral[:7] == [0.0] * 7 and neutral[7] > 0 and rate == 1
+    weak, _, _ = indextts2_style(AffectProfile(emotions={'sad': 0.01}))
+    assert weak == neutral
+    strong = AffectProfile(emotions=dict.fromkeys(EMOTIONS, 1.0), arousal=1.0)
+    vector, alpha, rate = indextts2_style(strong)
+    assert max(vector) == alpha == 0.7 and vector[4] == 0
+    assert 0.92 <= rate <= 1.08
+    assert indextts2_style(AffectProfile(arousal=1.0))[2] > 1
+
+
+async def test_index_request_and_quantized_cache(tmp_path):
+    assert voice_tts.TIMEOUT == 90
+    bodies = []
+
+    def handle(request):
+        assert str(request.url) == BASE + '/v1/audio/speech'
+        assert request.method == 'POST' and request.extensions['timeout']['read'] == 90
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, content=WAV)
+
+    cfg = {'tts_mode': 'indextts2', 'tts_base_url': BASE + '/v1', 'tts_model': 'index',
+           'tts_voice': 'v', 'tts_speed': '1.2', 'tts_format': 'wav'}
+    excited = AffectProfile(emotions={'excited': 1.0}, arousal=1.0)
+    sad = AffectProfile(emotions={'sad': 1.0, 'worried': 1.0})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        service = VoiceTTSService(tmp_path, client=http)
+        first = await service.synthesize('早安', cfg, affect=excited)
+        assert bodies == [{'model': 'index', 'input': '早安', 'voice': 'v', 'response_format': 'wav',
+                           'speed': 1.296, 'emo_vector': [0.6, 0, 0, 0, 0, 0, 0, 0], 'emo_alpha': 0.7}]
+        near = await service.synthesize('早安', cfg, mood={
+            'emotions': {'excited': 0.999}, 'arousal': 0.999, 'updated_at': 123})
+        assert near.cached and first.digest == near.digest and len(bodies) == 1
+        changed = await service.synthesize('早安', cfg, mood=sad)
+        assert not changed.cached and first.digest != changed.digest and bodies[-1]['speed'] == 1.104
+        await service.synthesize('早安', cfg, affect=AffectProfile(emotions={'excited': 1.0}))
+        assert bodies[-1]['emo_vector'] == bodies[0]['emo_vector'] and bodies[-1]['speed'] == 1.272
+        for speed, affect in [('2', excited), ('0.5', sad)]:
+            await synthesize_speech('早安', data_dir=tmp_path, client=http,
+                                    config=cfg | {'tts_speed': speed}, affect=affect)
+            assert bodies[-1]['speed'] == float(speed)
+        await service.synthesize('早安', cfg | {'tts_base_url': BASE + '/v1/audio/speech'})
+        assert 'emo_vector' not in bodies[-1] and bodies[-1]['speed'] == 1.2
+        legacy = cfg | {'tts_mode': 'openai'}
+        original = await service.synthesize('早安', legacy)
+        again = await service.synthesize('早安', legacy, affect=sad)
+        assert again.cached and again.digest == original.digest
+        assert not {'emo_vector', 'emo_alpha'} & bodies[-1].keys()
 
 
 def test_prepare_speech_text():
@@ -281,3 +356,92 @@ def test_voice_preview(client):
     failure = client.post(PREVIEW, json={'text': '失败'})
     assert failure.status_code == 502 and 'private message' not in failure.text
     assert '500' in failure.json()['detail']
+
+
+def configure_index(client, base):
+    enable_media(client, 'voice_tts')
+    item = client.get('/api/skill-plugins').json()['items'][0]
+    saved = client.patch(PLUGIN + '/settings', json={
+        'revision': item['revision'], 'changes': {'tts_mode': 'indextts2', 'tts_base_url': base},
+    })
+    assert saved.status_code == 200
+
+
+def test_index_preview_uses_current_mood(client):
+    configure_index(client, BASE)
+    bodies = []
+
+    def handle(request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, content=MP3)
+
+    client.app.state.voice_tts._client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    assert client.post(PREVIEW, json={}).content == MP3
+    assert bodies[0]['input'] == '你好呀，语音试听正常。'
+    assert bodies[0]['emo_vector'] == indextts2_style(AffectProfile())[0]
+    assert bodies[0]['speed'] == 1.0
+    mood = client.post('/api/mood', json={
+        'revision': client.get('/api/mood').json()['config_revision'], 'operation_id': 'voice',
+        'valence': 0.8, 'intensity': 1.0, 'emotions': {'excited': 0.9}, 'arousal': 0.9,
+    })
+    assert mood.status_code == 200
+    assert client.post(PREVIEW, json={}).content == MP3
+    assert len(bodies) == 2 and bodies[1]['emo_vector'][0] > 0 and bodies[1]['speed'] > 1.0
+    assert set(bodies[1]) == {
+        'model', 'input', 'voice', 'speed', 'response_format', 'emo_vector', 'emo_alpha',
+    }
+
+
+@pytest.mark.parametrize('origin', [BASE, 'http://localhost:9090', 'http://[::1]:8880'])
+def test_unload_only_targets_saved_loopback_origin(client, origin):
+    configure_index(client, origin + '/v1/audio/speech')
+    calls = []
+
+    def handle(request):
+        calls.append((request.method, str(request.url)))
+        return httpx.Response(204)
+
+    client.app.state.voice_tts._client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    result = client.post(UNLOAD, json={'tts_base_url': 'https://example.org'})
+    assert result.status_code == 200 and '释放显存' in result.json()['message']
+    assert calls == [('POST', origin + '/unload')]
+
+
+@pytest.mark.parametrize('base', [
+    'https://example.org/v1', 'http://localhost.example.org', 'http://127.0.0.1.example.org',
+    'http://192.168.0.1', 'http://127.0.0.2', 'http://[::2]',
+])
+def test_unload_rejects_remote_before_http(client, base):
+    configure_index(client, base)
+
+    def unexpected(request):
+        pytest.fail('a remote unload request was attempted')
+
+    client.app.state.voice_tts._client = httpx.AsyncClient(transport=httpx.MockTransport(unexpected))
+    result = client.post(UNLOAD, json={'tts_base_url': BASE})
+    assert result.status_code == 403 and '本机' in result.json()['detail']
+
+
+def test_unload_missing_settings_and_upstream_errors(client):
+    assert client.post(UNLOAD, json={}).status_code == 404
+    enable_media(client, 'voice_tts')
+    assert client.post(UNLOAD, json={}).status_code == 400
+    item = client.get('/api/skill-plugins').json()['items'][0]
+    assert client.patch(PLUGIN + '/settings', json={
+        'revision': item['revision'], 'changes': {'tts_base_url': BASE},
+    }).status_code == 200
+    responses = iter([307, 404, None])
+
+    def handle(request):
+        assert str(request.url) == BASE + '/unload'
+        status = next(responses)
+        if status is None:
+            raise httpx.ReadTimeout('private message')
+        return httpx.Response(status, headers={'Location': 'https://example.org'}, text='private message')
+
+    client.app.state.voice_tts._client = httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), follow_redirects=True)
+    for expected in ('307', '404', '超时'):
+        result = client.post(UNLOAD, json={})
+        assert result.status_code == 502 and expected in result.json()['detail']
+        assert 'private message' not in result.text

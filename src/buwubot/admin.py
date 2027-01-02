@@ -38,7 +38,7 @@ from .plugin_catalog import DependencyConflict
 from .sticker_classification import classify
 from .stickers import LOCAL_STICKER_ACCOUNT, StickerService
 from .store import Conflict
-from .voice_tts import TTSServiceError, TTSUnavailable
+from .voice_tts import TTSLocalOnly, TTSServiceError, TTSUnavailable
 from .web_chat import chat_history
 
 
@@ -293,12 +293,36 @@ def register_admin(app: FastAPI):
             raise HTTPException(404, '请先安装并启用语音合成插件。')
         payload = body if body is not None else VoicePreview()
         try:
-            result = await state.voice_tts.synthesize(payload.text, config)
+            if config['tts_mode'] == 'indextts2':
+                memory = copy(state.memory)
+                memory.settings, _ = state.store.settings()
+                current = memory.mood.view(now=time.time()) or {}
+                affect = AffectProfile(emotions=current.get('emotions') or {},
+                                       arousal=current.get('arousal'))
+                result = await state.voice_tts.synthesize(payload.text, config, affect=affect)
+            else:
+                result = await state.voice_tts.synthesize(payload.text, config)
         except TTSServiceError as exc:
             raise HTTPException(502, str(exc)) from None
         except TTSUnavailable as exc:
             raise HTTPException(400, str(exc)) from None
         return Response(content=result.audio, media_type=result.mime_type)
+
+    @app.post('/api/voice/unload')
+    async def unload_voice(request: Request):
+        state = request.app.state
+        config = tts_config(state.tools.capabilities)
+        if config is None:
+            raise HTTPException(404, '请先安装并启用语音合成插件。')
+        try:
+            await state.voice_tts.unload(config['tts_base_url'])
+        except TTSLocalOnly as exc:
+            raise HTTPException(403, str(exc)) from None
+        except TTSServiceError as exc:
+            raise HTTPException(502, str(exc)) from None
+        except TTSUnavailable as exc:
+            raise HTTPException(400, str(exc)) from None
+        return {'message': '本机语音服务已接受释放显存请求。'}
 
     @app.get('/api/skill-plugins')
     async def skill_plugins(request: Request):

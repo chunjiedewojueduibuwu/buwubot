@@ -12,11 +12,15 @@ from weakref import WeakValueDictionary
 
 import httpx
 
+from .affect import AffectProfile
 from .media_capabilities import TTS_MIME_TYPES, normalize_tts_config
 
 MAX_AUDIO_BYTES = 10 * 1024 * 1024
-TIMEOUT = 30
-_ENDPOINTS = {'openai': '/audio/speech', 'fish': '/v1/tts', 'gpt_sovits': '/tts'}
+TIMEOUT = 90
+UNLOAD_TIMEOUT = 10
+_ENDPOINTS = {
+    'openai': '/audio/speech', 'indextts2': '/audio/speech', 'fish': '/v1/tts', 'gpt_sovits': '/tts',
+}
 
 
 class TTSUnavailable(ValueError):
@@ -25,6 +29,10 @@ class TTSUnavailable(ValueError):
 
 class TTSServiceError(TTSUnavailable):
     """The configured service or local cache failed."""
+
+
+class TTSLocalOnly(TTSUnavailable):
+    """The saved service is outside the local control boundary."""
 
 
 @dataclass(frozen=True)
@@ -51,14 +59,52 @@ def prepare_speech_text(text: str) -> str:
     return clean
 
 
-def _request(config, text):
+def indextts2_style(affect: AffectProfile) -> tuple[list[float], float, float]:
+    """Return the quantized IndexTTS2 vector, emotion strength and speech rate multiplier."""
+    emotions = affect.emotions
+    peak = max(emotions.values(), default=0.0)
+    excited = emotions.get('excited', 0.0)
+    sad = emotions.get('sad', 0.0)
+    worried = emotions.get('worried', 0.0)
+    awkward = emotions.get('awkward', 0.0)
+    # IndexTTS2 order is fixed. There is no direct disgust signal in AffectProfile.
+    components = (
+        0.7 * emotions.get('happy', 0.0) + 0.6 * excited + 0.45 * emotions.get('proud', 0.0),
+        0.7 * emotions.get('angry', 0.0),
+        0.6 * sad,
+        0.25 * worried + 0.1 * awkward,
+        0.0,
+        0.35 * sad + 0.55 * worried,
+        0.7 * emotions.get('surprised', 0.0) + 0.25 * emotions.get('curious', 0.0),
+        0.6 * (1 - peak) + 0.5 * awkward,
+    )
+    vector = [round(min(0.7, value), 1) for value in components]
+    alpha = round(0.3 + 0.4 * peak, 1)
+    high_arousal = max(0.0, (affect.arousal or 0.0) - 0.5)
+    rate = 1 + 0.06 * excited + 0.1 * high_arousal - 0.06 * sad - 0.04 * worried
+    return vector, alpha, round(max(0.92, min(1.08, rate)), 2)
+
+
+def _index_options(profile, speed):
+    if profile is None:
+        return {'emo_alpha': 0.0}
+    if isinstance(profile, dict):
+        # Mood.view() also contains timestamps and other metadata that stay local.
+        profile = AffectProfile(emotions=profile.get('emotions') or {}, arousal=profile.get('arousal'))
+    vector, alpha, factor = indextts2_style(profile)
+    return {'emo_vector': vector, 'emo_alpha': alpha,
+            'speed': max(0.5, min(2.0, round(float(speed) * factor, 4)))}
+
+
+def _request(config, text, options):
     mode, fmt = config['tts_mode'], config['tts_format']
     voice, speed = config['tts_voice'], float(config['tts_speed'])
     base, suffix = config['tts_base_url'], _ENDPOINTS[mode]
     url = base if urlsplit(base).path.endswith(suffix) else base + suffix
-    if mode == 'openai':
+    if mode in ('openai', 'indextts2'):
         body = {'model': config['tts_model'], 'input': text, 'voice': voice,
                 'response_format': fmt, 'speed': speed}
+        body.update(options)
     elif mode == 'fish':
         body = {'text': text, 'format': fmt}
         if voice:
@@ -83,8 +129,8 @@ def _valid_audio(data, fmt):
     )
 
 
-async def _download(client, config, text):
-    url, body, headers = _request(config, text)
+async def _download(client, config, text, options):
+    url, body, headers = _request(config, text, options)
     try:
         async with asyncio.timeout(TIMEOUT), client.stream(
             'POST', url, json=body, headers=headers, timeout=TIMEOUT, follow_redirects=False,
@@ -152,12 +198,39 @@ class VoiceTTSService:
         self._owns_client = client is None
         self._locks = WeakValueDictionary()
 
+    def _http(self):
+        if self._client is None:
+            self._client = httpx.AsyncClient(trust_env=False)
+        return self._client
+
     async def aclose(self):
         if self._owns_client and self._client is not None:
             await self._client.aclose()
             self._client = None
 
-    async def synthesize(self, text: str, config: dict) -> SpeechResult:
+    async def unload(self, base_url: str) -> None:
+        """POST only to the root control endpoint of the saved loopback service."""
+        if not base_url:
+            raise TTSUnavailable('请在语音合成插件中填写本机接口地址并保存。')
+        base = urlsplit(base_url)
+        if (base.scheme not in ('http', 'https') or base.username is not None
+                or base.hostname not in ('127.0.0.1', 'localhost', '::1')):
+            raise TTSLocalOnly('仅允许为本机回环地址的语音服务释放显存。')
+        url = base._replace(path='/unload', query='', fragment='').geturl()
+        try:
+            async with asyncio.timeout(UNLOAD_TIMEOUT), self._http().stream(
+                'POST', url, timeout=UNLOAD_TIMEOUT, follow_redirects=False,
+            ) as response:
+                if not response.is_success:
+                    raise TTSServiceError(
+                        f'释放显存失败，语音服务返回 HTTP {response.status_code}，请确认支持 /unload。')
+        except (TimeoutError, httpx.TimeoutException):
+            raise TTSServiceError('释放显存请求超时，请检查本机语音服务。') from None
+        except (httpx.HTTPError, httpx.InvalidURL):
+            raise TTSServiceError('无法连接本机语音服务，请检查接口地址。') from None
+
+    async def synthesize(self, text: str, config: dict, *, affect: AffectProfile | None = None,
+                         mood: dict | AffectProfile | None = None) -> SpeechResult:
         clean = prepare_speech_text(text)
         try:
             settings = normalize_tts_config(config)
@@ -169,6 +242,12 @@ class VoiceTTSService:
         # Explicit field boundaries avoid collisions. Keys never enter filenames or metadata.
         identity = [settings[k] for k in ('tts_mode', 'tts_base_url', 'tts_model', 'tts_voice',
                                           'tts_prompt_text', 'tts_speed', 'tts_format')]
+        options = {}
+        if settings['tts_mode'] == 'indextts2':
+            profile = affect if affect is not None else mood
+            options = _index_options(profile, settings['tts_speed'])
+            # Hash exactly the rounded parameters sent to the model as mood decays.
+            identity.append(options)
         payload = json.dumps([*identity, clean], ensure_ascii=False)
         digest = hashlib.sha256(payload.encode()).hexdigest()
         path = self.cache_dir / f'{digest}.{fmt}'
@@ -177,9 +256,7 @@ class VoiceTTSService:
                 audio = await asyncio.to_thread(_read_cache, path, fmt)
                 cached = audio is not None
                 if audio is None:
-                    if self._client is None:
-                        self._client = httpx.AsyncClient(trust_env=False)
-                    audio = await _download(self._client, settings, clean)
+                    audio = await _download(self._http(), settings, clean, options)
                     await asyncio.to_thread(_write_cache, path, audio)
             except OSError:
                 raise TTSServiceError('语音缓存读写失败，请检查数据目录。') from None
@@ -187,10 +264,12 @@ class VoiceTTSService:
 
 
 async def synthesize_speech(text: str, *, data_dir: Path, config: dict,
-                            client: httpx.AsyncClient | None = None) -> SpeechResult:
+                            client: httpx.AsyncClient | None = None,
+                            affect: AffectProfile | None = None,
+                            mood: dict | AffectProfile | None = None) -> SpeechResult:
     """One-shot entry point. An injected HTTP client stays open for its owner."""
     service = VoiceTTSService(data_dir, client=client)
     try:
-        return await service.synthesize(text, config)
+        return await service.synthesize(text, config, affect=affect, mood=mood)
     finally:
         await service.aclose()

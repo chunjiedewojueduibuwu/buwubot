@@ -514,12 +514,13 @@ const pluginFieldHelp = {
   },
   voice_tts: {
     tts_mode: {label:"引擎模式", options:[
-      ["openai","OpenAI 兼容"], ["fish","Fish Audio / Fish-Speech"], ["gpt_sovits","GPT-SoVITS"]]},
+      ["openai","OpenAI 兼容"], ["fish","Fish Audio / Fish-Speech"], ["gpt_sovits","GPT-SoVITS"],
+      ["indextts2","IndexTTS2 · 情绪联动"]]},
     tts_base_url: {label:"接口地址", placeholder:"服务前缀或完整接口地址",
       hint:"支持本地 HTTP 或云端 HTTPS。仅填写可信地址。"},
     tts_api_key: {label:"接口密钥", placeholder:"免鉴权服务可留空",
       hint:"密钥会发往所填地址，切换服务时请核对或清除。"},
-    tts_model: {label:"语音模型", placeholder:"OpenAI 兼容服务的模型名"},
+    tts_model: {label:"语音模型", placeholder:"OpenAI 兼容服务或 IndexTTS2 的模型名"},
     tts_voice: {label:"音色标识", placeholder:"音色名、参考 ID 或参考音频路径"},
     tts_prompt_text: {label:"参考文本", placeholder:"GPT-SoVITS 参考音频的原文"},
     tts_speed: {label:"语速倍率", placeholder:"0.5–2.0", hint:"默认 1.0，Fish 使用服务端语速。"},
@@ -612,6 +613,7 @@ function voicePreview() {
   }, {once:true});
   const preview = button("试听", async () => {
     clearAudio();
+    unload.disabled = true;
     status.className = "";
     status.textContent = "正在合成…";
     try {
@@ -636,10 +638,28 @@ function voicePreview() {
       if (controller.signal.aborted) return;
       status.className = "warning";
       status.textContent = error.status ? error.message : "试听失败，请检查本机服务后重试。";
+    } finally {
+      unload.disabled = false;
     }
   });
+  const unload = button("释放显存", async () => {
+    preview.disabled = true;
+    status.className = "";
+    status.textContent = "正在请求本机语音服务释放显存…";
+    try {
+      const result = await api("voice/unload", "POST", {}, {signal:controller.signal});
+      status.textContent = result.message;
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      status.className = "warning";
+      status.textContent = error.status ? error.message : "释放显存失败，请检查本机语音服务。";
+    } finally {
+      preview.disabled = false;
+    }
+  });
+  unload.title = "仅向已保存的本机语音服务请求释放显存";
   return h("section", {class:"field voice-preview", "aria-label":"语音试听"},
-    h("div", {class:"field-value"}, input, preview), status, player);
+    input, h("div", {class:"field-value"}, preview, unload), status, player);
 }
 function skillSettingsEditor(item) {
   const fields = skillSettingsFields(item);

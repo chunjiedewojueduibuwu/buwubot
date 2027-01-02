@@ -133,12 +133,16 @@ def test_voice_preview_uses_saved_settings_and_releases_audio():
   skillSettingsEditor({...tts, config:{tts_mode:"fish"}, enabled:true, active:true});
   assert.equal(fields.elements.tts_mode.localName, "select");
   assert.equal(fields.elements.tts_mode.children.find(option => option.selected).value, "fish");
+  assert.ok(fields.elements.tts_mode.children.some(option => option.value === "indextts2"));
   assert.equal(fields.elements.tts_format.children.length, 3);
   assert.equal(fields.elements.tts_api_key.type, "password");
   fields.elements.tts_api_key.value = "unsaved";
   const area = fields.querySelector(".voice-preview");
   const find = tag => [...area.descendants()].find(node => node.localName === tag);
   const input = find("input"), play = find("button"), player = find("audio");
+  const unload = [...area.descendants()].find(node => node.children.includes("释放显存"));
+  assert.equal(unload.type, "button");
+  assert.equal(input.value, "你好呀，语音试听正常。");
   assert.equal(input.maxLength, 200);
   assert.equal(play.type, "button");
   assert.ok(player.hidden && player.controls);
@@ -162,6 +166,19 @@ def test_voice_preview_uses_saved_settings_and_releases_audio():
   assert.ok(!player.hidden && player.src === "blob:audio2" && played === 1);
   await play.click({currentTarget:play});
   assert.deepEqual(revoked, ["blob:audio2"]);
+  fetch = async (url, opts) => {
+    requests.push([url, opts.method, JSON.parse(opts.body)]);
+    if (requests.length === 4) return {ok:false, status:403, json:async () => ({detail:"仅限本机"})};
+    return response({message:"已接受释放显存请求"});
+  };
+  const pending = unload.click({currentTarget:unload});
+  assert.ok(play.disabled && unload.disabled);
+  await pending;
+  assert.equal(find("small").textContent, "仅限本机");
+  assert.ok(!play.disabled && !unload.disabled);
+  await unload.click({currentTarget:unload});
+  assert.deepEqual(requests.at(-1), ["/api/voice/unload", "POST", {}]);
+  assert.equal(find("small").textContent, "已接受释放显存请求");
   editor.close();
   await tick();
   assert.deepEqual(revoked, ["blob:audio2", "blob:audio3"]);
