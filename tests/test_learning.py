@@ -494,6 +494,63 @@ class SourceFixture:
     async def close(self):pass
 
 
+@pytest.mark.parametrize('audio_status', [
+    'not_read', 'no_audio_track', 'no_speech_detected', 'transcribed',
+])
+async def test_resume_frame_checkpoint_without_vision(tmp_path, audio_status):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    speech = [{'start': 0, 'end': 1, 'text': '实际转写'}] if audio_status == 'transcribed' else []
+    material = LearningSegment(
+        url=URL, video_id='BV1234567890', title='sample', uploader='author', part=1,
+        start_seconds=0, end_seconds=2, duration=2, captions=[], audio_status=audio_status,
+        speech=speech, coverage='timeline_frames', visual_fps=1,
+        frames=[{'timestamp': 0, 'asset_hash': 'a' * 64, 'frame_times': [0, 1]}],
+    )
+    store, service = setup(tmp_path)
+    try:
+        service.capabilities = CapabilityRegistry()
+        bind_media(service.capabilities, 'vision')
+        service.source.read_segment = AsyncMock(return_value=material)
+        service.source.media = SimpleNamespace(analyze=AsyncMock(side_effect=[
+            WorkPaused('暂停识图'), {'description': '画面', 'visible_text': '', 'confidence': 1},
+        ]))
+        draft = {'summary': '笔记', 'facts': [], 'suggestions': []}
+        service.models.call = AsyncMock(return_value=Completion(
+            '', store.settings()[0].primary_model, draft))
+        item = service.enqueue(URL)
+        with pytest.raises(WorkPaused):
+            await service.step(item)
+        checkpoint = dict(store.rows('SELECT * FROM learning_segments')[0])
+        assert checkpoint['material'] == material.model_dump_json()
+        bind_media(service.capabilities)
+        await service.step(item)
+
+        if not speech:
+            paused = service.get(item)
+            assert paused['state'] == 'needs_source' and '重新启用视觉理解' in paused['reason']
+            assert paused['cursor_seconds'] == 0 and paused['read_seconds'] == 2
+            assert dict(store.rows('SELECT * FROM learning_segments')[0]) == checkpoint
+            assert not service.listing()['notes']
+            service.models.call.assert_not_awaited()
+            bind_media(service.capabilities, 'vision')
+            service.control(item, 'resume')
+            await service.step(item)
+
+        service.source.read_segment.assert_awaited_once()
+        service.models.call.assert_awaited_once()
+        content = json.loads(service.models.call.await_args.args[1][-1]['content'])
+        assert content['speech'] == speech
+        assert bool(content['frames']) == (not speech)
+        assert content['coverage'] == ('timeline_audio' if speech else 'timeline_frames')
+        assert service.get(item)['cursor_seconds'] == 2
+        assert service.get(item)['state'] == 'completed'
+    finally:
+        await service.close()
+        store.close()
+
+
 @pytest.mark.parametrize('shared_primary', [False, True])
 async def test_video_notes_without_an_independent_vision_model(tmp_path, shared_primary):
     class OldReader(SourceFixture):

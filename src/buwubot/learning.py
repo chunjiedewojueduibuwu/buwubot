@@ -770,8 +770,8 @@ class LearningService:
         cfg = self._check(item_id, lease)
         if material.frames and not vision_available(self.capabilities):
             # A persisted checkpoint or older reader can still return frames after disable.
-            if not material.captions and material.audio_status == 'not_read':
-                raise SourceUnavailable("此片段只有画面，需启用视觉理解才能继续")
+            if not material.captions and not material.speech:
+                raise SourceUnavailable("此片段只有画面，已保留断点，请重新启用视觉理解后继续学习")
             coverage = 'captions_only' if material.audio_status == 'not_read' else 'timeline_audio'
             material = material.model_copy(update={'frames': [], 'visual_fps': None, 'coverage': coverage})
             with self.store.transaction() as db:
