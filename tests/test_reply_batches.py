@@ -1,6 +1,7 @@
 import asyncio
 import json
 from datetime import datetime
+from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -101,6 +102,43 @@ async def test_exhausted_delivery_stops_parent_and_cannot_restart(tmp_path):
         await engine.coordinator.continue_response(jid, now=now)
         assert engine.queue.get(jid)["state"] == "failed_review"
         assert len(attempts) == 2
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("mode", ["auto", "on_request"])
+@pytest.mark.parametrize("legacy_batches", [False, True])
+async def test_tool_video_keeps_text_batch_without_synthesis(tmp_path, mode, legacy_batches):
+    store, engine, qq, jid, _ = queued_ack(tmp_path)
+    engine.media.path = lambda asset: tmp_path / asset
+    synthesize = AsyncMock()
+    engine.coordinator.qq_voice = QQVoice(
+        lambda: {'tts_mode': 'openai'}, synthesize, get_mode=lambda: mode, timeout=1)
+    try:
+        text = [{'type': 'text', 'data': {'text': '当前设定的回应'}}]
+        video = [{'type': 'video', 'data': {'file': (tmp_path / 'clip.mp4').as_uri()}}]
+        payload = engine.queue.get(jid)['payload']
+        payload.update(
+            messages=[{'id': 'msg-100', 'message_id': '100', 'text': '请用语音回复我'}],
+            tool_ack_done=True,
+            tool_result={'state': 'succeeded', 'images': [], 'videos': ['clip.mp4']},
+        )
+        if legacy_batches:
+            payload.update(segments=text, response_batches=[text, video],
+                           persona_hash=engine.draft_fingerprint())
+        engine.queue.payload(jid, payload)
+        await engine.process(engine.queue.get(jid))
+        if not legacy_batches:
+            assert engine.queue.get(jid)['payload']['response_has_non_text'] is True
+        await engine.process(engine.queue.get(jid))
+
+        synthesize.assert_not_awaited()
+        assert qq.sent == [('123', text, '100'), ('123', video, None)]
+        assert engine.queue.get(jid)['state'] == 'succeeded'
+        history = engine.coordinator.response_history(jid)
+        assert len(history) == 2
+        for entry in history:
+            assert engine.queue.get(entry['job_id'])['payload']['response_has_non_text'] is True
     finally:
         store.close()
 

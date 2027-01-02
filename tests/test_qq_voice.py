@@ -60,6 +60,19 @@ class QQVoiceTests(unittest.IsolatedAsyncioTestCase):
             {'type': 'text', 'data': {'text': '好'}}, {'type': 'image', 'data': {}},
         ]))
 
+    def test_video_reply_text_batch_stays_text(self):
+        text = [{'type': 'text', 'data': {'text': '视频做好了'}}]
+        video = [{'type': 'video', 'data': {'file': 'clip.mp4'}}]
+        self.payload['messages'][1]['text'] = '请用语音回复我'
+        for mode in ('auto', 'on_request'):
+            with self.subTest(mode=mode):
+                self.mode = mode
+                # Old text-only jobs have no response-wide flag.
+                self.assertIsNotNone(self.voice.request(self.payload, text))
+                mixed = self.payload | {'response_has_non_text': True}
+                self.assertIsNone(self.voice.request(mixed, text))
+                self.assertIsNone(self.voice.request(mixed, video))
+
     async def test_record_segment(self):
         record = await self.voice.record(*self.request('auto'))
         self.synthesize.assert_awaited_once_with('收到', self.config)

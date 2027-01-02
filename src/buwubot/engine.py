@@ -116,8 +116,10 @@ class ImageDownloadLane:
     verified: bool = False
 
 
-def _physical_batches(batches: list[list[dict]]) -> list[list[dict]]:
-    """Match QQAdapter.send_to: group non-video segments and send each video separately."""
+def _physical_batches(payload: dict, batches: list[list[dict]]) -> list[list[dict]]:
+    """Keep the whole reply's media status when splitting off standalone videos."""
+    payload['response_has_non_text'] = any(
+        part['type'] != 'text' for batch in batches for part in batch)
     physical = []
     for batch in batches:
         other = [part for part in batch if part["type"] != "video"]
@@ -2097,7 +2099,8 @@ class BotEngine:
                         raise ValueError("tool arguments must be an object")
                     request = {key:value for key,value in payload.items()
                                if key not in {"segments", "persona_hash", "tool_result", "operation_id",
-                                              "response_batches", "delivery_job_id", "reply_validation_feedback"}}
+                                              "response_batches", "response_has_non_text",
+                                              "delivery_job_id", "reply_validation_feedback"}}
                     request.update(**image_context, quoted_messages=[vars(m) for m in quoted])
                     if already_sent:
                         request['delivery_parent'] = job['id']
@@ -2119,7 +2122,7 @@ class BotEngine:
                     return
                 response_data = {"text": "该技能尚未启用或已移除"}
             try:
-                batches = _physical_batches(reply_batches(
+                batches = _physical_batches(payload, reply_batches(
                     response_data, context.get("stickers", ()), self.media, allow_empty=bool(already_sent),
                     local=memory.settings.group_id == WEB_CHAT))
             except (ValueError, TypeError) as exc:
@@ -2153,7 +2156,7 @@ class BotEngine:
     async def _deliver_response(self, jid, payload):
         # Include cached single drafts created before video delivery used children.
         if 'response_batches' not in payload and any(s['type'] == 'video' for s in payload['segments']):
-            batches = _physical_batches([payload['segments']])
+            batches = _physical_batches(payload, [payload['segments']])
             if len(batches) > 1:
                 payload.update(segments=batches[0], response_batches=batches)
                 self.queue.payload(jid, payload)
@@ -2465,8 +2468,8 @@ class BotEngine:
             if key == WEB_CHAT and attachments:
                 text = text.strip() + "\n（本地聊天仅支持文字，未发送附件。）"
                 attachments = []
-            batches = _physical_batches([[{"type": "text", "data": {"text": text.strip()}},
-                                          *attachments]])
+            parts = [{"type": "text", "data": {"text": text.strip()}}, *attachments]
+            batches = _physical_batches(payload, [parts])
             await self._finalize_reply(key, batches)
             payload["segments"] = batches[0]
             if len(batches) > 1:

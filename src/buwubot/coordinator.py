@@ -27,6 +27,15 @@ def delivery_terminal(state: str) -> bool:
     return state in {"failed_review", "succeeded"} or state.startswith("skipped_")
 
 
+def _response_has_non_text(payload):
+    if 'response_has_non_text' in payload:
+        return payload['response_has_non_text']
+    # Older queues retain the remaining batches and receipts for earlier attachments.
+    return bool(payload.get('confirmed_attachments')) or any(
+        part.get('type') != 'text'
+        for batch in payload.get('response_batches', ()) for part in batch)
+
+
 def job_failures(payload):
     return (payload.get('failure_count', 0) + payload.get('memory_review_corrections', 0)
             + payload.get('correction_attempts', 0))
@@ -438,7 +447,8 @@ class Coordinator:
 
     def discard_ambient_draft(self, jid, payload, *, ready_at=None):
         """Charge both generation and delivery invalidations to the root reply."""
-        for key in ('delivery_job_id', 'response_batches', 'segments', 'persona_hash', 'feeling_recalls'):
+        for key in ('delivery_job_id', 'response_batches', 'response_has_non_text',
+                    'segments', 'persona_hash', 'feeling_recalls'):
             payload.pop(key, None)
         payload['ambient_refreshes'] = int(payload.get('ambient_refreshes', 0)) + 1
         exhausted = payload['ambient_refreshes'] >= 3
@@ -532,7 +542,8 @@ class Coordinator:
                     if child:
                         self.queue.finish(child['id'],'skipped_expired')
                         payload['delivery_serial'] = payload.get('delivery_serial',0) + 1
-                    for key in ('delivery_job_id','response_batches','segments','persona_hash'):
+                    for key in ('delivery_job_id', 'response_batches', 'response_has_non_text',
+                                'segments', 'persona_hash'):
                         payload.pop(key,None)
                     self.queue.payload(jid,payload)
                     self.queue.finish(jid,'pending')
@@ -544,7 +555,8 @@ class Coordinator:
                 fields = ('group_id','reply_id','reply_source_id','source_message_ids','messages',
                           'persona_id','persona_hash','batch_id')
                 draft = {key:payload[key] for key in fields if key in payload}
-                draft.update(delivery_parent=jid,segments=payload['response_batches'][0])
+                draft.update(delivery_parent=jid, segments=payload['response_batches'][0],
+                             response_has_non_text=_response_has_non_text(payload))
                 if origin := payload.get('origin_job_id') or payload.get('delivery_parent'):
                     draft['origin_job_id'] = origin
                 with self.store.transaction():
@@ -629,6 +641,9 @@ class Coordinator:
                         or parent['payload'].get('delivery_job_id') != jid):
                     self.queue.finish(jid,'skipped_expired')
                     return
+                if 'response_has_non_text' not in payload:
+                    # A delivery already queued before the upgrade may need a retry.
+                    payload['response_has_non_text'] = _response_has_non_text(parent['payload'])
             if job['kind'] == 'initiative' and not initiative_valid(self.store,self.store.settings()[0],payload,now,jid):
                 self.queue.finish(jid,'skipped_expired')
                 return

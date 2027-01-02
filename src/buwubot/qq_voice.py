@@ -48,6 +48,8 @@ class QQVoice:
         self.timeout = timeout
 
     def request(self, payload, segments):
+        if payload.get('response_has_non_text'):
+            return None
         try:
             mode = self.get_mode()
             if mode not in ('on_request', 'auto'):
