@@ -114,15 +114,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Manage-BuwuBot.ps1
 .\.venv\Scripts\python.exe scripts\package_skills.py
 ```
 
-在「活动插件」上传 `dist/activities/` 下的活动包，在「工具与能力」上传 `dist/skills/` 下的工具包或 `dist/capabilities/` 下的能力包。单包上限为 8 MiB。新安装的插件默认停用。若旧库保存了 `learning_enabled=true`，手动安装[自主学习](plugins/activities/learning/README.md)后会恢复该启用设置。未安装该活动时不会执行学习任务。已安装的 QQ 活动沿用原有的 `qq_enabled` 开关。
+在「插件 → 工具 / 能力 / 活动」中，分别上传 `dist/skills/` 下的工具包、`dist/capabilities/` 下的能力包与 `dist/activities/` 下的活动包（共 10 个内置包，单包上限为 8 MiB）。新安装的插件默认停用。若旧库保存了 `learning_enabled=true`，手动安装[自主学习](plugins/activities/learning/README.md)后会恢复该启用设置；未安装该活动时不会执行学习任务。已安装的 QQ 活动沿用原有的 `qq_enabled` 开关。
 
-- [搜索与网页读取](plugins/skills/web_search/README.md)：基于公开搜索 RSS 与静态网页提取，无需搜索密钥；不支持需要登录、验证码、动态渲染或 PDF 的页面。
-- [视觉理解](plugins/capabilities/vision/README.md)为来图、合并转发和视频画面提供识图能力。可单独设置多模态模型、接口地址和密钥。模型名留空时沿用后台辅助模型，后台辅助模型也留空则使用主模型。地址和密钥分别默认复用主模型配置，只填写地址会将主模型密钥发送到该网关。
-- [表情包库](plugins/capabilities/stickers/README.md)支持手动导入、分类、编辑和发送。启用视觉理解后还会识别精选导入的图片，并可自动收藏来图。两个能力均需单独安装和启用。升级后原有表情和图片文件仍保留，重新启用即可使用。
-- [B 站视频读取](plugins/skills/bilibili_video/README.md)可独立读取公开字幕，不访问评论、弹幕或私信，也不会开启自主学习。画面采样需启用视觉理解，音轨转写需启用语音识别。两项功能均需要服务环境 `PATH` 中的 `ffmpeg` 和 `ffprobe`。
-- [群内骰娘](plugins/skills/dice/README.md)：支持 `.r` / `.rd` / `.ra` / `.rh` 等标准指令实时直通回复（断线不补回），并支持自然语言聊天调用掷骰。
-- [语音识别](plugins/capabilities/asr/README.md)通过独立的本地 Whisper 环境转写音频。运行 `scripts/Prepare-VideoAudio.ps1` 准备环境后，将输出的 Python 路径与模型目录填入「语音识别」设置并启用。升级视频插件前可先记下旧版路径，直接复用原环境。
-- [语音合成](plugins/capabilities/voice_tts/README.md)提供 `audio.synthesize` v1，支持设置页试听和本地聊天助手回复的按需播放。
+- **工具（4 个）**
+  - [B 站视频读取](plugins/skills/bilibili_video/README.md)（`bilibili_video`）：可独立读取公开字幕，不访问评论、弹幕或私信，也不会开启自主学习。画面采样需启用视觉理解，音轨转写需启用语音识别，两项功能均需要服务环境 `PATH` 中的 `ffmpeg` 和 `ffprobe`。
+  - [群内骰娘](plugins/skills/dice/README.md)（`dice`）：支持 `.r` / `.rd` / `.ra` / `.rh` 等标准指令实时直通回复（断线不补回），并支持自然语言聊天调用掷骰。
+  - [生图与视频](plugins/skills/media_gen/README.md)（`media_gen`）：支持通过 `.img` / `.vid` 等直通指令或自然语言工具调用生成图片和视频，支持附带或引用原图作为参考。
+  - [搜索与网页读取](plugins/skills/web_search/README.md)（`web_search`）：基于公开搜索 RSS 与静态网页提取，无需搜索密钥；不支持需要登录、验证码、动态渲染或 PDF 的页面。
+- **能力（4 个）**
+  - [视觉理解](plugins/capabilities/vision/README.md)（`vision`）：提供 `vision.understand` v1，为聊天来图、合并转发和视频画面提供识图能力。可单独设置多模态模型、接口地址和密钥。模型名留空时沿用后台辅助模型，后台辅助模型也留空则使用主模型；地址和密钥分别默认复用主模型配置，只填写地址会将主模型密钥发送到该网关。
+  - [语音识别](plugins/capabilities/asr/README.md)（`asr`）：提供 `audio.transcribe` v1，通过独立的本地 Whisper 环境转写音频。运行 `scripts/Prepare-VideoAudio.ps1` 准备环境后，将输出的 Python 路径与模型目录填入「语音识别」设置并启用；升级前可先记下旧版路径直接复用。
+  - [语音合成](plugins/capabilities/voice_tts/README.md)（`voice_tts`）：提供 `audio.synthesize` v1，负责通用语音合成能力本身——支持云端与本地 TTS 服务（含 OpenAI 兼容、IndexTTS2 情绪联动、Fish Audio / Fish-Speech、GPT-SoVITS），支持设置页试听、本机 `/unload` 释放显存，以及本地聊天助手回复的按需「语音播放」（本地聊天不会自动朗读）。
+  - [表情包库](plugins/capabilities/stickers/README.md)（`stickers`）：提供 `reply.stickers` v1，支持手动导入、分类、编辑和发送；启用视觉理解后还会识别精选导入的图片，并可自动收藏来图。升级后原有表情和图片文件仍保留，重新启用即可使用。
+- **活动（2 个）**
+  - [QQ 聊天](plugins/activities/qq/README.md)（`qq`）：通过 OneBot v11 接入已授权的 QQ 群聊与私聊。QQ 渠道是否发送语音条由该活动的「语音策略」（`qq_voice_mode`：`off` / `on_request` / `auto`）与可选依赖 `audio.synthesize` 共同控制：`off` 默认关闭，`on_request` 仅在明确要求发语音且单条纯文本回复不超过 300 字时发送，`auto` 自动将不超过 80 字的纯文本回复作为语音条发送；与 `voice_tts` 的试听及本地聊天按需播放互不干扰。
+  - [自主学习](plugins/activities/learning/README.md)（`learning`）：在本体运行且空闲时分段阅读资料并整理笔记，需要启用提供 `learning.read` v1（及可选 `learning.discover` v1）的来源插件；来源中断时保留断点与既定笔记，停用或卸载后保留既有数据。
 
 ### 插件依赖与能力
 

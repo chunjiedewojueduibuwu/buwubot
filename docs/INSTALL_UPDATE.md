@@ -99,13 +99,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Manage-BuwuBot.ps1
 .\.venv\Scripts\python.exe scripts\package_skills.py
 ```
 
-命令按类别生成 9 个安装包，单包上限为 8 MiB。
+命令按类别生成 10 个安装包，单包上限为 8 MiB。
 
-- `dist/skills/` 下有 4 个工具包，含 `bilibili_video-1.3.0.zip`。
-- `dist/capabilities/` 下有 3 个能力包，含 `asr-1.0.0.zip`。
-- `dist/activities/` 下有 2 个活动包。
+- `dist/skills/` 下有 4 个工具包：`bilibili_video-1.3.0.zip`、`dice-1.0.0.zip`、`media_gen-1.1.3.zip`、`web_search-1.0.3.zip`。
+- `dist/capabilities/` 下有 4 个能力包：`vision-1.0.0.zip`、`asr-1.0.0.zip`、`voice_tts-1.0.0.zip`、`stickers-1.0.0.zip`。
+- `dist/activities/` 下有 2 个活动包：`qq-1.0.0.zip`、`learning-1.0.0.zip`。
 
-在管理页「工具与能力」或「活动插件」上传对应的 `.zip` 文件。已安装的插件代码与配置保存在数据目录中，更新主程序源码不会自动替换已安装的插件版本。升级前请先备份数据并记录现有配置，移除旧包后安装新包，核对设置与启停状态。只安装来自可信源的压缩包。
+在管理页 **「插件 → 工具 / 能力 / 活动」** 对应分类下上传 `.zip` 文件。已安装的插件代码与配置保存在数据目录中，更新主程序源码不会自动替换已安装的插件版本。升级前请先备份数据并记录现有配置，移除旧包后安装新包，核对设置与启停状态。只安装来自可信源的压缩包。
 
 仅使用 `bilibili_video` 读取公开字幕时无需额外环境。读取画面或音轨时需安装 FFmpeg，并确保启动 BuwuBot 的 PowerShell 环境可执行 `ffmpeg -version` 与 `ffprobe -version`。画面识别需要启用「视觉理解」。若需音轨转写且尚无语音环境，请运行准备脚本。
 
